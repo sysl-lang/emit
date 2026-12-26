@@ -1,0 +1,768 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.to_u64
+import sh.sysl.parsing.{Report, Span, error, warning}
+
+// The parser's tokens, made from the preprocessor's (C99 translation phases 5 to 7).
+//
+// Here an identifier that is a keyword becomes a keyword, a pp-number becomes an integer constant
+// with its value or a floating constant, a character constant gets its value, adjacent string
+// literals become one with their escapes applied, and a digraph becomes the punctuator it spells.
+// What cannot become a token — a stray `@`, a malformed number — is reported here.
+
+enum CKind
+    Ident
+    Keyword
+    Int
+    // Lexed and kept, so the parser and the printer can carry it; the type checker refuses it.
+    Float
+    Char
+    Str
+    Punct
+    // A standard pragma (`#pragma STDC FENV_ACCESS ON`, D550): its name and switch, `FENV_ACCESS ON`.
+    Pragma
+    // A GNU attribute list, `__attribute__((…))`, whole: its attributes are the token's `attrs` (D766).
+    Attr
+    // A resource `#embed` read that is the whole of a braced list, its bytes the token's `bytes`
+    // (D1961).
+    Embed
+    End
+end CKind
+
+// How a string literal's elements are stored (§6.4.5p5).
+enum StrEnc
+    // Plain strings, and `u8` ones before C23: `char` elements, a character in UTF-8 or the byte an
+    // escape wrote.
+    Narrow
+    // `u8"…"` from C23 on: `unsigned char` elements (§6.4.5p6), stored as `Narrow` is.
+    Utf8
+    // `L"…"` where `wchar_t` is 16 bits wide: UTF-16 code units, stored as `Utf16` is.
+    Wide16
+    // `L"…"` where `wchar_t` is 32 bits wide, as Darwin's is: code points, stored as `Utf32` is.
+    Wide32
+    // `u"…"`: `char16_t` elements, 16-bit UTF-16 code units, low byte first; a character past U+FFFF a
+    // surrogate pair.
+    Utf16
+    // `U"…"`: `char32_t` elements, 32-bit code points, low byte first.
+    Utf32
+end StrEnc
+
+// How many bytes an element of a string literal of `enc` takes.
+unit_size(enc: StrEnc) -> usize = enc match
+    Narrow -> 1
+    Utf8 -> 1
+    Wide16 -> 2
+    Wide32 -> 4
+    Utf16 -> 2
+    Utf32 -> 4
+
+// How an `L"…"` string's elements are stored on `target`: at the width of its `wchar_t`.
+wide_enc(target: Target) -> StrEnc = if target.size(target.wchar_type) == 4 then StrEnc.Wide32 else StrEnc.Wide16
+
+// The largest value an escape may give a `wchar_t` of `target`: its bits, whether it is signed or not.
+wide_limit(target: Target) -> u32 = if wide_enc(target) == StrEnc.Wide32 then CHAR32_LIMIT else CHAR16_LIMIT
+
+// What a token carries beside its spelling and its value.
+struct Payload
+    // A string literal's bytes, after concatenation and escapes; no terminating NUL. An `L`, `u` or
+    // `U` string's are its code units at their width (`unit_size`), low byte first. A resource's bytes
+    // as they are.
+    bytes: Buf[u8]
+    // How a string literal's elements are stored: the prefix of the literals joined into it (`StrEnc`).
+    enc: StrEnc = StrEnc.Narrow
+    // An attribute list's attributes, in order.
+    attrs: Buf[Attr] = buf()
+
+// One token of C.
+struct CTok
+    kind: CKind
+    // An identifier's or keyword's name, a punctuator's spelling with any digraph replaced, a
+    // number's or character constant's spelling as written. Empty for a string.
+    text: string
+    span: Span
+    // An integer constant's value, or a character constant's: the bits of the `int` it is.
+    value: u64
+    // What only a string literal, a resource or an attribute list has. It is behind one word, since the
+    // parser holds a token in each frame of a nested expression, and most tokens have none.
+    payload: Option[&Payload] = None
+    // On a `struct` or `union` keyword, the largest alignment `#pragma pack` lets a member have at that
+    // point, 0 for none (D768), and whether `#pragma ms_struct` is on there (D2490).
+    pack: u8 = 0
+    ms: bool = false
+
+    is(self, p: string) -> bool = (self.kind == CKind.Punct || self.kind == CKind.Keyword) && self.text.len == p.len && self.text == p
+
+    // The bytes of a string literal or a resource; none of any other token.
+    bytes -> Buf[u8] = self.payload match
+        Some(p) -> p.bytes
+        None -> buf()
+
+    // How a string literal's elements are stored.
+    enc -> StrEnc = self.payload match
+        Some(p) -> p.enc
+        None -> StrEnc.Narrow
+
+    // The attributes of an attribute list; none of any other token.
+    attrs -> Buf[Attr] = self.payload match
+        Some(p) -> p.attrs
+        None -> buf()
+
+    // The token as a message quotes it.
+    shown(self) -> string = self.kind match
+        End -> "the end of the input"
+        Str -> "a string literal"
+        Pragma -> s"'#pragma STDC ${self.text}'"
+        Attr -> s"'${self.text}'"
+        _ -> s"'${self.text}'"
+end CTok
+
+// The keyword a GNU alternate spelling stands for (D769): `__inline` and `__inline__` are `inline`,
+// and likewise `__restrict`, `__signed`, `__const`, `__volatile` and `__alignof` with or without the
+// trailing underscores; `__typeof` and `__typeof__` are cmit's `__typeof__`, `__asm` and `__asm__` its
+// `__asm`, `__thread` is `_Thread_local`, and `__complex` and `__complex__` are `_Complex`. GNU's two
+// operators on a complex number's parts are `__real__` and `__imag__`, with or without the trailing
+// underscores (D2531). The nullability qualifiers are keywords of their own
+// spelling, and `__nonnull`, `__nullable` and `__null_unspecified` are three of them. `None` for every
+// other name.
+alternate_keyword(name: string) -> Option[string] = name match
+    "__inline" | "__inline__" -> Some("inline")
+    "__restrict" | "__restrict__" -> Some("restrict")
+    "__signed" | "__signed__" -> Some("signed")
+    "__const" | "__const__" -> Some("const")
+    "__volatile" | "__volatile__" -> Some("volatile")
+    "__alignof" | "__alignof__" -> Some("_Alignof")
+    "__typeof" | "__typeof__" -> Some("__typeof__")
+    "__typeof_unqual" | "__typeof_unqual__" -> Some("typeof_unqual")
+    "__asm" | "__asm__" -> Some("__asm")
+    "__thread" -> Some("_Thread_local")
+    "__complex" | "__complex__" -> Some("_Complex")
+    "__real" | "__real__" -> Some("__real__")
+    "__imag" | "__imag__" -> Some("__imag__")
+    "_Nonnull" | "_Nullable" | "_Null_unspecified" | "_Nullable_result" -> Some(name)
+    // clang's older spellings of three of them, which `<compression.h>` writes (D771).
+    "__nonnull" -> Some("_Nonnull")
+    "__nullable" -> Some("_Nullable")
+    "__null_unspecified" -> Some("_Null_unspecified")
+    _ -> None
+
+// Whether `t` is one of the nullability qualifiers, which say whether a pointer may be null and change
+// nothing about it (D771).
+is_nullability(t: CTok) -> bool =
+    t.kind == CKind.Keyword && (t.text == "_Nonnull" || t.text == "_Nullable" || t.text == "_Null_unspecified" || t.text == "_Nullable_result")
+
+// The keywords of C17 (§6.4.1), in every edition: C11's seven are reserved identifiers in C99 already
+// (C99 §7.1.3p1), so reading them as keywords there changes no conforming program. C23's `_BitInt` is
+// one too, for the same reason, and the parser refuses it before C23 (D1622). `__int128` is one on every
+// target, and the parser refuses it on a target without the type (D2200). GNU's `__auto_type` is one in
+// every edition (D2663). C23's decimal types are too, and the parser refuses them (`absent_types.sysl`).
+private val keywords: []string = ["auto", "break", "case", "char", "const", "continue", "default", "do",
+    "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
+    "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+    "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic",
+    "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local", "_BitInt", "__int128", "__auto_type", "_Decimal32", "_Decimal64", "_Decimal128"]
+
+// C23's new keywords (§6.4.1), keywords under C23 alone: to a C17 program each is an ordinary
+// identifier (`int bool;`), D1622. Each keyword C23 adds joins the list with the meaning it gives.
+private val c23_keywords: []string = ["bool", "true", "false", "nullptr", "alignas", "alignof", "static_assert", "thread_local",
+    "typeof", "typeof_unqual", "constexpr"]
+
+// Whether `name` is a keyword of the edition `std`.
+is_keyword(name: string, std: CStd) -> bool =
+    keywords.contains(name) || (std.at_least(CStd.C23) && c23_keywords.contains(name))
+
+// The keyword the parser reads for C23's spelling `name` of one C11 spelled with an underscore and a
+// capital: `bool` is `_Bool`, and likewise `alignas`, `alignof`, `static_assert` and `thread_local`
+// (§6.4.1p2 makes the two spellings one keyword, D1660); `name` itself for every other keyword.
+c23_keyword(name: string) -> string = name match
+    "bool" -> "_Bool"
+    "alignas" -> "_Alignas"
+    "alignof" -> "_Alignof"
+    "static_assert" -> "_Static_assert"
+    "thread_local" -> "_Thread_local"
+    _ -> name
+
+// The index of the `)` that closes the `(` at `toks[open]`, or `toks.len()` where none does.
+private close_of(toks: Buf[Token], open: usize) -> usize
+    var depth = 0
+    var k = open
+
+    while k < toks.len()
+        if toks[k].is_punct("(") then depth += 1
+
+        if toks[k].is_punct(")") then
+            depth -= 1
+
+            if depth == 0 then return k
+
+        k += 1
+
+    toks.len()
+end close_of
+
+// The attribute list whose `__attribute__` is `toks[i]`, read as one token, and the index past its
+// closing `))` (D766). Between the two pairs of parentheses are attributes separated by commas, an
+// empty one being none (GCC's grammar); each is a name — an identifier, or a keyword such as `const` —
+// with or without its arguments in parentheses, each argument the tokens up to a comma outside any
+// parentheses. A list not written `((…))` is refused, and so is a name that is not one.
+private attribute_list(toks: Buf[Token], i: usize, report: *Report) -> (CTok, usize)
+    val head = toks[i]
+    var attrs: Buf[Attr] = buf()
+
+    if i + 2 >= toks.len() || !toks[i + 1].is_punct("(") || !toks[i + 2].is_punct("(") then
+        report.add(error(head.span, s"expected '((' after '${head.text}'"))
+
+        // What parentheses follow are the list's, read past.
+        val past = if i + 1 < toks.len() && toks[i + 1].is_punct("(") then close_of(toks, i + 1) + 1 else i + 1
+
+        return (attr_token(head.span, attrs), if past > toks.len() then toks.len() else past)
+
+    val outer = close_of(toks, i + 1)
+    val inner = close_of(toks, i + 2)
+
+    if outer >= toks.len() || inner + 1 != outer then
+        report.add(error(head.span, s"the attribute list of '${head.text}' is not closed by '))'"))
+        // On past the inner pair where it closes, so what follows the list is read as written.
+        val past = if outer < toks.len() then outer + 1 elif inner < toks.len() then inner + 1 else toks.len()
+
+        return (attr_token(head.span, attrs), past)
+
+    val span = head.span.to(toks[outer].span)
+    var k = i + 3
+
+    while k < inner
+        val t = toks[k]
+
+        if t.is_punct(",") then
+            k += 1
+            continue
+
+        if t.kind != Kind.Ident then
+            report.add(error(t.span, s"expected an attribute name, found '${t.text}'"))
+            return (attr_token(span, attrs), outer + 1)
+
+        var args: Buf[Buf[Token]] = buf()
+
+        k += 1
+
+        if k < inner && toks[k].is_punct("(") then
+            val close = close_of(toks, k)
+            var arg: Buf[Token] = buf()
+            var depth = 0
+
+            for j in k + 1..<close
+                val a = toks[j]
+
+                if a.is_punct(",") && depth == 0 then
+                    args.push(arg)
+                    arg = buf()
+                    continue
+
+                if a.is_punct("(") then depth += 1
+
+                if a.is_punct(")") then depth -= 1
+
+                arg.push(a)
+
+            if !arg.is_empty() || !args.is_empty() then args.push(arg)
+
+            k = close + 1
+
+        if k < inner && !toks[k].is_punct(",") then
+            report.add(error(toks[k].span, s"expected ',' or ')' after the attribute '${t.text}', found '${toks[k].text}'"))
+            return (attr_token(span, attrs), outer + 1)
+
+        attrs.push(Attr(t.text, t.span, args))
+
+    (attr_token(span, attrs), outer + 1)
+end attribute_list
+
+private attr_token(span: Span, attrs: Buf[Attr]) -> CTok = CTok(CKind.Attr, "__attribute__", span, 0, Some(Payload(buf(), attrs = attrs)))
+
+// What there is to say of the bytes of the literal `t` that are not UTF-8 (`encoding_problem`), said to
+// `report`; whether it refuses the literal.
+private encoding_refused(t: Token, plain: bool, report: *Report) -> bool = encoding_problem(t, plain) match
+    Some(d) ->
+        report.add(d)
+        !plain
+    None -> false
+
+// Whether `t` is the punctuator `p`, a digraph spelling counted.
+private is_pp(t: Token, p: string) -> bool = t.kind == Kind.Punct && digraph(t.text) == p
+
+// Whether `s` is in a header rather than the unit's own file: `main` the offsets of the own file, or
+// `None` where every token is its own.
+private outside_main(main: Option[(usize, usize)], s: Span) -> bool = main match
+    Some((lo, hi)) -> s.start < lo || s.start >= hi
+    None -> false
+
+// The index of the first `]` of the `]]` that closes the `[[` at `toks[open]`: brackets, parentheses and
+// braces inside nest, so a `]]` in an argument's own `a[b[0]]` does not end it; `toks.len()` where
+// nothing closes it.
+private std_attr_close(toks: Buf[Token], open: usize) -> usize
+    var depth = 0
+    var k = open + 2
+
+    while k < toks.len()
+        val t = toks[k]
+
+        if is_pp(t, "(") || is_pp(t, "[") || is_pp(t, "{") then
+            depth += 1
+        elif is_pp(t, ")") || is_pp(t, "}") then
+            if depth > 0 then depth -= 1
+        elif is_pp(t, "]") then
+            if depth == 0 then
+                if k + 1 < toks.len() && is_pp(toks[k + 1], "]") then return k
+
+                return toks.len()
+
+            depth -= 1
+
+        k += 1
+
+    toks.len()
+end std_attr_close
+
+// The index of the end of the entry that begins at `lo`: the first comma outside any bracket, or `hi`.
+private std_entry_end(toks: Buf[Token], lo: usize, hi: usize) -> usize
+    var depth = 0
+    var k = lo
+
+    while k < hi
+        val t = toks[k]
+
+        if is_pp(t, "(") || is_pp(t, "[") || is_pp(t, "{") then
+            depth += 1
+        elif is_pp(t, ")") || is_pp(t, "]") || is_pp(t, "}") then
+            depth -= 1
+        elif depth == 0 && is_pp(t, ",") then
+            return k
+
+        k += 1
+
+    hi
+end std_entry_end
+
+// One entry of a `[[ ]]` list, `toks[lo..<hi]`: a name or `prefix::name`, with a balanced token list in
+// parentheses or without; `None` for an empty entry or one reported as malformed. Its arguments are the
+// token runs between the commas outside any bracket.
+private std_entry(toks: Buf[Token], lo: usize, hi: usize, report: *Report) -> Option[Attr]
+    if lo >= hi then return None
+
+    val first = toks[lo]
+
+    if first.kind != Kind.Ident then
+        report.add(error(first.span, s"expected an attribute name, found '${first.text}'"))
+        return None
+
+    var name = first
+    var prefix = ""
+    var j = lo + 1
+
+    // `::` is two adjacent colons here, which the lexer has no token for.
+    if j + 1 < hi && is_pp(toks[j], ":") && is_pp(toks[j + 1], ":") && toks[j].span.end == toks[j + 1].span.start then
+        if j + 2 >= hi || toks[j + 2].kind != Kind.Ident then
+            report.add(error(toks[if j + 2 < hi then j + 2 else j + 1].span, s"expected an attribute name after '${first.text}::'"))
+            return None
+
+        prefix = first.text
+        name = toks[j + 2]
+        j += 3
+
+    var args: Buf[Buf[Token]] = buf()
+    var parens = false
+
+    if j < hi && is_pp(toks[j], "(") then
+        val close = std_entry_close(toks, j, hi)
+
+        if close >= hi then
+            report.add(error(toks[j].span, "expected ')' to close the arguments of the attribute"))
+            return None
+
+        parens = true
+        args = std_args(toks, j + 1, close)
+        j = close + 1
+
+    if j < hi then
+        report.add(error(toks[j].span, s"expected ',' or ']]' after the attribute '${name.text}', found '${toks[j].text}'"))
+
+    Some(Attr(name.text, first.span.to(name.span), args, prefix = prefix, std_syntax = true, parens = parens))
+end std_entry
+
+// The index of the `)` that closes the `(` at `toks[open]`, within `toks[..<hi]`, or `hi`.
+private std_entry_close(toks: Buf[Token], open: usize, hi: usize) -> usize
+    var depth = 0
+    var k = open
+
+    while k < hi
+        val t = toks[k]
+
+        if is_pp(t, "(") || is_pp(t, "[") || is_pp(t, "{") then
+            depth += 1
+        elif is_pp(t, ")") || is_pp(t, "]") || is_pp(t, "}") then
+            depth -= 1
+
+            if depth == 0 then return if is_pp(t, ")") then k else hi
+
+        k += 1
+
+    hi
+end std_entry_close
+
+// `toks[lo..<hi]` split at the commas outside any bracket, none for an empty range.
+private std_args(toks: Buf[Token], lo: usize, hi: usize) -> Buf[Buf[Token]]
+    var args: Buf[Buf[Token]] = buf()
+    var arg: Buf[Token] = buf()
+    var depth = 0
+
+    for k in lo..<hi
+        val t = toks[k]
+
+        if depth == 0 && is_pp(t, ",") then
+            args.push(arg)
+            arg = buf()
+            continue
+
+        if is_pp(t, "(") || is_pp(t, "[") || is_pp(t, "{") then depth += 1
+
+        if is_pp(t, ")") || is_pp(t, "]") || is_pp(t, "}") then depth -= 1
+
+        arg.push(t)
+
+    if !arg.is_empty() || !args.is_empty() then args.push(arg)
+
+    args
+end std_args
+
+// The `[[ … ]]` attribute-specifier whose first `[` is `toks[i]`, read as one token, and the index past
+// its `]]` (C23 §6.7.13.2, D1860). A list is entries separated by commas, an empty one being none. Under
+// an edition before C23 it is refused, except in a header (`std`, `in_header`), and read all the same.
+private std_attribute_list(toks: Buf[Token], i: usize, report: *Report, std: CStd, in_header: bool) -> (CTok, usize)
+    val open = toks[i].span.to(toks[i + 1].span)
+    val close = std_attr_close(toks, i)
+
+    if !std.at_least(CStd.C23) && !in_header then
+        report.add(error(open, "attribute syntax '[[ ]]' is a C23 feature"))
+
+    if close >= toks.len() then
+        report.add(error(open, "expected ']]' to close the attribute specifier"))
+        return (std_token(open, buf()), toks.len())
+
+    var attrs: Buf[Attr] = buf()
+    var k = i + 2
+
+    while k <= close
+        val e = std_entry_end(toks, k, close)
+
+        std_entry(toks, k, e, report) match
+            Some(a) -> attrs.push(a)
+            None -> ()
+
+        k = e + 1
+
+    (std_token(open.to(toks[close + 1].span), attrs), close + 2)
+end std_attribute_list
+
+private std_token(span: Span, attrs: Buf[Attr]) -> CTok = CTok(CKind.Attr, "[[", span, 0, Some(Payload(buf(), attrs = attrs)))
+
+private digraph(p: string) -> string = p match
+    "<:" -> "["
+    ":>" -> "]"
+    "<%" -> "{"
+    "%>" -> "}"
+    "%:" -> "#"
+    "%:%:" -> "##"
+    _ -> p
+
+private plain(kind: CKind, text: string, span: Span) -> CTok = CTok(kind, text, span, 0)
+
+private is_mark(t: CTok, p: string) -> bool = t.kind == CKind.Punct && t.text == p
+
+// Whether the preprocessing token `t` is a braced list's `}`, or its digraph.
+private closes_list(t: Token) -> bool = t.is_punct("}") || t.is_punct("%>")
+
+// The value of the constant `text` when it is an integer one from 0 to 127, which every character
+// type holds as it is.
+private small_constant(text: string, target: Target) -> Option[u8]
+    if is_float_spelling(text) || is_imaginary_constant(text) then return None
+
+    parse_int(text, target.std) match
+        Ok(n) ->
+            val v = to_u64(n.value).unwrap_or(128)
+
+            if v < 128 then Some(u8(v)) else None
+        Err(_) -> None
+end small_constant
+
+// The `Embed` token `toks[at]` written to `out`, answering the index of the next token to read.
+//
+// Where the resource is all a braced list holds — but for constants from 0 to 127 around it, as
+// `prefix` and `suffix(, 0)` put there — the list's items become one `CKind.Embed` token holding
+// every byte, which the parser reads as a data blob. Anywhere else the bytes are the comma-separated
+// constants they stand for (D1961).
+private embedded(toks: Buf[Token], at: usize, out: *Buf[CTok], target: Target) -> usize
+    val t = toks[at]
+    val held = t.embedded()
+    var j = out.len()
+
+    while j >= 2 && is_mark(out[j - 1], ",") && out[j - 2].kind == CKind.Int && small_constant(out[j - 2].text, target).is_some()
+        j -= 2
+
+    if j >= 1 && is_mark(out[j - 1], "{") then
+        var k = at + 1
+        var trail: Buf[u8] = buf()
+
+        while k + 1 < toks.len() && toks[k].is_punct(",") && toks[k + 1].kind == Kind.Number
+            small_constant(toks[k + 1].text, target) match
+                Some(v) -> trail.push(v)
+                None -> break
+
+            k += 2
+
+        if k + 1 < toks.len() && toks[k].is_punct(",") && closes_list(toks[k + 1]) then k += 1
+
+        if k < toks.len() && closes_list(toks[k]) then
+            var data: Buf[u8] = buf()
+            var m = j
+
+            while m < out.len()
+                data.push(small_constant(out[m].text, target).unwrap())
+                m += 2
+
+            data.extend(held.view())
+            data.extend(trail.view())
+            out.truncate(j)
+            out.push(CTok(CKind.Embed, "#embed", t.span, 0, Some(Payload(data))))
+            return k
+
+    for i in 0..<held.len()
+        if i > 0 then out.push(plain(CKind.Punct, ",", t.span))
+
+        out.push(CTok(CKind.Int, s"${held[i]}", t.span, u64(held[i])))
+
+    at + 1
+end embedded
+
+// The parser's tokens for preprocessed `toks`, ending in an `End`. What cannot be one is reported. A
+// character constant's value is the `int` it is on `target` (C99 §6.4.4.4p10): one byte is the plain
+// `char` it is, so `'\xff'` is 255, or -1 where plain `char` is signed; more are packed the first
+// highest and the low `int`'s width of them kept, read as `int` — `'ab'` is 0x6162, and with a 16-bit
+// `int` `'abc'` is 0x6263 — each with clang's warning. A wide one (`L'x'`) is one code unit of the
+// target's `wchar_t` (`wide_limit`, `wide_char`); a `u'x'` is one 16-bit and a `U'x'` one 32-bit code
+// unit (`unicode_char`); a C23 `u8'x'` is one UTF-8 code unit (`utf8_char`). Adjacent string literals
+// are joined with the prefix of those that have one, each character then a code unit (16 bits for `u`,
+// 32 for `U`, `wchar_t`'s for `L`) and one outside the Basic Multilingual Plane a surrogate pair where
+// the unit is 16 bits; `u8` and unprefixed literals join as `char`, and from C23 on `u8` ones as `unsigned char`
+// (`StrEnc.Utf8`). Two different prefixes are refused (§6.4.5p2). Integer constants are read as the
+// target's edition (`parse_int`), and so are floating ones (`float_problem`).
+convert(toks: Buf[Token], report: *Report, target: Target = default_target(), main: Option[(usize, usize)] = None) -> Buf[CTok]
+    var out: Buf[CTok] = buf()
+    var i = 0
+    // The largest alignment `#pragma pack` lets a member have from here on, 0 for none, and whether
+    // `#pragma ms_struct` is on.
+    var pack: u8 = 0
+    var ms = false
+
+    while i < toks.len()
+        val t = toks[i]
+
+        t.kind match
+            Ident ->
+                if target.std.at_least(CStd.C23) then
+                    c23_nfc_problem(t.text) match
+                        Some(why) -> report.add(error(t.span, why))
+                        None -> ()
+
+                if t.text.starts_with(PRAGMA_MARK) then out.push(plain(CKind.Pragma, t.text[PRAGMA_MARK.len..<t.text.len], t.span))
+                elif t.text.starts_with(PACK_MARK) then
+                    val digits = t.text[PACK_MARK.len..<t.text.len - 1]
+
+                    pack = if digits == "" then 0 else parse_int(digits, target.std) match
+                        Ok(n) -> u8(to_u64(n.value).unwrap_or(0))
+                        Err(_) -> 0
+                elif t.text.starts_with(MS_STRUCT_MARK) then ms = t.text.ends_with("on")
+                elif t.text.starts_with(WEAK_MARK) then ()
+                // `__extension__` only quiets a pedantic compiler, which cmit is not (D769).
+                elif t.text == "__extension__" then ()
+                // Before C23, `u8'x'` written as one is the name `u8` and a constant, which no grammar
+                // allows side by side: it is refused as the C23 constant it means, and read as `'x'`.
+                elif t.text == "u8" && !target.std.at_least(CStd.C23) && i + 1 < toks.len() && toks[i + 1].kind == Kind.Char && toks[i + 1].span.start == t.span.end then
+                    report.add(error(t.span.to(toks[i + 1].span), "a 'u8' character constant is C23; compile with -std=c23"))
+                elif t.text == "__attribute__" || t.text == "__attribute" then
+                    val (tok, next) = attribute_list(toks, i, report)
+
+                    out.push(tok)
+                    i = next
+                    continue
+                else
+                    alternate_keyword(t.text) match
+                        Some(k) -> out.push(plain(CKind.Keyword, k, t.span))
+                        None ->
+                            val keyword = is_keyword(t.text, target.std)
+                            var tok = plain(if keyword then CKind.Keyword else CKind.Ident, if keyword then c23_keyword(t.text) else t.text, t.span)
+
+                            if t.text == "struct" || t.text == "union" then
+                                tok.pack = pack
+                                tok.ms = ms
+
+                            out.push(tok)
+            Number ->
+                if is_float_spelling(t.text) then
+                    absent_constant(t.text) match
+                        Some((at, why)) -> report.add(error(Span(t.span.start + at, t.span.end), why))
+                        None ->
+                            float_problem(t.text, target.std) match
+                                Some(m) -> report.add(error(t.span, m))
+                                None -> ()
+
+                    out.push(plain(CKind.Float, t.text, t.span))
+                else
+                    parse_int(t.text, target.std) match
+                        Ok(n) -> out.push(CTok(CKind.Int, t.text, t.span, low_u64(n.value)))
+                        Err(m) ->
+                            report.add(error(t.span, m))
+                            out.push(plain(CKind.Int, t.text, t.span))
+
+                // Before C23, `1'000'000` written as one is the number `1`, the constant `'000'` and
+                // the number `000`, which no grammar allows side by side: it is refused as the digit
+                // separators it means, once, and the pieces after the first number are dropped.
+                if !target.std.at_least(CStd.C23) && i + 1 < toks.len() && toks[i + 1].kind == Kind.Char && toks[i + 1].span.start == t.span.end then
+                    report.add(error(toks[i + 1].span, "a digit separator is C23; compile with -std=c23"))
+
+                    while i + 1 < toks.len() && (toks[i + 1].kind == Kind.Char || toks[i + 1].kind == Kind.Number) && toks[i + 1].span.start == toks[i].span.end
+                        i += 1
+            Char ->
+                var v: u64 = 0
+
+                if encoding_refused(t, lit_prefix(t.text) == "", report) then
+                    ()
+                elif t.text.starts_with("u8") then
+                    decode_quoted(t.text, c23 = true) match
+                        Ok(b) ->
+                            utf8_char(t.text, b) match
+                                Ok(w) -> v = w
+                                Err(m) -> report.add(error(t.span, m))
+                        Err((m, at)) -> report.add(error(Span(t.span.start + at, t.span.start + at + 2), m))
+                elif t.text.starts_with("L") then
+                    val limit = wide_limit(target)
+
+                    decode_units(t.text, limit, target.std.at_least(CStd.C23)) match
+                        Ok(vs) ->
+                            wide_char(vs, limit) match
+                                Ok(w) -> v = w
+                                Err(m) -> report.add(error(t.span, m))
+                        Err((m, at)) -> report.add(error(Span(t.span.start + at, t.span.start + at + 2), m))
+                elif t.text.starts_with("u") || t.text.starts_with("U") then
+                    val limit = if t.text.starts_with("u") then CHAR16_LIMIT else CHAR32_LIMIT
+
+                    decode_units(t.text, limit, target.std.at_least(CStd.C23)) match
+                        Ok(vs) ->
+                            unicode_char(vs, limit) match
+                                Ok(w) -> v = w
+                                Err(m) -> report.add(error(t.span, m))
+                        Err((m, at)) -> report.add(error(Span(t.span.start + at, t.span.start + at + 2), m))
+                else
+                    decode_quoted(t.text, one_char = true, c23 = target.std.at_least(CStd.C23)) match
+                        Ok(b) ->
+                            if b.len() == 1 then
+                                v = u64.wrap(target.wrap(IntKind.Char, i64(b[0])))
+                            elif b.is_empty() then
+                                report.add(error(t.span, "a character constant cannot be empty"))
+                            else
+                                v = u64.wrap(target.wrap(IntKind.IInt,i64.wrap(pack_chars(b, target.int_size))))
+
+                            char_warning(b.len(), target.int_size) match
+                                Some(w) -> report.add(warning(t.span, w))
+                                None -> ()
+                        Err((m, at)) -> report.add(error(Span(t.span.start + at, t.span.start + at + 2), m))
+
+                out.push(CTok(CKind.Char, t.text, t.span, v))
+            Str ->
+                var bytes: Buf[u8] = buf()
+                var span = t.span
+                var joined = ""
+
+                // The prefix of the first literal that has one gives the joined string its encoding, and
+                // the unprefixed literals take it (§6.4.5p5). A literal with a different prefix is
+                // refused, as clang refuses it, and read like the rest.
+                var k = i
+
+                while k < toks.len() && toks[k].kind == Kind.Str
+                    val p = lit_prefix(toks[k].text)
+
+                    if p != "" && joined == "" then
+                        joined = p
+                    elif p != "" && p != joined then
+                        report.add(error(toks[k].span, "unsupported non-standard concatenation of string literals"))
+
+                    k += 1
+
+                val enc = joined match
+                    "L" -> wide_enc(target)
+                    "u" -> StrEnc.Utf16
+                    "U" -> StrEnc.Utf32
+                    "u8" -> if target.std.at_least(CStd.C23) then StrEnc.Utf8 else StrEnc.Narrow
+                    _ -> StrEnc.Narrow
+
+                val c23 = target.std.at_least(CStd.C23)
+
+                while i < toks.len() && toks[i].kind == Kind.Str
+                    val s = toks[i]
+
+                    span = span.to(s.span)
+
+                    if encoding_refused(s, joined == "", report) then
+                        i += 1
+                        continue
+
+                    val decoded = unit_size(enc) match
+                        1 -> decode_quoted(s.text, c23 = c23)
+                        2 -> decode_units(s.text, CHAR16_LIMIT, c23).map((vs) -> utf16_bytes(vs))
+                        _ -> decode_units(s.text, CHAR32_LIMIT, c23).map((vs) -> utf32_bytes(vs))
+
+                    decoded match
+                        Ok(b) -> bytes.extend(b.view())
+                        Err((m, at)) -> report.add(error(Span(s.span.start + at, s.span.start + at + 2), m))
+
+                    i += 1
+
+                i -= 1
+                out.push(CTok(CKind.Str, "", span, 0, Some(Payload(bytes, enc))))
+            Punct ->
+                // Two `[` in a row begin an attribute-specifier: no expression, declarator or
+                // initializer begins with `[`, so `a[b[0]]` (`[b`, `[0`) is untouched (D1860).
+                if digraph(t.text) == "[" && i + 1 < toks.len() && is_pp(toks[i + 1], "[") then
+                    val (tok, next) = std_attribute_list(toks, i, report, target.std, outside_main(main, t.span))
+
+                    out.push(tok)
+                    i = next
+                    continue
+
+                out.push(plain(CKind.Punct, digraph(t.text), t.span))
+            Other ->
+                val bad = bad_byte(t.text).is_some()
+
+                if !bad && (!target.std.at_least(CStd.C23) || t.text.bytes[0] < 0x80) then
+                    report.add(error(t.span, s"stray '${t.text}' in the program"))
+                else
+                    // A character written against an identifier was meant to be part of it. The rest of
+                    // that word goes with it, so the one mistake is reported once.
+                    val inside = i > 0 && toks[i - 1].kind == Kind.Ident && !t.space && !t.bol
+
+                    report.add(error(t.span, if bad then "source file is not valid UTF-8" else c23_char_problem(first_code_point(shown_text(t.text)), inside)))
+
+                    while inside && i + 1 < toks.len() && of_the_same_word(toks[i + 1])
+                        i += 1
+            Unterminated -> ()
+            Embed ->
+                i = embedded(toks, i, &out, target)
+                continue
+            End -> ()
+
+        i += 1
+
+    val end = if toks.is_empty() then Span(0, 0) else Span(toks[toks.len() - 1].span.end, toks[toks.len() - 1].span.end)
+
+    out.push(plain(CKind.End, "", end))
+    out
+end convert

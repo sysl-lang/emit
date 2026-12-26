@@ -1,0 +1,369 @@
+module org.emitcode.extsuite
+
+import sysl.buf.{Buf, buf}
+import sysl.args.{Parsed, Ready, HelpRequested, VersionRequested, options, parse, help, long_option}
+import sysl.fs.{make_dir_all, read_text, remove_file, write_text}
+import sysl.process.{fork, exit_now, InChild, InParent, Spawned, Status}
+import sysl.text.{parse_int, parse_long}
+import sysl.time.{sleep, millis}
+
+// The command line of `extsuite`, and the run of a whole suite: each program in a child of this
+// process, several at once, the lines printed in the suite's order.
+
+// What a command line asks for.
+struct Request
+    // `c-testsuite`, `llvm` or `csmith`.
+    suite: string
+    // The clone's directory; empty for csmith.
+    root: string
+    // The list of known failures; none when empty.
+    known: string
+    // The directory the programs are built and run in.
+    work: string
+    // Programs run at once.
+    jobs: int
+    // The programs to run, by name; every one when empty.
+    only: []string
+    // The first and last seeds, for csmith.
+    first: long
+    last: long
+    settings: Settings
+    help: bool
+    usage: string
+end Request
+
+// The number `text` names, at least `least`, or the refusal of the option `option`.
+private number(option: string, text: string, least: int) -> Result[int, string] = parse_int(text) match
+    Ok(n) -> if n >= least then Ok(n) else Err(s"--${option} must be at least ${least}, not ${n}")
+    Err(_) -> Err(s"--${option}: '${text}' is not a number")
+
+// The seeds of `a-b` or of one seed.
+private seeds(text: string) -> Result[(long, long), string]
+    val parts = text.split("-")
+    val refused: Result[(long, long), string] = Err(s"--seeds: '${text}' is not a seed or a range such as 1-1000")
+
+    if parts.len < 1 || parts.len > 2 then return refused
+
+    val first = parse_long(parts[0]) match
+        Ok(n) -> n
+        Err(_) -> return refused
+    val last = parse_long(parts[parts.len - 1]) match
+        Ok(n) -> n
+        Err(_) -> return refused
+
+    if last < first then return Err(s"--seeds: ${last} is before ${first}")
+
+    Ok((first, last))
+end seeds
+
+// The command line `args` (the program's name not among them) read, or the refusal's message.
+parse_request(args: []string) -> Result[Request, string]
+    val cmit = long_option("cc", "path", "the compiler under test (required)")
+    val flag = long_option("flag", "arg", "an argument added to every compile; may be given more than once")
+    val known = long_option("known", "file", "the list of programs skipped or known to fail")
+    val work = long_option("work", "dir", "a scratch directory the programs are built and run in (required)")
+    val jobs = long_option("jobs", "n", "programs run at once (default 4)")
+    val only = long_option("only", "program", "run only this program; may be given more than once")
+    val std = long_option("std", "c17|c23", "build only this edition (default both)")
+    val timeout = long_option("timeout", "ms", "a run's time limit (default 30000)")
+    val compile_timeout = long_option("compile-timeout", "ms", "a compile's time limit (default 120000)")
+    val reference = long_option("reference", "path", "csmith: the compiler whose build is the reference (default clang)")
+    val reference_timeout = long_option("reference-timeout", "ms", "csmith: the reference run's limit, past which the seed is skipped (default 5000)")
+    val csmith = long_option("csmith", "path", "csmith: the generator")
+    val csmith_arg = long_option("csmith-arg", "arg", "csmith: an argument for the generator; may be given more than once")
+    val range = long_option("seeds", "a-b", "csmith: the seeds (default 1-1000)")
+    val spec = options("extsuite", [cmit, flag, known, work, jobs, only, std, timeout, compile_timeout,
+        reference, reference_timeout, csmith, csmith_arg, range],
+        operands = "c-testsuite <clone> | llvm <clone> | csmith",
+        about = "Compiles each C program of a suite with --cc at -O0, -O1 and -O2 and at -std=c17 and -std=c23,\nruns it under a time limit and holds it to its reference output and to the list of known failures.\nExits 1 on a failure the list does not name and on a listed one that passes.")
+    var r = Request("", "", "", "", 4, [], 1, 1000,
+        Settings("", [], "clang", "", [], ["c17", "c23"], 120000, 30000, 5000), false, help(spec))
+    var argv: Buf[string] = buf()
+
+    argv.push("extsuite")
+    argv.extend(args)
+
+    val p = parse(spec, argv.into_view()) match
+        Ok(Ready(p)) -> p
+        Ok(HelpRequested) ->
+            r.help = true
+            return Ok(r)
+        Ok(VersionRequested) -> return Err("internal error: the scanner answered version for an option not declared")
+        Err(e) -> return Err(e.message())
+
+    if p.positionals.len == 0 then return Err("no suite: c-testsuite, llvm or csmith")
+
+    r.suite = p.positionals[0]
+
+    var operands: usize = 2
+
+    if r.suite == "csmith" then
+        operands = 1
+    else if r.suite != "c-testsuite" && r.suite != "llvm" then
+        return Err(s"'${r.suite}' is not a suite: c-testsuite, llvm or csmith")
+
+    if p.positionals.len < operands then return Err(s"${r.suite} needs the clone's directory")
+
+    if p.positionals.len > operands then return Err(s"unexpected argument '${p.positionals[operands]}'")
+
+    if operands == 2 then r.root = p.positionals[1]
+
+    r.settings.cc = p.value(cmit).unwrap_or("")
+    r.work = p.value(work).unwrap_or("")
+
+    if r.settings.cc.len == 0 then return Err("--cc is required")
+
+    if r.work.len == 0 then return Err("--work is required")
+
+    r.settings.flags = p.values(flag)
+    r.known = p.value(known).unwrap_or("")
+    r.only = p.values(only)
+
+    p.value(jobs) match
+        Some(t) -> r.jobs = number("jobs", t, 1)?
+        None -> ()
+
+    p.value(std) match
+        Some(t) ->
+            if t != "c17" && t != "c23" then return Err(s"--std is c17 or c23, not '${t}'")
+
+            r.settings.stds = [t]
+        None -> ()
+
+    p.value(timeout) match
+        Some(t) -> r.settings.timeout = number("timeout", t, 1)?
+        None -> ()
+
+    p.value(compile_timeout) match
+        Some(t) -> r.settings.compile_timeout = number("compile-timeout", t, 1)?
+        None -> ()
+
+    p.value(reference_timeout) match
+        Some(t) -> r.settings.reference_timeout = number("reference-timeout", t, 1)?
+        None -> ()
+
+    r.settings.reference = p.value_or(reference, "clang")
+    r.settings.csmith = p.value(csmith).unwrap_or("")
+    r.settings.csmith_args = p.values(csmith_arg)
+
+    p.value(range) match
+        Some(t) ->
+            val (a, b) = seeds(t)?
+
+            r.first = a
+            r.last = b
+        None -> ()
+
+    if r.suite == "csmith" && r.settings.csmith.len == 0 then return Err("csmith needs --csmith")
+
+    Ok(r)
+end parse_request
+
+// The programs the request's suite holds, cut to `--only`'s.
+private chosen(r: Request) -> Result[Buf[Program], string]
+    val all = if r.suite == "c-testsuite" then
+        c_testsuite_programs(r.root)?
+    else if r.suite == "llvm" then
+        llvm_programs(r.root)?
+    else
+        seeded_programs(r.first, r.last)
+
+    if r.only.len == 0 then return Ok(all)
+
+    var out: Buf[Program] = buf()
+
+    for name in r.only
+        var found = false
+
+        for p in all.view()
+            if p.name == name then
+                out.push(p)
+                found = true
+
+        if !found then return Err(s"no program ${name} in the suite")
+
+    Ok(out)
+end chosen
+
+// The listed programs the suite does not have. Only a whole run can tell, so none under `--only`, and
+// none for csmith, whose list names seeds a shorter range need not reach.
+absent(r: Request, programs: []const Program, entries: []const Entry) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if r.only.len > 0 || r.suite == "csmith" then return out
+
+    for e in entries
+        var found = false
+
+        for p in programs
+            if p.name == e.program then found = true
+
+        if !found then out.push(e.program)
+
+    out
+end absent
+
+// The verdict and line of one program from the outcomes its child reported.
+report(program: string, entry: Option[Entry], outcomes: []const Outcome, stds: []const string) -> (Verdict, string)
+    if outcomes.len == 1 && outcomes[0].config == "all" then
+        val o = outcomes[0]
+
+        if o.code == "skip" then return (Skip, s"SKIP ${program}: ${o.detail}")
+
+        return (Fail, s"FAIL ${program}: ${o.code}: ${o.detail}")
+
+    val verdict = judge(entry, outcomes, stds)
+
+    (verdict, program_line(program, verdict, entry, outcomes))
+end report
+
+// A child at work, on the program at `index`.
+private struct Worker
+    index: usize
+    child: &Spawned
+end Worker
+
+// Every program of `programs` run, at most `r.jobs` at once, each in a child of this process that
+// writes its outcomes to a file, and the lines printed in the programs' order. Answers the tally.
+run_suite(r: Request, programs: []const Program, entries: []const Entry) -> Result[Tally, string]
+    make_dir_all(r.work) match
+        Ok(_) -> ()
+        Err(e) -> return Err(s"cannot make ${r.work}: ${e}")
+
+    var lines: Buf[string] = buf()
+    var done: Buf[bool] = buf()
+    var tally = Tally()
+
+    for p in programs
+        lines.push("")
+        done.push(false)
+
+    var running: Buf[Worker] = buf()
+    var next: usize = 0
+    var printed: usize = 0
+
+    while printed < programs.len
+        while next < programs.len && running.len() < usize(r.jobs)
+            val entry = entry_for(entries, programs[next].name)
+            val skipped = entry match
+                Some(e) -> is_skip(e)
+                None -> false
+
+            if skipped then
+                lines[next] = program_line(programs[next].name, Skip, entry, [])
+                count(&tally, Skip)
+                done[next] = true
+            else
+                flush()
+
+                fork() match
+                    Ok(InChild) ->
+                        val outcomes = run_program(r.settings, programs[next], s"${r.work}/${next}")
+
+                        _ = write_text(s"${r.work}/${next}.result", encode_outcomes(outcomes.view()))
+                        exit_now(0)
+                    Ok(InParent(child)) -> running.push(Worker(next, child))
+                    Err(e) -> return Err(s"cannot fork: ${e}")
+
+            next += 1
+
+        var i: usize = 0
+        var reaped = false
+
+        while i < running.len()
+            val index = running[i].index
+            val ended = running[i].child.try_wait() match
+                Ok(Some(st)) -> Some(st)
+                Ok(None) -> None
+                Err(e) -> return Err(s"cannot wait for a child: ${e}")
+
+            ended match
+                Some(st) ->
+                    val (verdict, line) = gather(r, programs[index], entries, index, st)
+
+                    lines[index] = line
+                    count(&tally, verdict)
+                    done[index] = true
+                    _ = running.remove(i)
+                    reaped = true
+                None -> i += 1
+
+        while printed < programs.len && done[printed]
+            print(lines[printed] + "\n")
+            printed += 1
+
+            if printed % 100 == 0 then print(s"progress: ${printed}/${programs.len}\n")
+
+        flush()
+
+        if !reaped && printed < programs.len then sleep(millis(10))
+
+    Ok(tally)
+end run_suite
+
+// The verdict and line of the program a child ran, from the file it wrote.
+private gather(r: Request, p: Program, entries: []const Entry, index: usize, st: Status) -> (Verdict, string)
+    val path = s"${r.work}/${index}.result"
+    val entry = entry_for(entries, p.name)
+
+    if !st.ok() then return (Fail, s"FAIL ${p.name}: harness: the child running it ${st}")
+
+    val text = read_text(path) match
+        Ok(t) -> t
+        Err(e) -> return (Fail, s"FAIL ${p.name}: harness: cannot read ${path}: ${e}")
+
+    _ = remove_file(path)
+
+    decode_outcomes(text) match
+        Ok(o) -> report(p.name, entry, o.view(), r.settings.stds)
+        Err(why) -> (Fail, s"FAIL ${p.name}: harness: ${why}")
+end gather
+
+// `extsuite` with the arguments `args`: 0 when the run passes, 1 when it fails, 2 when it cannot run.
+extsuite_main(args: []string) -> int
+    val r = parse_request(args) match
+        Ok(r) -> r
+        Err(e) ->
+            eprint(s"extsuite: ${e}\n")
+            return 2
+
+    if r.help then
+        print(r.usage)
+        return 0
+
+    var listed: Buf[Entry] = buf()
+
+    if r.known.len > 0 then
+        val text = read_text(r.known) match
+            Ok(t) -> t
+            Err(e) ->
+                eprint(s"extsuite: cannot read ${r.known}: ${e}\n")
+                return 2
+
+        parse_known(r.known, text) match
+            Ok(e) -> listed = e
+            Err(why) ->
+                eprint(s"extsuite: ${why}\n")
+                return 2
+
+    val programs = chosen(r) match
+        Ok(p) -> p
+        Err(e) ->
+            eprint(s"extsuite: ${e}\n")
+            return 2
+
+    var tally = run_suite(r, programs.view(), listed.view()) match
+        Ok(t) -> t
+        Err(e) ->
+            eprint(s"extsuite: ${e}\n")
+            return 2
+
+    for name in absent(r, programs.view(), listed.view()).view()
+        print(s"STALE ${name}: listed, and the suite has no such program\n")
+        tally.stale += 1
+
+    print(summary(r.suite, tally) + "\n")
+    flush()
+
+    if run_failed(tally) then 1 else 0
+end extsuite_main

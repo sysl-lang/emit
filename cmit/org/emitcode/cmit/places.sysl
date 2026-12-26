@@ -1,0 +1,324 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.{max, min}
+
+// What an initializer has given an object so far, found by where in the object it is. Designators may
+// name subobjects in any order and name one again (§6.7.9p19), so each asks what was given before in
+// its own bytes; the answer costs what is there, not what the whole initializer gave (D2298). The
+// flattening (`lower_init.sysl`) and the `constexpr` fold (`check_constexpr.sysl`) both keep these.
+//
+// GNU's `[lo ... hi]` gives the same thing to many elements, which are kept as one `Box` however many
+// they are, and cut where a later initializer replaces some of them (D2420).
+
+// The bytes one block of a `Places` holds at its lowest level; each level's blocks are twice the one
+// below's.
+private val block_size: u64 = 64
+
+// Numbers, each over a stretch of the object. A number is kept at the lowest level whose blocks are as
+// long as its stretch, in the block its stretch begins in, so it is found from there or the block after.
+struct Places
+    // The numbers of each block, by its index and level: where each stretch begins, how long it is, and
+    // the number.
+    blocks: Map[u64, Buf[(u64, u64, u64)]] = map()
+    // The levels that have been used.
+    levels: Buf[u64] = buf()
+
+    // `what` at the byte `off`.
+    put(self, off: u64, what: u64)
+        self.put_over(off, 1, what)
+
+    // `what` over the `len` bytes from `off` on.
+    put_over(self, off: u64, len: u64, what: u64)
+        var level: u64 = 0
+
+        while block_size << level < len
+            level += 1
+
+        var used = false
+
+        for l in self.levels
+            if l == level then used = true
+
+        if !used then self.levels.push(level)
+
+        val key = block_key(off / (block_size << level), level)
+
+        self.blocks.get(key) match
+            Some(list) -> list.push((off, len, what))
+            None ->
+                var list: Buf[(u64, u64, u64)] = buf()
+
+                list.push((off, len, what))
+                self.blocks.put(key, list)
+    end put_over
+
+    // Takes out the numbers whose stretches meet the `n` bytes from `off` on, and answers them, each with
+    // where it began.
+    take(self, off: u64, n: u64) -> Buf[(u64, u64)]
+        var out: Buf[(u64, u64)] = buf()
+
+        if n == 0 || self.blocks.is_empty() then return out
+
+        for level in self.levels
+            self.take_level(level, off, n, out)
+
+        out
+    end take
+
+    private take_level(self, level: u64, off: u64, n: u64, out: Buf[(u64, u64)])
+        val size = block_size << level
+        val first = if off >= size then (off - size) / size else 0
+        val last = (off + n - 1) / size
+
+        // A range of more blocks than there are is looked for among those there are.
+        if last - first >= u64(self.blocks.len())
+            var there: Buf[u64] = buf()
+
+            for (key, _) in self.blocks
+                if key & 63 == level && key >> 6 >= first && key >> 6 <= last then there.push(key)
+
+            for key in there do self.take_block(key, off, n, out)
+        else
+            for b in first..last do self.take_block(block_key(b, level), off, n, out)
+    end take_level
+
+    private take_block(self, key: u64, off: u64, n: u64, out: Buf[(u64, u64)])
+        val list = self.blocks.get(key) match
+            Some(list) -> list
+            None -> return
+        var kept: Buf[(u64, u64, u64)] = buf()
+
+        for (at, len, what) in list
+            if at + len > off && at < off + n then out.push((at, what)) else kept.push((at, len, what))
+
+        if kept.is_empty() then self.blocks.remove(key) else self.blocks.put(key, kept)
+    end take_block
+end Places
+
+private block_key(b: u64, level: u64) -> u64 = (b << 6) + level
+
+// A subobject and those like it in the other elements of the designator ranges it is in: the offset of
+// the lowest, and each range as how many elements and how far apart, more than one element each. One in
+// no range has no dimension.
+struct Box
+    at: u64
+    dims: Buf[(u64, u64)] = buf()
+
+// The subobjects a later initializer gives again, each `n` bytes: the offset of the lowest, and every
+// array around them, outermost first, as how many of its elements they are in, how long one is, and
+// where the lowest of those begins. An array that matters to no box, none being in a range there, may be
+// left out.
+struct Drop
+    at: u64
+    n: u64
+    levels: Buf[(u64, u64, u64)] = buf()
+
+// The subobjects of `d` as a box.
+box_of_drop(d: Drop) -> Box
+    var dims: Buf[(u64, u64)] = buf()
+
+    for (count, stride, _) in d.levels
+        if count > 1 then dims.push((count, stride))
+
+    Box(d.at, dims)
+end box_of_drop
+
+// How far above the lowest element the highest lies.
+span_of(dims: Buf[(u64, u64)]) -> u64
+    var span: u64 = 0
+
+    for (count, stride) in dims
+        span += (count - 1) * stride
+
+    span
+end span_of
+
+// How many elements the ranges `dims` take a subobject to.
+copies_of(dims: Buf[(u64, u64)]) -> u64
+    var n: u64 = 1
+
+    for (count, _) in dims
+        n *= count
+
+    n
+end copies_of
+
+// How far above the lowest element the `k`th of them lies.
+ahead_of(dims: Buf[(u64, u64)], k: u64) -> u64
+    var rest = k
+    var ahead: u64 = 0
+
+    for (count, stride) in dims
+        ahead += (rest % count) * stride
+        rest /= count
+
+    ahead
+end ahead_of
+
+// The elements of `b`, each `len` bytes, that lie whole in one of `d`'s subobjects, and those that don't;
+// `None` when none does. At each array around `d`'s subobjects, `b`'s lowest element says where in the
+// array `b` begins, so which of its indices are among `d`'s; a range of `b`'s that is no such array is
+// one inside them.
+split_box(b: Box, len: u64, d: Drop) -> Option[(Box, Buf[Box])]
+    // Nothing lies in a subobject of no bytes, GNU's empty struct, whose arrays have a stride of 0.
+    if d.n == 0 then return None
+
+    var taken: Buf[bool] = buf()
+
+    for _ in b.dims
+        taken.push(false)
+
+    var low = i64.wrap(b.at)
+    // For each array around `d`'s subobjects: `b`'s count there and which of its indices are in: `lo..<hi`.
+    var cuts: Buf[(u64, u64, u64, u64)] = buf()
+
+    for (count, stride, start) in d.levels
+        var mine: u64 = 1
+
+        for i in 0..<b.dims.len()
+            if !taken[i] && b.dims[i].1 == stride
+                mine = b.dims[i].0
+                taken[i] = true
+                break
+
+        val step = i64.wrap(stride)
+        val away = low - i64.wrap(start)
+        val k = if away >= 0 then away / step else -((step - 1 - away) / step)
+        val lo = max(i64(0), -k)
+        val hi = min(i64.wrap(mine), i64.wrap(count) - k)
+
+        if lo >= hi then return None
+
+        low -= k * step
+        cuts.push((stride, mine, u64.wrap(lo), u64.wrap(hi)))
+
+    var inner: Buf[(u64, u64)] = buf()
+
+    for i in 0..<b.dims.len()
+        if !taken[i] then inner.push(b.dims[i])
+
+    val away = low - i64.wrap(d.at)
+
+    if away < 0 || u64.wrap(away) + span_of(inner) + len > d.n then return None
+
+    var out: Buf[Box] = buf()
+
+    // What is outside at one array: within at every one before it, and whole in every one after.
+    for i in 0..<cuts.len()
+        val (_, mine, lo, hi) = cuts[i]
+
+        if lo > 0 then out.push(cut_box(b.at, cuts, i, 0, lo, inner))
+        if hi < mine then out.push(cut_box(b.at, cuts, i, hi, mine, inner))
+
+    Some((cut_box(b.at, cuts, cuts.len(), 0, 0, inner), out))
+end split_box
+
+// The part of the box at `at`, cut as `cuts` say, that is within at the arrays before `i`, takes the
+// indices `from..<to` at array `i`, and all of them after it.
+private cut_box(at: u64, cuts: Buf[(u64, u64, u64, u64)], i: usize, from: u64, to: u64, inner: Buf[(u64, u64)]) -> Box
+    var low = at
+    var dims: Buf[(u64, u64)] = buf()
+
+    for k in 0..<cuts.len()
+        val (stride, mine, lo, hi) = cuts[k]
+        val (first, past) = if k < i then (lo, hi) elif k == i then (from, to) else (u64(0), mine)
+
+        low += first * stride
+
+        if past - first > 1 then dims.push((past - first, stride))
+
+    for d in inner
+        dims.push(d)
+
+    Box(low, dims)
+end cut_box
+
+// `d` narrowed to the subobjects of `inside`, which are some of its own.
+private narrowed(d: Drop, inside: Box) -> Drop
+    var levels: Buf[(u64, u64, u64)] = buf()
+    var shift: u64 = 0
+
+    for (_, stride, start) in d.levels
+        val k = (inside.at - start - shift) / stride
+        var count: u64 = 1
+
+        for (c, s) in inside.dims
+            if s == stride then count = c
+
+        shift += k * stride
+        levels.push((count, stride, start + shift))
+
+    Drop(inside.at, d.n, levels)
+end narrowed
+
+// A union holding its member at `member`, record `id`, `len` bytes, in each element of `box`.
+struct Held
+    id: usize
+    member: u64
+    len: u64
+    box: Box
+
+// The member each union entered holds, by where it is and its record: one union may be at another's
+// offset, inside it.
+struct UnionsHeld
+    items: Buf[Held] = buf()
+    places: Places = Places()
+
+    private add(self, h: Held)
+        self.places.put_over(h.box.at, span_of(h.box.dims) + 1, u64(self.items.len()))
+        self.items.push(h)
+
+    // The member the union of record `id`, `len` bytes, at `off` holds, if one was entered there on its
+    // own, as the `constexpr` fold enters every one.
+    held(self, off: u64, id: usize, len: u64) -> Option[u64]
+        var out: Option[u64] = None
+
+        for (at, i) in self.places.take(off, len)
+            val h = self.items[usize(i)]
+
+            if h.id == id && h.box.at == off then out = Some(h.member)
+
+            self.places.put_over(at, span_of(h.box.dims) + 1, i)
+
+        out
+    end held
+
+    // The unions of record `id` that are `d`'s subobjects hold the member at `pos` from here on.
+    hold(self, d: Drop, id: usize, pos: u64)
+        self.add(Held(id, pos, d.n, box_of_drop(d)))
+
+    // Lets go of what the unions of record `id` that are `d`'s subobjects hold, as they are about to take
+    // the member at `pos`: answers those of them that held another.
+    release(self, d: Drop, id: usize, pos: u64) -> Buf[Drop]
+        val box = box_of_drop(d)
+        var others: Buf[Drop] = buf()
+
+        for (at, i) in self.places.take(box.at, span_of(box.dims) + d.n)
+            val h = self.items[usize(i)]
+            val cut = if h.id == id then split_box(h.box, h.len, d) else None
+
+            cut match
+                Some((inside, outside)) ->
+                    for o in outside do self.add(Held(h.id, h.member, h.len, o))
+
+                    if h.member != pos then others.push(narrowed(d, inside))
+                None -> self.places.put_over(at, span_of(h.box.dims) + 1, i)
+
+        others
+    end release
+
+    // Forgets what the unions in the objects `t` that are `d`'s subobjects hold, though not what a union
+    // around one at the same offset does.
+    forget(self, tables: TypeTables, t: CType, d: Drop)
+        for (at, i) in self.places.take(d.at, span_of(box_of_drop(d).dims) + d.n)
+            val h = self.items[usize(i)]
+            val cut = if tables.holds_record(t, h.id) then split_box(h.box, h.len, d) else None
+
+            cut match
+                Some((_, outside)) ->
+                    for o in outside do self.add(Held(h.id, h.member, h.len, o))
+                None -> self.places.put_over(at, span_of(h.box.dims) + 1, i)
+    end forget
+end UnionsHeld

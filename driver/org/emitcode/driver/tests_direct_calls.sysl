@@ -1,0 +1,111 @@
+module org.emitcode.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import org.emitcode.ir.{parse_module}
+import org.emitcode.opt.{OptLevel, O0, O1, O2, module_phase, optimise}
+import org.emitcode.interp.{run_func, default_options}
+
+// `call.indirect` of a function's own address, run natively (D2180–D2182): EMIT's object linked by the
+// system's linker with one Apple clang made, so that a `bl` places what a `blr` did, and a `weak`
+// definition EMIT holds gives way to clang's strong one.
+
+private val PT = "layout %pt = struct { i64 @0, i64 @8 } size 16 align 8\n"
+
+private val CALLS = "emit 1\n" + PT +
+    "decl @c_two(i64) -> (i64, i64)\n" +
+    "decl @c_ten(i64, i64, i64, i64, i64, i64, i64, i64, i64, i32) -> i64\n" +
+    "decl @c_var(i32, ...) -> i64\n" +
+    "func @e_weak() -> i64 weak {\n    ret i64 1\n}\n" +
+    "func @e_kept() -> i64 weak {\n    ret i64 5\n}\n" +
+    "func @e_two() -> i64 export {\n" +
+    "    %a, %b = call.indirect (i64) -> (i64, i64), @c_two(i64 40)\n" +
+    "    %h = mul.wrap %a, i64 100\n    %r = add.wrap %h, %b\n    ret %r\n}\n" +
+    "func @e_ten() -> i64 export {\n" +
+    "    %r = call.indirect (i64, i64, i64, i64, i64, i64, i64, i64, i64, i32) -> i64, " +
+    "@c_ten(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8, i64 100, i32 7)\n" +
+    "    ret %r\n}\n" +
+    "func @e_var() -> i64 export {\n" +
+    "    slot $p : 16 align 8\n\n    %p = addr $p\n    store i64 3, %p, align 8\n" +
+    "    %q = ptr.add %p, i64 8\n    store i64 4, %q, align 8\n" +
+    // 2^65 + 9: the high half is 2.
+    "    %r = call.indirect (i32, ..., i128, byval %pt) -> i64, @c_var(i32 2, i128 36893488147419103241, %p)\n" +
+    "    ret %r\n}\n" +
+    "func @e_over() -> i64 export {\n    %r = call.indirect () -> i64, @e_weak()\n    ret %r\n}\n" +
+    "func @e_under() -> i64 export {\n    %r = call.indirect () -> i64, @e_kept()\n    ret %r\n}\n"
+
+private val C_SIDE = "#include <stdarg.h>\n#include <stdio.h>\n" +
+    "typedef struct { long x, y; } pt;\ntypedef struct { long a, b; } two;\n" +
+    "two c_two(long v) { two t = { v, v + 1 }; return t; }\n" +
+    "long c_ten(long a, long b, long c, long d, long e, long f, long g, long h, long i, int j) { return i - a + j; }\n" +
+    "long c_var(int n, ...) { va_list ap; va_start(ap, n); __int128 w = va_arg(ap, __int128); pt p = va_arg(ap, pt); va_end(ap);\n" +
+    "    return (long)(w >> 64) * 1000 + (long)w * 100 + p.x * 10 + p.y; }\n" +
+    "long e_weak(void) { return 99; }\n" +
+    "long e_two(void), e_ten(void), e_var(void), e_over(void), e_under(void);\n" +
+    "int main(void) { printf(\"%ld %ld %ld %ld %ld\\n\", e_two(), e_ten(), e_var(), e_over(), e_under()); return 0; }\n"
+
+private built(level: OptLevel) -> string
+    val dir = temp_dir("emit-direct-").unwrap()
+    val m = parse_module(CALLS, 64).unwrap()
+    var got = write_object_at(m, dir + "/e.o", level) match
+        Ok(_) -> ""
+        Err(e) -> "emit: " + e
+
+    if got == ""
+        write_text(dir + "/c.c", C_SIDE).unwrap()
+
+        val cc = run_tool("clang", ["-std=c23", "-arch", "arm64", "-O2", "-w", "-c", dir + "/c.c", "-o", dir + "/c.o"])
+
+        if cc != "exit 0\n" then got = "clang: " + cc
+
+    if got == ""
+        got = link([dir + "/c.o", dir + "/e.o"], dir + "/p") match
+            Ok(_) -> run_tool(dir + "/p", [])
+            Err(e) -> "link: " + e
+
+    remove_dir_all(dir).unwrap()
+    got
+end built
+
+@test
+direct_calls_into_a_clang_object()
+    for level in [O0, O1, O2]
+        assert_eq(built(level), "exit 0\n4041 106 2934 99 5\n")
+
+// -- the interpreter ------------------------------------------------------------------------------------
+
+private val OWN = "emit 1\n" + PT +
+    "func @two(%v: i64) -> (i64, i64) {\n    %w = add.wrap %v, i64 1\n    ret %v, %w\n}\n" +
+    "func @sum(%n: i32, ...) -> i64 {\n    slot $ap : 8 align 8\n    slot $p : 16 align 8\n\n" +
+    "    %ap = addr $ap\n    va.start %ap\n    %w = va.arg i128, %ap\n    %p = addr $p\n    va.arg %pt, %ap into %p\n    va.end %ap\n" +
+    "    %l = trunc.wrap i64, %w\n    %x = load i64, %p, align 8\n    %r = add.wrap %l, %x\n    ret %r\n}\n" +
+    "func @main() -> i64 export {\n    slot $q : 16 align 8\n\n    %q = addr $q\n    store i64 30, %q, align 8\n" +
+    "    %a, %b = call.indirect (i64) -> (i64, i64), @two(i64 4)\n" +
+    "    %s = call.indirect (i32, ..., i128, byval %pt) -> i64, @sum(i32 2, i128 11, %q)\n" +
+    "    %t = add.wrap %a, %b\n    %u = add.wrap %t, %s\n    ret %u\n}\n"
+
+private interpreted(level: OptLevel) -> string
+    val m = parse_module(OWN, 64).unwrap()
+    val r = module_phase(m, level)
+
+    if r.refused != "" then return r.refused
+
+    val e = optimise(m, level, (pass: string) -> "")
+
+    if e != "" then return e
+
+    run_func(m, "main", buf(), default_options()).text()
+
+@test
+direct_calls_give_the_interpreter_the_same_answer_at_every_level()
+    for level in [O0, O1, O2]
+        assert_eq(interpreted(level), "ret i64 50")
+
+@test
+direct_calls_give_the_same_answer_natively()
+    val text = OWN.split("@main() -> i64 export").join("@run() -> i64") +
+        "func @main() -> i32 export {\n    %r = call @run()\n    %c = trunc.wrap i32, %r\n    ret %c\n}\n"
+
+    for level in [O0, O1, O2]
+        assert_eq(native_module_at(parse_module(text, 64).unwrap(), level), "exit 50\n")

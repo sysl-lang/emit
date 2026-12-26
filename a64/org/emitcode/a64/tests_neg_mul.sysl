@@ -1,0 +1,496 @@
+module org.emitcode.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import org.emitcode.ir.{Module, parse_module, ValueId, NOWHERE}
+import org.emitcode.interp.{IVal, run_func, default_options, EReturned}
+import org.emitcode.opt.{OptLevel, O0, O1, O2}
+
+// Negation and multiplication by a constant (D2430–D2434): a subtraction from 0 is `neg`, with its operand
+// shifted where that saves the shift, and a product by a constant next to a power of two is the shifted
+// `add`, `sub` or `neg` where the description prices it no dearer than the constant and `mul`.
+
+// `@main(params) -> result` with `body` compiled at `l` as far as selection: its instructions, the
+// arguments' arrivals left out, joined by `; `, without the results' classes.
+private code_at(params: string, result: string, body: string, l: OptLevel) -> string
+    val m = parse_module(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n", 64).unwrap()
+    var out: Buf[string] = buf()
+
+    for line in print_mir(compile_with(m, Checks(true, None, l)).unwrap()).split("\n")
+        if line.starts_with("    ") && !line.contains(" = arg ") then out.push(replace_all(replace_all(line[4..<line.len], ":gpr32", ""), ":gpr64", ""))
+
+    out.join("; ")
+
+private code(params: string, result: string, body: string) -> string = code_at(params, result, body, O1)
+
+// One operand, at 32 bits.
+private w1(body: string) -> string = code("%a: i32", "i32", body + "\nret %r")
+
+private w2(body: string) -> string = code("%a: i32, %b: i32", "i32", body + "\nret %r")
+
+// `%a` of type `ty` times `k`.
+private times(ty: string, k: string) -> string = code(s"%a: ${ty}", ty, s"%r = mul.wrap %a, ${ty} ${k}\nret %r")
+
+// -- negation -------------------------------------------------------------------------------------------
+
+@test
+neg_a_subtraction_from_zero_is_neg()
+    for (ty, s, r) in [("i32", "w", "w0"), ("i64", "x", "x0")]
+        for op in [s"sub.wrap ${ty} 0, %a", s"sub.poison.s ${ty} 0, %a", "neg.wrap %a", "neg.poison.s %a"]
+            assert_eq(code(s"%a: ${ty}", ty, s"%r = ${op}\nret %r"), s"%r = neg.${s} %a; ret ${r}: %r")
+
+        // One that does not wrap as unsigned is 0.
+        for op in [s"sub.poison.u ${ty} 0, %a", s"sub.poison.su ${ty} 0, %a", "neg.poison.u %a"]
+            assert_eq(code(s"%a: ${ty}", ty, s"%r = ${op}\nret %r"), s"%0 = movz.${s} 0x0; ret ${r}: %0")
+
+// `-O0` has no rules, and the selector reads the zero register all the same.
+@test
+neg_a_subtraction_from_zero_is_neg_at_o0()
+    assert_eq(code_at("%a: i32", "i32", "%r = sub.wrap i32 0, %a\nret %r", O0), "%r = neg.w %a; ret w0: %r")
+    assert_eq(code_at("%a: i64", "i64", "%r = sub.poison.s i64 0, %a\nret %r", O0), "%r = neg.x %a; ret x0: %r")
+    // 1 is no register.
+    assert_eq(code_at("%a: i32", "i32", "%r = sub.wrap i32 1, %a\nret %r", O0), "%0 = movz.w 0x1; %r = sub.w %0, %a; ret w0: %r")
+
+// Checked, it is `negs`, with the condition `subs` from 0 would leave.
+@test
+neg_a_checked_subtraction_from_zero_is_negs()
+    for l in [O0, O1]
+        assert_eq(code_at("%a: i32", "i32", "%r = sub.trap.s i32 0, %a\nret %r", l), "%r = negs.w %a; b.vs ^trap, ^0; ret w0: %r; brk 2")
+        assert_eq(code_at("%a: i64", "i64", "%r = sub.trap.u i64 0, %a\nret %r", l), "%r = negs.x %a; b.lo ^trap, ^0; ret x0: %r; brk 2")
+        assert_eq(code_at("%a: i64", "(i64, i1)", "%r, %o = sub.flag.u i64 0, %a\nret %r, %o", l), "%r = negs.x %a; %o = cset.w lo; ret x0: %r, w1: %o")
+
+@test
+neg_of_a_shifted_operand_is_one_instruction()
+    assert_eq(w1("%s = shl.mod %a, i32 3\n%r = sub.wrap i32 0, %s"), "%r = neg.w %a, lsl 3; ret w0: %r")
+    assert_eq(w1("%s = shr.u.mod %a, i32 31\n%r = sub.wrap i32 0, %s"), "%r = neg.w %a, lsr 31; ret w0: %r")
+    assert_eq(w1("%s = shr.s.mod %a, i32 1\n%r = neg.poison.s %s"), "%r = neg.w %a, asr 1; ret w0: %r")
+    assert_eq(code("%a: i64", "i64", "%s = shl.poison %a, i64 63\n%r = sub.wrap i64 0, %s\nret %r"), "%r = neg.x %a, lsl 63; ret x0: %r")
+    // A shift something else reads is made once, and `neg` reads it.
+    assert_eq(code("%a: i32", "(i32, i32)", "%s = shl.mod %a, i32 3\n%r = sub.wrap i32 0, %s\nret %r, %s"), "%s = lsl.w %a, 3; %r = neg.w %s; ret w0: %r, w1: %s")
+    // No arithmetic instruction rotates its operand.
+    assert_eq(w1("%s = rotr %a, i32 5\n%r = sub.wrap i32 0, %s"), "%s = ror.w %a, 5; %r = neg.w %s; ret w0: %r")
+
+// `x - 0`, `0 - 0`, `0 - k`, and a negation of a negation, of a difference, and as an operand.
+@test
+neg_the_neighbours_are_one_operation()
+    assert_eq(w1("%r = sub.wrap %a, i32 0"), "ret w0: %a")
+    assert_eq(w1("%r = sub.wrap i32 0, i32 0"), "%0 = movz.w 0x0; ret w0: %0")
+    assert_eq(w1("%r = sub.wrap i32 0, i32 5"), "%0 = movn.w 0x4; ret w0: %0")
+
+    for (m, n) in [("wrap", "wrap"), ("wrap", "poison.s"), ("poison.s", "wrap"), ("poison.s", "poison.s")]
+        assert_eq(w1(s"%n = sub.${n} i32 0, %a\n%r = sub.${m} i32 0, %n"), "ret w0: %a")
+        assert_eq(w1(s"%n = neg.${n} %a\n%r = sub.${m} i32 0, %n"), "ret w0: %a")
+        assert_eq(w2(s"%n = sub.${n} %a, %b\n%r = sub.${m} i32 0, %n"), "%r = sub.w %b, %a; ret w0: %r")
+        assert_eq(w2(s"%n = sub.${n} i32 0, %b\n%r = sub.${m} %a, %n"), "%r = add.w %a, %b; ret w0: %r")
+        assert_eq(w2(s"%n = sub.${n} i32 0, %b\n%r = add.${m} %a, %n"), "%r = sub.w %a, %b; ret w0: %r")
+        assert_eq(w2(s"%n = sub.${n} i32 0, %b\n%r = add.${m} %n, %a"), "%r = sub.w %a, %b; ret w0: %r")
+
+// -- products -------------------------------------------------------------------------------------------
+
+// One more than a power of two, one away from it across 0, and a power negated: one instruction.
+@test
+mul_by_a_constant_one_shifted_operand_computes()
+    for (ty, s, r) in [("i32", "w", "w0"), ("i64", "x", "x0")]
+        for (k, by) in [("3", "1"), ("5", "2"), ("9", "3"), ("65537", "16"), ("1073741825", "30")]
+            assert_eq(times(ty, k), s"%r = add.${s} %a, %a, lsl ${by}; ret ${r}: %r")
+
+        for (k, by) in [("-3", "2"), ("-7", "3"), ("-65535", "16")]
+            assert_eq(times(ty, k), s"%r = sub.${s} %a, %a, lsl ${by}; ret ${r}: %r")
+
+        for (k, by) in [("-2", "1"), ("-8", "3"), ("-65536", "16")]
+            assert_eq(times(ty, k), s"%r = neg.${s} %a, lsl ${by}; ret ${r}: %r")
+
+        assert_eq(times(ty, "-1"), s"%r = neg.${s} %a; ret ${r}: %r")
+
+    assert_eq(times("i64", "4611686018427387905"), "%r = add.x %a, %a, lsl 62; ret x0: %r")
+    // 1 - 2³¹ and 1 + 2³¹ are one number at 32 bits, and one instruction either way.
+    assert_eq(times("i32", "-2147483647"), "%r = sub.w %a, %a, lsl 31; ret w0: %r")
+
+// One less than a power of two takes two instructions either way, and the price settles on the shift.
+@test
+mul_by_one_less_than_a_power_is_a_shift_and_a_subtraction()
+    assert_eq(times("i32", "7"), "%0 = lsl.w %a, 3; %r = sub.w %0, %a; ret w0: %r")
+    assert_eq(times("i64", "31"), "%0 = lsl.x %a, 5; %r = sub.x %0, %a; ret x0: %r")
+    assert_eq(times("i32", "2147483647"), "%0 = lsl.w %a, 31; %r = sub.w %0, %a; ret w0: %r")
+
+// A constant next to no power of two stays the constant and `mul`; 0, 1 and a power of two are what they were.
+@test
+mul_by_any_other_constant_is_mul()
+    for (k, c) in [("10", "movz.w 0xa"), ("11", "movz.w 0xb"), ("100", "movz.w 0x64"), ("-9", "movn.w 0x8"), ("-10", "movn.w 0x9")]
+        assert_eq(times("i32", k), s"%0 = ${c}; %r = mul.w %a, %0; ret w0: %r")
+
+    assert_eq(times("i32", "0"), "%0 = movz.w 0x0; ret w0: %0")
+    assert_eq(times("i32", "1"), "ret w0: %a")
+    assert_eq(times("i32", "2"), "%r = lsl.w %a, 1; ret w0: %r")
+    assert_eq(times("i32", "-2147483648"), "%r = lsl.w %a, 31; ret w0: %r")
+
+// `-O0` has no rules: the constant and `mul`.
+@test
+mul_by_three_is_mul_at_o0()
+    assert_eq(code_at("%a: i32", "i32", "%r = mul.wrap %a, i32 3\nret %r", O0), "%0 = movz.w 0x3; %r = mul.w %a, %0; ret w0: %r")
+
+@test
+mul_in_every_mode_is_the_shifted_add()
+    for m in ["wrap", "poison.s", "poison.u", "poison.su"]
+        assert_eq(w1(s"%r = mul.${m} %a, i32 5"), "%r = add.w %a, %a, lsl 2; ret w0: %r")
+        assert_eq(w1(s"%r = mul.${m} %a, i32 -1"), "%r = neg.w %a; ret w0: %r")
+
+// `madd` and `msub` stay where they are cheaper: `a * 31 + b` is the constant and `madd`, not three.
+@test
+mul_a_multiply_add_stays_madd()
+    assert_eq(w2("%m = mul.wrap %a, i32 31\n%r = add.wrap %m, %b"), "%0 = movz.w 0x1f; %r = madd.w %a, %0, %b; ret w0: %r")
+    assert_eq(w2("%m = mul.wrap %a, i32 100\n%r = add.wrap %m, %b"), "%0 = movz.w 0x64; %r = madd.w %a, %0, %b; ret w0: %r")
+    assert_eq(w2("%m = mul.wrap %a, i32 100\n%r = sub.wrap %b, %m"), "%0 = movz.w 0x64; %r = msub.w %a, %0, %b; ret w0: %r")
+    assert_eq(code("%a: i32, %b: i32, %c: i32", "i32", "%m = mul.wrap %a, %b\n%r = add.wrap %m, %c\nret %r"), "%r = madd.w %a, %b, %c; ret w0: %r")
+
+// A negated product added is `msub`.
+@test
+mul_a_negated_product_added_is_msub()
+    assert_eq(code("%a: i32, %b: i32, %c: i32", "i32", "%m = mul.wrap %a, %b\n%n = sub.wrap i32 0, %m\n%r = add.wrap %c, %n\nret %r"), "%r = msub.w %a, %b, %c; ret w0: %r")
+
+// A constant several products in a loop read is made for each `mul`, so a product that needs none is
+// cheaper beside them than alone, and the others keep theirs.
+@test
+mul_several_products_in_a_loop()
+    val body = "%r = loop 'l (%i = i32 0, %s = %a) -> i32 {\n%c = cmp.eq %i, %b\nif %c {\nbreak 'l %s\n}\n%x = mul.wrap %s, i32 100\n%y = mul.wrap %s, i32 3\n" +
+        "%z = xor %y, %x\n%w = mul.wrap %z, i32 100\n%j = add.wrap %i, i32 1\ncontinue 'l %j, %w\n}\nret %r"
+    val got = code("%a: i32, %b: i32", "i32", body)
+
+    assert_eq(got.split("mul.w").len, 3)
+    assert_eq(got.split("0x64").len, 3)
+    assert_eq(got.split(", lsl 1").len, 2)
+
+// -- a rotated operand (D2434) --------------------------------------------------------------------------
+
+// `add` and `sub` have no rotated operand, so none is derived; `and`, `orr` and `eor` have one.
+@test
+neg_an_arithmetic_operation_rotates_no_operand()
+    val rot = "%s = rotr %b, i32 5\n"
+
+    assert_eq(w2(rot + "%r = add.wrap %a, %s"), "%s = ror.w %b, 5; %r = add.w %a, %s; ret w0: %r")
+    assert_eq(w2(rot + "%r = sub.wrap %a, %s"), "%s = ror.w %b, 5; %r = sub.w %a, %s; ret w0: %r")
+    assert_eq(w2(rot + "%r = xor %a, %s"), "%r = eor.w %a, %b, ror 5; ret w0: %r")
+    // It is written as an object, which is where an unallocated encoding is refused.
+    assert(macho_object_with(parse_module("emit 1\nfunc @main(%a: i64, %b: i64) -> i64 export {\n%s = rotr %b, i64 9\n%r = add.wrap %a, %s\nret %r\n}\n", 64).unwrap(), Checks(true, None, O1)).is_ok())
+
+// -- narrow and wide ------------------------------------------------------------------------------------
+
+@test
+neg_a_narrow_negation_is_neg_at_a_register_width()
+    // An exported function returns a narrow value zero-extended.
+    assert_eq(code("%a: i8", "i8", "%r = sub.wrap i8 0, %a\nret %r"), "%r = neg.w %a; %0 = and.w %r, 0xff; ret w0: %0")
+    assert_eq(code("%a: i16", "i16", "%s = shl.mod %a, i16 2\n%r = sub.wrap i16 0, %s\nret %r"), "%r = neg.w %a, lsl 2; %0 = and.w %r, 0xffff; ret w0: %0")
+    assert_eq(code("%a: i8", "i8", "%r = mul.wrap %a, i8 5\nret %r"), "%r = add.w %a, %a, lsl 2; %0 = and.w %r, 0xff; ret w0: %0")
+
+// -- a narrow constant (D2477) --------------------------------------------------------------------------
+
+// A wrapping `add`, `sub` or `mul` reads the low bits alone, so a narrow constant with its top bit set
+// is widened with its sign: −4 at 16 bits is −4 at 32, not 65532.
+@test
+mul_by_a_narrow_negative_constant_is_one_instruction()
+    for (ty, mask) in [("i8", "0xff"), ("i16", "0xffff")]
+        for (k, r) in [("-4", "%r = neg.w %a, lsl 2"), ("-3", "%r = sub.w %a, %a, lsl 2"), ("-7", "%r = sub.w %a, %a, lsl 3"), ("-1", "%r = neg.w %a")]
+            assert_eq(code(s"%a: ${ty}", ty, s"%r = mul.wrap %a, ${ty} ${k}\nret %r"), s"${r}; %0 = and.w %r, ${mask}; ret w0: %0")
+
+    // The same constant written without the sign.
+    assert_eq(code("%a: i16", "i16", "%r = mul.wrap %a, i16 65532\nret %r"), "%r = neg.w %a, lsl 2; %0 = and.w %r, 0xffff; ret w0: %0")
+    // An odd width.
+    assert_eq(code("%a: i24", "i24", "%r = mul.wrap %a, i24 -4\nret %r"), "%r = neg.w %a, lsl 2; %0 = and.w %r, 0xffffff; ret w0: %0")
+
+// A negative constant added or subtracted is the other operation of an immediate, and `-O0` makes it
+// with one `movn`.
+@test
+mul_and_add_of_a_narrow_negative_constant()
+    assert_eq(code("%a: i16", "i16", "%r = add.wrap %a, i16 -1\nret %r"), "%r = sub.w %a, 1; %0 = and.w %r, 0xffff; ret w0: %0")
+    assert_eq(code("%a: i8", "i8", "%r = sub.wrap %a, i8 -100\nret %r"), "%r = add.w %a, 100; %0 = and.w %r, 0xff; ret w0: %0")
+    assert_eq(code_at("%a: i16", "i16", "%r = mul.wrap %a, i16 -4\nret %r", O0), "%0 = movn.w 0x3; %r = mul.w %a, %0; %1 = and.w %r, 0xffff; ret w0: %1")
+    // A constant with its top bit clear is what it was.
+    assert_eq(code("%a: i16", "i16", "%r = mul.wrap %a, i16 32767\nret %r"), "%0 = lsl.w %a, 15; %r = sub.w %0, %a; %1 = and.w %r, 0xffff; ret w0: %1")
+
+// -- a negated product (D2475) --------------------------------------------------------------------------
+
+@test
+mneg_is_a_negated_product()
+    for (ty, s, r) in [("i32", "w", "w0"), ("i64", "x", "x0")]
+        for neg in [s"sub.wrap ${ty} 0, %m", "neg.wrap %m", s"sub.poison.s ${ty} 0, %m", "neg.poison.s %m"]
+            assert_eq(code(s"%a: ${ty}, %b: ${ty}", ty, s"%m = mul.wrap %a, %b\n%r = ${neg}\nret %r"), s"%r = mneg.${s} %a, %b; ret ${r}: %r")
+
+        assert_eq(code_at(s"%a: ${ty}, %b: ${ty}", ty, "%m = mul.wrap %a, %b\n%r = neg.wrap %m\nret %r", O2), s"%r = mneg.${s} %a, %b; ret ${r}: %r")
+
+    // A narrow one is `mneg` at 32 bits.
+    for (ty, mask) in [("i8", "0xff"), ("i16", "0xffff")]
+        assert_eq(code(s"%a: ${ty}, %b: ${ty}", ty, "%m = mul.wrap %a, %b\n%r = neg.wrap %m\nret %r"), s"%r = mneg.w %a, %b; %0 = and.w %r, ${mask}; ret w0: %0")
+
+// `-O0` has no rules, and a checked negation is `negs` of the product.
+@test
+mneg_is_not_made_at_o0_or_checked()
+    assert_eq(code_at("%a: i32, %b: i32", "i32", "%m = mul.wrap %a, %b\n%r = neg.wrap %m\nret %r", O0), "%m = mul.w %a, %b; %r = neg.w %m; ret w0: %r")
+    assert_eq(w2("%m = mul.wrap %a, %b\n%r = sub.trap.s i32 0, %m  #2:5"), "%m = mul.w %a, %b; %r = negs.w %m  #2:5; b.vs ^trap, ^0  #2:5; ret w0: %r; brk 2  #2:5")
+
+// A product something else reads.
+@test
+mneg_beside_the_product()
+    assert_eq(code("%a: i32, %b: i32", "(i32, i32)", "%m = mul.wrap %a, %b\n%r = neg.wrap %m\nret %r, %m"), "%m = mul.w %a, %b; %r = neg.w %m; ret w0: %r, w1: %m")
+
+// The product of two extended words, negated, is `smnegl` or `umnegl`.
+@test
+mneg_of_a_widening_product_is_mnegl()
+    for (ext, name) in [("ext.s", "smnegl"), ("ext.u", "umnegl")]
+        val body = s"%x = ${ext} i64, %a\n%y = ${ext} i64, %b\n%m = mul.wrap %x, %y\n%r = sub.wrap i64 0, %m\nret %r"
+
+        assert_eq(code("%a: i32, %b: i32", "i64", body), s"%r = ${name} %a, %b; ret x0: %r")
+
+// -- a two-register negation (D2476) --------------------------------------------------------------------
+
+@test
+ngc_negates_two_registers()
+    val want = "%r = negs.x %a; %r.1 = ngc.x %a.1; ret x0: %r, x1: %r.1"
+
+    for l in [O0, O1, O2]
+        // One that is poison where it overflows may give any value there, the wrapped one among them.
+        for op in ["neg.wrap %a", "sub.wrap i128 0, %a", "neg.poison.s %a", "sub.poison.s i128 0, %a"]
+            assert_eq(code_at("%a: i128", "i128", s"%r = ${op}\nret %r", l), want)
+
+// Every width of two registers: the upper one is cut to the width beside it.
+@test
+ngc_negates_an_odd_width()
+    for n in [u32(65), 100, 127]
+        val got = code(s"%a: i${n}", s"i${n}", "%r = neg.wrap %a\nret %r")
+
+        assert_eq(got.split("negs.x").len, 2)
+        assert_eq(got.split("ngc.x").len, 2)
+        assert(!got.contains("cset"))
+
+// A checked negation of two whole registers is `ngcs`, whose flags are its overflow.
+@test
+ngc_in_the_checked_modes()
+    for l in [O0, O1]
+        for (m, c) in [("trap.s", "cset.w vs"), ("trap.u", "cset.w lo")]
+            val got = code_at("%a: i128", "i128", s"%r = neg.${m} %a  #2:5\nret %r", l)
+
+            // What follows raises the trap, by an operation of the width of a register that names it.
+            assert(got.starts_with(s"%r = negs.x %a  #2:5; %r.1 = ngcs.x %a.1  #2:5; %0 = ${c}  #2:5; "))
+            assert_eq(got.split("ngcs.x").len, 2)
+
+// Written by hand: at 32 bits, and after a `subs` of two registers or of an immediate.
+@test
+ngc_reads_the_borrow_of_any_subtraction()
+    for (ty, s) in [("i32", "w"), ("i64", "x")]
+        val t = s"%h = sub.borrow.wrap ${ty} 0, %c, %f\nret %d, %h"
+        val params = s"%a: ${ty}, %b: ${ty}, %c: ${ty}"
+
+        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = sub.flag.u %a, %b\n${t}"), s"%d = subs.${s} %a, %b; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
+        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = sub.flag.u %a, ${ty} 5\n${t}"), s"%d = subs.${s} %a, 5; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
+        assert_eq(code(params, s"(${ty}, ${ty})", s"%d, %f = neg.flag.u %a\n${t}"), s"%d = negs.${s} %a; %h = ngc.${s} %c; ret ${s}0: %d, ${s}1: %h")
+
+// Three registers: the middle one is `ngcs`, which hands its borrow on.
+@test
+ngc_negates_three_registers()
+    // Darwin's convention passes no integer that wide, so it is loaded and stored.
+    val got = code("%p: ptr", "i64", "%x = load i192, %p, align 16\n%r = neg.wrap %x\nstore %r, %p, align 16\nret i64 0")
+
+    for op in ["negs.x", "ngcs.x", "ngc.x"]
+        assert_eq(s"${op} ${got.split(op).len - 1}", s"${op} 1")
+
+    assert(!got.contains("cset"))
+
+    for op in ["neg.wrap %x", "neg.trap.s %x  #2:5"]
+        val body = "%lo = ext.u i192, %a\n%hi = ext.u i192, %b\n%s = shl.mod %hi, i192 128\n%x = or %lo, %s\n" +
+            s"%r = ${op}\n%rl = trunc.wrap i64, %r\n%t = shr.u.mod %r, i192 128\n%rh = trunc.wrap i64, %t\nret %rl, %rh"
+
+        agrees(func_text("%a: i64, %b: i64", "(i64, i64)", body), pairs(64))
+
+triples(n: u32) -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+
+    for a in edges(n)
+        for b in edges(n)
+            for c in edges(n)
+                var t: Buf[u64] = buf()
+
+                t.push(a)
+                t.push(b)
+                t.push(c)
+                out.push(t)
+
+    out
+
+// A value of `n` bits from two registers, `body` over it as `%x`, and `%r`'s two halves.
+private two_registers(n: u32, body: string) -> string
+    val t = s"i${n}"
+    val up = if n == 64 then "" else s"%lo = ext.u ${t}, %a\n%hi = ext.u ${t}, %b\n%s = shl.mod %hi, ${t} 64\n%x = or %lo, %s\n"
+    val down = s"%rl = trunc.wrap i64, %r\n%t = shr.u.mod %r, ${t} 64\n%rh = trunc.wrap i64, %t\nret %rl, %rh"
+
+    func_text("%a: i64, %b: i64", "(i64, i64)", up + body + "\n" + down)
+
+// Every negation of two registers, on every pair of edge values of each half.
+@test
+ngc_runs_as_the_ir_does()
+    for n in [u32(65), 100, 127, 128]
+        for op in ["neg.wrap %x", "neg.poison.s %x", s"sub.wrap i${n} 0, %x", "neg.trap.s %x  #2:5", "neg.trap.u %x  #2:5"]
+            agrees(two_registers(n, s"%r = ${op}"), pairs(64))
+
+        agrees(two_registers(n, "%r, %o = neg.flag.s %x\n%v = ext.u i64, %o"), pairs(64))
+
+// The upper half read with a shifted value under the negation, which `neg` alone would have folded.
+@test
+ngc_of_a_shifted_operand_runs_as_the_ir_does()
+    for sh in ["shl.mod", "shr.u.mod", "shr.s.mod"]
+        val body = s"%d, %f = sub.flag.u i64 0, %a\n%s = ${sh} %b, i64 7\n%h = sub.borrow.wrap i64 0, %s, %f\nret %d, %h"
+
+        assert(code("%a: i64, %b: i64", "(i64, i64)", body).contains("ngc.x"))
+        agrees(func_text("%a: i64, %b: i64", "(i64, i64)", body), pairs(64))
+
+// The hand-written shapes, run.
+@test
+ngc_after_each_subtraction_runs_as_the_ir_does()
+    for ty in ["i32", "i64"]
+        val n: u32 = if ty == "i32" then 32 else 64
+
+        for sub in ["sub.flag.u %a, %b", s"sub.flag.u %a, ${ty} 5", "neg.flag.u %a", s"sub.flag.u ${ty} 0, %a"]
+            val body = s"%d, %f = ${sub}\n%h = sub.borrow.wrap ${ty} 0, %c, %f\nret %d, %h"
+
+            agrees(func_text(s"%a: ${ty}, %b: ${ty}, %c: ${ty}", s"(${ty}, ${ty})", body), triples(n))
+
+// `ngcs` run by its semantics: the selected `ngc` made to set the flags, and the four read back after it.
+@test
+ngc_ngcs_sets_the_flags_sbcs_from_zero_would()
+    val text = "emit 1\nfunc @main(%a: i64, %b: i64, %c: i64) -> (i64, i64, i64, i64, i64, i64) export {\n%d, %f = sub.flag.u %a, %b\n" +
+        "%h = sub.borrow.wrap i64 0, %c, %f\nret %d, %h, %a, %a, %a, %a\n}\n"
+    val mm = compile_with(parse_module(text, 64).unwrap(), Checks(true, None, O1)).unwrap()
+    val f = mm.funcs[0]
+    val e = f.entry()
+    val old = f.blocks[e.ix()].insts.pop().unwrap()
+    var args: Buf[ValueId] = buf()
+
+    for id in f.blocks[e.ix()].insts
+        val n = f.inst_at(id)
+
+        if n.op == MAlu(AlSubs, SzX, SkLsl, 0) then args.push(n.result(0))
+
+        if n.op == MNgc(SzX, false)
+            args.push(n.result(0))
+            f.insts[id.ix()].op = MNgc(SzX, true)
+
+    assert_eq(args.len(), 2)
+
+    for c in [CoMi, CoEq, CoHs, CoVs]
+        args.push(f.inst_at(f.inst(e, MCset(c, SzX), [], [RcGpr64], [], 0, "", NOWHERE)).result(0))
+
+    f.inst(e, f.inst_at(old).op, args.view(), [], [], 0, "", NOWHERE)
+
+    val min = u64(1) << 63
+
+    for t in triples(64)
+        val (a, b, c) = (t[0], t[1], t[2])
+        val borrow = a < b
+        // `0 − c − borrow` and `a − b`, wrapping.
+        val r = if borrow then ~c else if c == 0 then u64(0) else ~c + 1
+        val d = if !borrow then a - b else ~(b - a) + 1
+        val want = [d, r, r >> 63, u64(r == 0), u64(c == 0 && !borrow), u64(c == min && !borrow)]
+
+        run_mir(mm, "main", t.view()) match
+            MReturned(rs) ->
+                for k in 0..<want.len
+                    assert_eq(s"${a}, ${b}, ${c}: ${k} is ${rs[k]}", s"${a}, ${b}, ${c}: ${k} is ${want[k]}")
+            _ -> assert(false)
+
+// Negated products, narrow and widening, on every pair of edge values.
+@test
+mneg_runs_as_the_ir_does()
+    for n in [u32(8), 16, 32, 64]
+        val t = s"i${n}"
+
+        for l in [O0, O1, O2]
+            val text = s"emit 1\nfunc @main(%a: ${t}, %b: ${t}) -> ${t} export {\n%m = mul.wrap %a, %b\n%r = sub.wrap ${t} 0, %m\nret %r\n}\n"
+
+            assert_eq(wrong(text, n, l), "")
+
+    for ext in ["ext.s", "ext.u"]
+        val body = s"%x = ${ext} i64, %a\n%y = ${ext} i64, %b\n%m = mul.wrap %x, %y\n%r = neg.wrap %m\nret %r"
+
+        agrees(func_text("%a: i32, %b: i32", "i64", body), pairs(32))
+
+// Narrow negative constants, on every pair of edge values: the constant is one operand.
+@test
+mul_narrow_constants_run_as_the_ir_does()
+    for n in [u32(2), 8, 16, 24, 31]
+        val t = s"i${n}"
+        val min = -(i64(1) << i64(n - 1))
+
+        for op in ["add.wrap", "sub.wrap", "mul.wrap"]
+            for k in [min, min + 1, -1]
+                for l in [O0, O1, O2]
+                    val text = s"emit 1\nfunc @main(%a: ${t}, %b: ${t}) -> ${t} export {\n%m = ${op} %a, ${t} ${k}\n%r = xor %m, %b\nret %r\n}\n"
+
+                    assert_eq(wrong(text, n, l), "")
+
+// The low limb of a wide negation is `negs`, and no 0 is made for either limb.
+@test
+neg_a_wide_negation_makes_no_zero()
+    val got = code("%a: i128", "i128", "%r = sub.wrap i128 0, %a\nret %r")
+
+    assert(!got.contains("movz"))
+    assert(got.contains("neg"))
+    assert_eq(got, code("%a: i128", "i128", "%r = neg.wrap %a\nret %r"))
+
+// -- running --------------------------------------------------------------------------------------------
+
+// The argument tuples on which `text` compiled at `l` gives another answer than its IR, with both.
+private wrong(text: string, bits: u32, l: OptLevel) -> string
+    val m = parse_module(text, 64).unwrap()
+    val mm = compile_with(parse_module(text, 64).unwrap(), Checks(true, None, l)).unwrap()
+    var out = ""
+
+    for c in pairs(bits)
+        var args: Buf[IVal] = buf()
+
+        for v in c
+            args.push(ival(m, m.sig_at(m.funcs[0].sig).params[0], v))
+
+        run_func(m, "main", args, default_options()).end match
+            EReturned(vs) -> run_mir(mm, "main", c.view()) match
+                MReturned(rs) -> if !value_agrees(vs[0], rs[0]) then out = out + s"${c[0]}, ${c[1]}: ${rs[0]}\n"
+                _ -> out = out + s"${c[0]}, ${c[1]}: no return\n"
+            _ -> ()
+
+    out
+
+// Every product, and every negation and its neighbours, on every pair of edge values at each width.
+@test
+neg_and_mul_run_as_the_ir_does()
+    for n in [u32(8), 16, 32, 64]
+        val t = s"i${n}"
+        var bodies: Buf[string] = buf()
+
+        for k in [0, 1, 2, 3, 5, 7, 9, 10, 15, 17, 31, 33, 63, 65, 100, 127, -1, -2, -3, -4, -5, -7, -8, -9, -15, -17, -127, -128]
+            bodies.push(s"%m = mul.wrap %a, ${t} ${k}\n%r = add.wrap %m, %b")
+            bodies.push(s"%m = mul.poison.s %a, ${t} ${k}\n%r = xor %m, %b")
+            bodies.push(s"%m = mul.wrap %a, ${t} ${k}\n%r = sub.wrap %b, %m")
+
+        for m in ["wrap", "poison.s"]
+            for k in ["wrap", "poison.s"]
+                bodies.push(s"%x = sub.${k} %a, %b\n%r = sub.${m} ${t} 0, %x")
+                bodies.push(s"%x = sub.${k} ${t} 0, %b\n%r = sub.${m} %a, %x")
+                bodies.push(s"%x = sub.${k} ${t} 0, %b\n%r = add.${m} %x, %a")
+                bodies.push(s"%x = neg.${k} %a\n%y = neg.${m} %x\n%r = xor %y, %b")
+
+        for sh in ["shl", "shr.u", "shr.s"]
+            bodies.push(s"%x = ${sh}.mod %a, ${t} 3\n%y = sub.wrap ${t} 0, %x\n%r = and %y, %b")
+
+        for b in bodies
+            for l in [O1, O2]
+                assert_eq(b + ": " + wrong(s"emit 1\nfunc @main(%a: ${t}, %b: ${t}) -> ${t} export {\n${b}\nret %r\n}\n", n, l), b + ": ")
+
+// The checked modes from 0, in the selector alone.
+@test
+neg_checked_from_zero_runs_as_the_ir_does()
+    for ty in ["i32", "i64"]
+        val n: u32 = if ty == "i32" then 32 else 64
+
+        for m in ["trap.s", "trap.u", "trap.su", "wrap"]
+            agrees(func_text(s"%a: ${ty}", ty, s"%r = sub.${m} ${ty} 0, %a  #2:5\nret %r"), singles(n))
+
+        for m in ["flag.s", "flag.u", "flag.su"]
+            agrees(func_text(s"%a: ${ty}", s"(${ty}, i1)", s"%r, %o = sub.${m} ${ty} 0, %a  #2:5\nret %r, %o"), singles(n))

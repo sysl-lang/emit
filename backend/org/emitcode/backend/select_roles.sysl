@@ -1,0 +1,276 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{count_of, Sym}
+
+// The roles the shared selector writes its pseudo forms by (`docs/backends.md § The description-driven
+// selector`, D1512): what no instruction of a target says but selected MIR must — a value arriving in a
+// register, a return and a call placing values in registers, a symbol's address, a part of a register that
+// has parts, and two parts joined. Each is a form of the description, found and filled by the shapes
+// checked here, so the selector names no operand of any target.
+
+// The name of the first operand of `d` of a kind `k` accepts, or "".
+private operand_of_kind[C](d: Desc[C], k: &Fn(OperandKind[C]) -> bool) -> string
+    for o in d.operands
+        if k(o.kind) then return o.name
+
+    ""
+
+// The operand of `d` the value operand `v` is placed in (`Placed`), or "".
+private placed_of[C](d: Desc[C], v: string) -> string
+    for c in d.constraints
+        if c is Placed(x, r) && x == v then return r
+
+    ""
+
+// The physical-register operand a role's one value operand `v` is placed in, if it is of kind `k`.
+private placed_kind[C](d: Desc[C], v: string, k: &Fn(OperandKind[C]) -> bool) -> string
+    val r = placed_of(d, v)
+
+    if r == "" then return ""
+
+    operand_named(d, r) match
+        Some(o) -> if k(o.kind) then r else ""
+        None -> ""
+
+private is_preg[C](k: OperandKind[C]) -> bool = k is OkPReg(_)
+private is_pregs[C](k: OperandKind[C]) -> bool = k is OkPRegs(_)
+private is_list[C](k: OperandKind[C]) -> bool = k is OkRegs
+private is_sym[C](k: OperandKind[C]) -> bool = k is OkSym
+
+// The list operand of `d` that reads (`defs` false) or writes values, placed in a list of physical
+// registers: (the list, its registers' operand), or `None`.
+private placed_list[C](d: Desc[C], defs: bool) -> Option[(string, string)]
+    for o in d.operands
+        if o.kind is OkRegs && (if defs then o.dir == DDef else o.dir == DUse)
+            val r = placed_kind(d, o.name, k -> is_pregs(k))
+
+            if r != "" then return Some((o.name, r))
+
+    None
+
+// The bit a part role's form reads its part from, by its semantics: the result written as `extract(u, lo)`
+// of its one operand `u`; `None` where the semantics says otherwise.
+part_lo[C](d: Desc[C]) -> Option[u32]
+    val defs = value_names_of(d, true)
+    val uses = value_names_of(d, false)
+
+    if defs.len() != 1 || uses.len() != 1 then return None
+
+    val s = d.sem?
+    var out: Option[u32] = None
+
+    for st in s.steps
+        if st.op is SoSet(n, v) && n == defs[0]
+            val x = s.steps[usize(v)]
+
+            x.op match
+                SoExtract(a, lo) -> if s.steps[usize(a)].op == SoRead(uses[0]) then out = Some(lo)
+                _ -> ()
+
+    out
+
+// Whether a join role's form writes its result as its first operand above its second.
+private joins_halves[C](d: Desc[C]) -> bool
+    val defs = value_names_of(d, true)
+    val uses = value_names_of(d, false)
+
+    if defs.len() != 1 || uses.len() != 2 then return false
+
+    val s = d.sem match
+        Some(x) -> x
+        None -> return false
+
+    for st in s.steps
+        if st.op is SoSet(n, v) && n == defs[0]
+            s.steps[usize(v)].op match
+                SoConcat(hi, lo) -> return s.steps[usize(hi)].op == SoRead(uses[0]) && s.steps[usize(lo)].op == SoRead(uses[1])
+                _ -> return false
+
+    false
+
+// Whether `f` is one of `t`'s part or join roles' forms, which derivation leaves to the selector (D1512).
+is_part_role[F, C](t: TargetDesc[F, C], f: F) -> bool
+    if form_among(t.roles.parts, f) then return true
+
+    t.roles.join match
+        Some(j) -> same_form(j, f)
+        None -> false
+
+// -- filling the roles ------------------------------------------------------------------------------------
+
+// The argument role holding register `r`, or `None` where the description has none.
+arg_form[F, C](t: TargetDesc[F, C], r: PReg) -> Option[F]
+    val f = t.roles.arg?
+    val d = desc_of(t, f)
+    val defs = value_names_of(d, true)
+
+    if defs.len() != 1 then return None
+
+    with_operand(f, placed_kind(d, defs[0], k -> is_preg(k)), OvInt(i128(r)))
+
+// The return role placing its values in `regs`.
+ret_form[F, C](t: TargetDesc[F, C], regs: Buf[PReg]) -> Option[F]
+    val f = t.roles.ret?
+    val (_, r) = placed_list(desc_of(t, f), false)?
+
+    with_operand(f, r, OvRegs(regs))
+
+// The call role calling `callee`, its arguments in `args`, its results in `results`, storing `stack` bytes
+// of arguments, where it holds an attribute for them.
+call_form[F, C](t: TargetDesc[F, C], callee: Sym, args: Buf[PReg], results: Buf[PReg], stack: u32) -> Option[F]
+    val f = t.roles.call?
+    val d = desc_of(t, f)
+    val (_, ar) = placed_list(d, false)?
+    val (_, rr) = placed_list(d, true)?
+    var op = with_operand(f, ar, OvRegs(args))?
+
+    op = with_operand(op, rr, OvRegs(results))?
+    op = with_operand(op, operand_of_kind(d, k -> is_sym(k)), callee.as_operand())?
+
+    for c in t.roles.calls
+        if same_form(c.form, f) && c.stack != "" then op = with_operand(op, c.stack, OvInt(i128(stack)))?
+
+    Some(op)
+
+// The address role answering `sym`'s address plus `off`, where its immediate holds `off`.
+address_form[F, C](t: TargetDesc[F, C], sym: Sym, off: i64) -> Option[F]
+    val f = t.roles.address?
+    val d = desc_of(t, f)
+    var op = with_operand(f, operand_of_kind(d, k -> is_sym(k)), sym.as_operand())?
+    val imm = operand_of_kind(d, k -> is_imm_kind(k))
+
+    if imm == "" then return if off == 0 then Some(op) else None
+
+    for o in d.operands
+        if o.name == imm
+            o.kind match
+                OkImm(r) ->
+                    // A symbol's address wraps at the address width, so an offset is held modulo it.
+                    val bits = t.addr_bits
+                    val m = if bits >= 64 then off else off & ((i64(1) << i64(bits)) - 1)
+
+                    if range_error(r, m) != "" then return None
+
+                    op = with_operand(op, imm, OvInt(i128(m)))?
+                _ -> return None
+
+    Some(op)
+
+// The part role reading `bits` bits of a register from bit `lo`.
+part_form[F, C](t: TargetDesc[F, C], lo: u32) -> Option[F]
+    for f in t.roles.parts
+        if part_lo(desc_of(t, f)) == Some(lo) then return Some(f)
+
+    None
+
+// -- checks -------------------------------------------------------------------------------------------------
+
+// Each selection role's shape (D1512), a line a defect.
+check_select_roles[F, C: Eq](t: TargetDesc[F, C], out: Buf[string])
+    val rs = t.roles
+
+    rs.arg match
+        Some(f) ->
+            val who = s"the argument, form '${form_name(f)}',"
+
+            role_desc(t, f) match
+                Some(d) ->
+                    val defs = value_names_of(d, true)
+                    val uses = value_names_of(d, false)
+
+                    if defs.len() != 1 || uses.len() != 0
+                        out.push(s"${who} has ${count_of(defs.len(), "result")} and ${count_of(uses.len(), "operand")}; an argument has one result and no operand")
+                    elif placed_kind(d, defs[0], k -> is_preg(k)) == ""
+                        out.push(s"${who} places its result in no physical-register operand")
+                None -> out.push(s"${who} has no description")
+        None -> ()
+
+    rs.ret match
+        Some(f) ->
+            val who = s"the return of values, form '${form_name(f)}',"
+
+            role_desc(t, f) match
+                Some(d) ->
+                    if !value_names_of(d, true).is_empty() then out.push(s"${who} writes a value; a return writes none")
+
+                    if placed_list(d, false).is_none() then out.push(s"${who} places no list of values in a list of physical registers")
+
+                    if !form_among(rs.returns, f) then out.push(s"${who} is not one of the returns")
+                None -> out.push(s"${who} has no description")
+        None -> ()
+
+    rs.call match
+        Some(f) ->
+            val who = s"the call of a symbol, form '${form_name(f)}',"
+
+            role_desc(t, f) match
+                Some(d) ->
+                    if placed_list(d, false).is_none() then out.push(s"${who} places no list of arguments in a list of physical registers")
+
+                    if placed_list(d, true).is_none() then out.push(s"${who} places no list of results in a list of physical registers")
+
+                    if operand_of_kind(d, k -> is_sym(k)) == "" then out.push(s"${who} has no symbol operand for its callee")
+
+                    var listed = false
+
+                    for c in rs.calls
+                        if same_form(c.form, f) then listed = true
+
+                    if !listed then out.push(s"${who} is not one of the calls")
+                None -> out.push(s"${who} has no description")
+        None -> ()
+
+    rs.address match
+        Some(f) ->
+            val who = s"the address of a symbol, form '${form_name(f)}',"
+
+            role_desc(t, f) match
+                Some(d) ->
+                    val defs = value_names_of(d, true)
+                    val uses = value_names_of(d, false)
+
+                    if defs.len() != 1 || uses.len() != 0
+                        out.push(s"${who} has ${count_of(defs.len(), "result")} and ${count_of(uses.len(), "operand")}; an address has one result and no operand")
+
+                    if operand_of_kind(d, k -> is_sym(k)) == "" then out.push(s"${who} has no symbol operand")
+                None -> out.push(s"${who} has no description")
+        None -> ()
+
+    var seen: Buf[u32] = buf()
+
+    for f in rs.parts
+        val who = s"the part, form '${form_name(f)}',"
+
+        role_desc(t, f) match
+            Some(d) ->
+                val defs = value_names_of(d, true)
+                val uses = value_names_of(d, false)
+
+                if defs.len() != 1 || uses.len() != 1
+                    out.push(s"${who} has ${count_of(defs.len(), "result")} and ${count_of(uses.len(), "operand")}; a part has one of each")
+                else
+                    part_lo(d) match
+                        Some(lo) ->
+                            if seen.contains(lo) then out.push(s"${who} reads from bit ${lo}, as an earlier part does")
+
+                            seen.push(lo)
+                        None -> out.push(s"${who} does not write its result as an extract of its operand")
+            None -> out.push(s"${who} has no description")
+
+    rs.join match
+        Some(f) ->
+            val who = s"the join, form '${form_name(f)}',"
+
+            role_desc(t, f) match
+                Some(d) ->
+                    val defs = value_names_of(d, true)
+                    val uses = value_names_of(d, false)
+
+                    if defs.len() != 1 || uses.len() != 2
+                        out.push(s"${who} has ${count_of(defs.len(), "result")} and ${count_of(uses.len(), "operand")}; a join has one result and two operands")
+                    elif !joins_halves(d)
+                        out.push(s"${who} does not write its result as its first operand above its second")
+                None -> out.push(s"${who} has no description")
+        None -> ()
+end check_select_roles

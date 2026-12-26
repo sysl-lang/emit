@@ -1,0 +1,725 @@
+module org.emitcode.b8
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Desc, OperandDesc, FamilyDesc, family, BankDesc, ClassDesc, StateDesc, TargetDesc, Bind, PReg, desc, def, use, usedef, imm, label,
+    bind, bind_part, bank_desc, class_desc, state_desc, entry_state, sub_reg, describe_forms, Roles, FrameDesc, JumpTableRole, TbAbsolute, reg_named,
+    copy_role, call_role, set_role, slot_role, frame_role, access_role, slot, syntax_desc, SmPop, def_any, uses, defs, preg, pregs, sym, attr,
+    Placed, sym_role, Relax, relaxation, relax_step, RxTarget, RxPast}
+import org.emitcode.ir.{SlotId, SymFunc, FuncId}
+
+// Bitty8 as description data (`docs/retro-targets.md` § 9, D1070–D1081): its register file, its flags as
+// one-bit units and its stack pointer as state, and each form's operands, syntax, encoding and effects.
+// A form's syntax is `b8as`'s own, the text `bitty8`'s `format` writes. Its pattern is the instruction
+// read as a little-endian number, so the opcode is its last eight characters and an operand byte or word
+// stands before it (D1076).
+
+// Bitty8's register classes (D993, D1072): the data registers; A alone and B alone; D, the one 16-bit
+// accumulator; X alone and Y alone; the pointers; and every 16-bit register with loads and stores.
+enum B8Cls derives Hash
+    KR8
+    KA
+    KB
+    KAcc
+    KX
+    KY
+    KPtr
+    KR16
+end B8Cls
+
+// The registers by number (D1074): A and B, the data registers; D, made of them; X and Y.
+val REG_A: PReg = 0
+val REG_B: PReg = 1
+val REG_D: PReg = 2
+val REG_X: PReg = 3
+val REG_Y: PReg = 4
+
+// The flags, F's bits 0 to 5: C, Z, V, N, I and H. Bits 6 and 7 read as 0 and are no state.
+val FLAGS = "f"
+
+// The stack pointer, which no instruction names as an operand: state (D1073).
+val SP = "sp"
+
+// The farthest a relative branch reaches, in bytes from the branch: −128 to 127 from the next
+// instruction, which is two bytes on.
+val REL_LO: i64 = -126
+val REL_HI: i64 = 129
+
+// The registers' names, by number.
+reg_name(r: i64) -> string = r match
+    0 -> "A"
+    1 -> "B"
+    2 -> "D"
+    3 -> "X"
+    4 -> "Y"
+    _ -> s"r${r}"
+
+// One bank of five registers, D made of A (bits 8 to 15) and B (0 to 7). Every register is allocatable,
+// none is reserved (the stack pointer is state), and Y is kept across a call (`bitty8/docs/abi.md`).
+b8_banks() -> Buf[BankDesc]
+    var banks: Buf[BankDesc] = buf()
+
+    banks.push(bank_desc("regs", [REG_A, REG_B, REG_D, REG_X, REG_Y], [], [REG_Y])
+        .with_parts(REG_D, [sub_reg("hi", REG_A, 8, 8), sub_reg("lo", REG_B, 0, 8)])
+        .with_names([reg_named(REG_A, "A"), reg_named(REG_B, "B"), reg_named(REG_D, "D"), reg_named(REG_X, "X"), reg_named(REG_Y, "Y")]))
+    banks
+
+// The roles Bitty8's forms fill (D1223): the copies its moves make — `LD A, B` and `LD B, A`, `MOV X, D`
+// and `MOV D, X` (each setting N, Z and V, as the machine's moves do); the jump, `JR`; the calls, `CALL nn`
+// and `CALL X`; the saves and restores of a frame, `PUSH` and `POP` of one 16-bit register (D996); a
+// jump through a table of absolute words, `JMP X` (D1002); and the frame (D1360): `RET` returns, `ADD SP,
+// #nn` moves the stack pointer (wrapping, so a subtraction is its two's complement), and a frame object is
+// reached through the twins `BStF`, `BLdF`, `BStWF`, `BLdWF` and `BLeaF`, which the frame pass makes the
+// `[SP+o]` forms within 255 bytes and the `[X+o]` ones through an address past them, `LEA X` and `ADD X,
+// #nn` making it; `BAluF` and `BSubF`, an 8-bit operation's source in a frame object, are twins the same
+// way (D1457). A byte spills by `ST [$s+0], r` and a 16-bit register by `ST [$s+0], p`. The target does
+// not allocate yet (D1224): its register file needs the allocator's work of R9.
+b8_roles() -> Roles[BOp, B8Cls]
+    var r: Roles[BOp, B8Cls] = Roles()
+
+    r.copies.push(copy_role(Some(KA), Some(KB), BAluR(OLd, RA)))
+    r.copies.push(copy_role(Some(KB), Some(KA), BAluR(OLd, RB)))
+    r.copies.push(copy_role(Some(KPtr), Some(KAcc), BMovPD))
+    r.copies.push(copy_role(Some(KAcc), Some(KPtr), BMovDP))
+    r.jump = Some(BJr)
+    r.calls.push(call_role(BCall(0)))
+    r.calls.push(call_role(BCallX))
+    r.save_set = Some(set_role(BPush, ["p"], 1))
+    r.restore_set = Some(set_role(BPop, ["p"], 1).moving(SmPop))
+    r.jump_table = Some(JumpTableRole(BJmpX, "x", "", 2, TbAbsolute, false))
+    r.returns.push(BRet)
+    r.sp_moves.push(frame_role(BAddSpImm(0), "nn").wrapping())
+
+    for c in [KR8, KA, KB]
+        r.spills.push(slot_role(Some(c), BStF(SlotId(0), 0)))
+        r.reloads.push(slot_role(Some(c), BLdF(SlotId(0), 0)))
+
+    for c in [KAcc, KX, KY, KPtr, KR16]
+        r.spills.push(slot_role(Some(c), BStWF(SlotId(0), 0)))
+        r.reloads.push(slot_role(Some(c), BLdWF(SlotId(0), 0)))
+
+    r.frame_access.push(access_role(BStF(SlotId(0), 0), BStStk(0), "o").through(BStIdxX(0), "x"))
+    r.frame_access.push(access_role(BLdF(SlotId(0), 0), BAluStk(OLd, 0), "o").through(BAluIdxX(OLd, 0), "x"))
+    r.frame_access.push(access_role(BStWF(SlotId(0), 0), BStWStk(0), "o").through(BStWIdxX(0), "x"))
+    r.frame_access.push(access_role(BLdWF(SlotId(0), 0), BLdWStk(0), "o").through(BLdWIdxX(0), "x"))
+
+    // `LD r, [$s+o]` is `BLdF`, the reload's; `BAluF(OLd)` would be the same instruction, so it has no role.
+    for o in B8_ALUS
+        if o != OLd then r.frame_access.push(access_role(BAluF(o, SlotId(0), 0), BAluStk(o, 0), "o").through(BAluIdxX(o, 0), "x"))
+
+    r.frame_access.push(access_role(BSubF(SlotId(0), 0), BSubStk(0), "o").through(BSubIdxX(0), "x"))
+    r.frame_addr = Some(access_role(BLeaF(SlotId(0), 0), BLeaX(0), "o"))
+    r.addr_add = Some(frame_role(BAddPImm(0), "nn").on_addr(["p"]))
+
+    // The shared selector's pseudo forms (D1512).
+    r.arg = Some(BArg(0))
+    r.ret = Some(BRetV(buf()))
+    r.returns.push(BRetV(buf()))
+    r.call = Some(BCallV(SymFunc(FuncId(0)), buf(), buf(), 0))
+    r.calls.push(call_role(BCallV(SymFunc(FuncId(0)), buf(), buf(), 0), "stack"))
+    r.address = Some(BLdWSym(SymFunc(FuncId(0)), 0))
+    r.parts.push(BHalf(RA))
+    r.parts.push(BHalf(RB))
+    r.join = Some(BPair)
+    // Each symbol twin written as its final form, the address the operand the linker fills (D1493): a
+    // whole address as ABS16, its low and high bytes as LO8 and HI8, a distance as REL8.
+    r.symbols.push(sym_role(BCallS("", 0), BCall(0), "nn"))
+    r.symbols.push(sym_role(BJmpS("", 0), BJmp(0), "nn"))
+    r.symbols.push(sym_role(BJrS("", 0), BJr, "t").pc_relative())
+
+    for o in B8_ALUS
+        r.symbols.push(sym_role(BAluImmLoS(o, "", 0), BAluImm(o, 0), "n").part(0, 8))
+        r.symbols.push(sym_role(BAluImmHiS(o, "", 0), BAluImm(o, 0), "n").part(8, 8))
+        r.symbols.push(sym_role(BAluAbsS(o, "", 0), BAluAbs(o, 0), "addr"))
+
+    r.symbols.push(sym_role(BSubAbsS("", 0), BSubAbs(0), "addr"))
+    r.symbols.push(sym_role(BStAbsS("", 0), BStAbs(0), "addr"))
+    r.symbols.push(sym_role(BPushAbsS("", 0), BPushAbs(0), "addr"))
+    r.symbols.push(sym_role(BLdWAbsS("", 0), BLdWAbs(0), "addr"))
+    r.symbols.push(sym_role(BLdWImmS("", 0), BLdWImm(0), "nn"))
+
+    // The selector's call and symbol address name their symbol by the module's number for it, the text's
+    // twins by name; each is the same instruction's twin, written by the same relocation (D1576).
+    var call = sym_role(BCallV(SymFunc(FuncId(0)), buf(), buf(), 0), BCall(0), "nn")
+    var addr = sym_role(BLdWSym(SymFunc(FuncId(0)), 0), BLdWImm(0), "nn")
+
+    call.sym = "f"
+    call.addend = ""
+    addr.sym = "s"
+    addr.addend = "off"
+    r.symbols.push(call)
+    r.symbols.push(addr)
+    r.symbols.push(sym_role(BStWAbsS("", 0), BStWAbs(0), "addr"))
+    r
+
+// The condition that holds where `c` does not.
+b8_inverse(c: B8Cond) -> B8Cond = c match
+    CZ -> CNz
+    CNz -> CZ
+    CC -> CNc
+    CNc -> CC
+    CN -> CNn
+    CNn -> CN
+    CV -> CNv
+    CNv -> CV
+    CLt -> CGe
+    CGe -> CLt
+    CGt -> CLe
+    CLe -> CGt
+
+// Where a branch's distance is past -126 to 129 (D1491, D1496): `JR t` becomes `JMP t`, and `Jcc t` the
+// inverted branch over it, `Jcc' +3; JMP t`. Bitty8 has no long relative branch, so the jump's absolute
+// address is a relocation against the function.
+b8_relaxes() -> Buf[Relax[BOp]]
+    var out: Buf[Relax[BOp]] = buf()
+
+    out.push(relaxation(BJr, "t", [relax_step(BJmp(0), "nn", RxTarget)]))
+
+    for c in [CZ, CNz, CC, CNc, CN, CNn, CV, CNv, CLt, CGe, CGt, CLe]
+        out.push(relaxation(BJcc(c), "t", [relax_step(BJcc(b8_inverse(c)), "t", RxPast), relax_step(BJmp(0), "nn", RxTarget)]))
+
+    out
+
+b8_classes() -> Buf[ClassDesc[B8Cls]]
+    var classes: Buf[ClassDesc[B8Cls]] = buf()
+
+    classes.push(class_desc(KR8, "r8", 0, [REG_A, REG_B], 8))
+    classes.push(class_desc(KA, "a", 0, [REG_A], 8))
+    classes.push(class_desc(KB, "b", 0, [REG_B], 8))
+    classes.push(class_desc(KAcc, "acc16", 0, [REG_D], 16))
+    classes.push(class_desc(KX, "x", 0, [REG_X], 16))
+    classes.push(class_desc(KY, "y", 0, [REG_Y], 16))
+    classes.push(class_desc(KPtr, "ptr", 0, [REG_X, REG_Y], 16))
+    classes.push(class_desc(KR16, "r16", 0, [REG_D, REG_X, REG_Y], 16))
+    classes
+
+// Every 8-bit operation of the ALU forms.
+private val B8_ALUS: []const B8Alu = [OLd, OAdd, OAdc, OSbc, OAnd, OOr, OXor, OCmp]
+
+// The member of `op r, s` reading `s` from a frame object: the reload's own `LD r, [$s+o]` for a load.
+private slot_member(o: B8Alu) -> BOp = if o == OLd then BLdF(SlotId(0), 0) else BAluF(o, SlotId(0), 0)
+
+// Bitty8's location-polymorphic operands (D994, D1457): an 8-bit operation's source `s`, read from the
+// other register by `op r, s`, is an immediate in `op r, #n`, a frame object in the twin `op r, [$s+o]`, and
+// memory in the `[SP+o]`, `[X+o]`, `[Y+o]`, absolute and indirect forms — for every operation and either
+// accumulator, and for `SUB` alike.
+b8_families() -> Buf[FamilyDesc[BOp]]
+    var out: Buf[FamilyDesc[BOp]] = buf()
+
+    for r in [RA, RB]
+        for o in B8_ALUS
+            out.push(family(BAluR(o, r), "s", [BAluImm(o, 0), slot_member(o), BAluStk(o, 0), BAluIdxX(o, 0), BAluIdxY(o, 0), BAluAbs(o, 0), BAluIndX(o)]))
+
+        out.push(family(BSubR(r), "s", [BSubF(SlotId(0), 0), BSubStk(0), BSubIdxX(0), BSubIdxY(0), BSubAbs(0), BSubIndX]))
+
+    out
+
+// The flags, which a function starts without, and the stack pointer, which holds the caller's value when
+// it starts (D1181).
+b8_states() -> Buf[StateDesc]
+    var out: Buf[StateDesc] = buf()
+
+    out.push(state_desc(FLAGS, 6, ["c", "z", "v", "n", "i", "h"]))
+    out.push(entry_state(SP, 16))
+    out
+
+// Bitty8: 16-bit addresses, and three formats its printer adds (D1077): a byte and a word in
+// upper-case hexadecimal of two and four digits, and a number with its sign always written.
+b8_target() -> TargetDesc[BOp, B8Cls]
+    var formats: Buf[string] = buf()
+
+    formats.push("hex2")
+    formats.push("hex4")
+    formats.push("sign")
+
+    // No link register (a call pushes its return address), no frame pointer and no scratch register; the
+    // stack is aligned to a byte (D996).
+    var t = TargetDesc("b8", b8_banks(), b8_classes(), describe_forms(op -> b8_describe(op)), b8_states(), 16, formats)
+
+    t.roles = b8_roles()
+    t.families = b8_families()
+    t.frame = FrameDesc()
+    t.allocates = true
+    t.frames = true
+    t.conventions = b8_conventions()
+    t.relaxes = b8_relaxes()
+
+    // Every class holds integers, so derivation reads every form over them (D1296); the immediates are
+    // ranges, and no predicate is needed.
+    for c in [KR8, KA, KB, KAcc, KX, KY, KPtr, KR16]
+        t.int_classes.push(c)
+
+    t
+
+// A symbol twin's effects are its final form's.
+b8_describe(op: BOp) -> Desc[B8Cls] = flags(written_as(op), shape(op)).with_sem(b8_semantics(op))
+
+// -- patterns --------------------------------------------------------------------------------------------
+
+// `v` in `n` binary digits.
+private bin(v: u64, n: u32) -> string
+    var out = ""
+
+    for i in 0..<n
+        out = out + (if ((v >> u64(n - 1 - i)) & 1) == 1 then "1" else "0")
+
+    out
+
+private rep(c: string, n: u32) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+// An 8-bit operation's opcode: its row, the register bit `r`, and the mode `m`.
+private op8(row: u64, m: u64) -> string = bin(row, 4) + "r" + bin(m, 3)
+
+// -- names -----------------------------------------------------------------------------------------------
+
+alu_word(op: B8Alu) -> string = op match
+    OLd -> "LD"
+    OAdd -> "ADD"
+    OAdc -> "ADC"
+    OSbc -> "SBC"
+    OAnd -> "AND"
+    OOr -> "OR"
+    OXor -> "XOR"
+    OCmp -> "CMP"
+
+// The opcode map's row of `op`.
+private alu_row(op: B8Alu) -> u64 = op match
+    OLd -> 0
+    OAdd -> 2
+    OAdc -> 3
+    OSbc -> 5
+    OAnd -> 6
+    OOr -> 7
+    OXor -> 8
+    OCmp -> 9
+
+unary_word(op: B8Unary) -> string = op match
+    UInc -> "INC"
+    UDec -> "DEC"
+    UNot -> "NOT"
+    UNeg -> "NEG"
+    UShl -> "SHL"
+    UShr -> "SHR"
+    URol -> "ROL"
+    URor -> "ROR"
+end unary_word
+
+private unary_num(op: B8Unary) -> u64 = op match
+    UInc -> 0
+    UDec -> 1
+    UNot -> 2
+    UNeg -> 3
+    UShl -> 4
+    UShr -> 5
+    URol -> 6
+    URor -> 7
+end unary_num
+
+shift_word(op: B8Shift) -> string = op match
+    HShl -> "SHL"
+    HShr -> "SHR"
+    HSar -> "SAR"
+    HRol -> "ROL"
+    HRor -> "ROR"
+
+private shift_code(op: B8Shift) -> u64 = op match
+    HShl -> 0x04
+    HShr -> 0x14
+    HSar -> 0x64
+    HRol -> 0x0C
+    HRor -> 0x1C
+
+cond_word(c: B8Cond) -> string = c match
+    CZ -> "JZ"
+    CNz -> "JNZ"
+    CC -> "JC"
+    CNc -> "JNC"
+    CN -> "JN"
+    CNn -> "JNN"
+    CV -> "JV"
+    CNv -> "JNV"
+    CLt -> "JLT"
+    CGe -> "JGE"
+    CGt -> "JGT"
+    CLe -> "JLE"
+end cond_word
+
+// The opcode's low nibble: `E1` for `JZ` to `EC` for `JLE`.
+private cond_num(c: B8Cond) -> u64 = c match
+    CZ -> 1
+    CNz -> 2
+    CC -> 3
+    CNc -> 4
+    CN -> 5
+    CNn -> 6
+    CV -> 7
+    CNv -> 8
+    CLt -> 9
+    CGe -> 10
+    CGt -> 11
+    CLe -> 12
+end cond_num
+
+// -- memory operands -------------------------------------------------------------------------------------
+
+// A memory mode, where a form has one: an absolute word, `[X]`, `[X+o]`, `[Y+o]` or `[SP+o]`. The forms
+// and their semantics share it.
+enum Mem
+    MAbs
+    MIndX
+    MIdxX
+    MIdxY
+    MStk
+
+// What a memory mode adds to a form: its operands, its text, the bytes before the opcode, and their binds.
+private struct MemShape
+    ops: Buf[OperandDesc[B8Cls]]
+    text: string
+    prefix: string
+    binds: Buf[Bind]
+
+private mem_shape(m: Mem) -> MemShape
+    var ops: Buf[OperandDesc[B8Cls]] = buf()
+    var binds: Buf[Bind] = buf()
+
+    m match
+        MAbs ->
+            ops.push(imm("addr", 0, 65535))
+            binds.push(bind("a", "addr"))
+            MemShape(ops, "[{addr:hex4}]", rep("a", 16), binds)
+        MIndX ->
+            ops.push(use("x", KX))
+            MemShape(ops, "[{x}]", "", binds)
+        MIdxX ->
+            ops.push(use("x", KX))
+            ops.push(imm("o", -128, 127))
+            binds.push(bind("o", "o"))
+            MemShape(ops, "[{x}{o:sign}]", rep("o", 8), binds)
+        MIdxY ->
+            ops.push(use("y", KY))
+            ops.push(imm("o", -128, 127))
+            binds.push(bind("o", "o"))
+            MemShape(ops, "[{y}{o:sign}]", rep("o", 8), binds)
+        MStk ->
+            ops.push(imm("o", 0, 255))
+            binds.push(bind("o", "o"))
+            MemShape(ops, "[SP+{o}]", rep("o", 8), binds)
+
+// The 8-bit mode number of `m`.
+private mode8(m: Mem) -> u64 = m match
+    MAbs -> 2
+    MIndX -> 3
+    MIdxX -> 5
+    MIdxY -> 6
+    MStk -> 7
+
+// The 16-bit mode number of `m`; `[X]` has none.
+private mode16(m: Mem) -> u64 = m match
+    MAbs -> 0
+    MIdxX -> 1
+    MIdxY -> 2
+    _ -> 3
+
+// `first` then `more`, as one list.
+private ops_of(first: []const OperandDesc[B8Cls], more: Buf[OperandDesc[B8Cls]]) -> Buf[OperandDesc[B8Cls]]
+    var out: Buf[OperandDesc[B8Cls]] = buf()
+
+    out.extend(first)
+    out.extend(more.view())
+    out
+
+private binds_of(first: []const Bind, more: Buf[Bind]) -> Buf[Bind]
+    var out: Buf[Bind] = buf()
+
+    out.extend(first)
+    out.extend(more.view())
+    out
+
+// -- shapes ----------------------------------------------------------------------------------------------
+
+// The register operand of an 8-bit operation, of class `c`: loaded, compared, or read and written.
+private dest_in(op: B8Alu, c: B8Cls) -> OperandDesc[B8Cls] = op match
+    OLd -> def("r", c)
+    OCmp -> use("r", c)
+    _ -> usedef("r", c)
+
+private dest8(op: B8Alu) -> OperandDesc[B8Cls] = dest_in(op, KR8)
+
+// The register field of a 16-bit register of D, X or Y (numbered 2 to 4, held as 0 to 2), and of a
+// pointer, X or Y, held as 0 and 1 (D1071).
+private r16_bind() -> Bind = bind_part("p", "p", 0, 0, false, 2)
+
+private ptr_bind(letter: string, name: string) -> Bind = bind_part(letter, name, 0, 0, false, 3)
+
+// `word r, src` for a source in memory or an immediate, row `row`.
+private src8(word: string, row: u64, r: OperandDesc[B8Cls], m: Mem) -> Desc[B8Cls]
+    val ms = mem_shape(m)
+
+    desc(ops_of([r], ms.ops).view(), s"${word} {r}, ${ms.text}", ms.prefix + op8(row, mode8(m)), binds_of([bind("r", "r")], ms.binds).view())
+
+// `word d, s`, one data register with the other: `ADD A, B` is `20`, `ADD B, A` `28`.
+private reg8(word: string, row: u64, d: B8Reg, op: B8Alu) -> Desc[B8Cls]
+    val (dc, sc) = if d == RA then (KA, KB) else (KB, KA)
+
+    desc([dest_in(op, dc), use("s", sc)], s"${word} {r}, {s}", bin(row, 4) + (if d == RA then "0" else "1") + "000", [])
+
+// `word p, M` or `word M, p` of D, X or Y, opcode row `row`.
+private word16(row: u64, m: Mem, load: bool) -> Desc[B8Cls]
+    val ms = mem_shape(m)
+    val pattern = ms.prefix + bin(row, 4) + "pp" + bin(mode16(m), 2)
+    val binds = binds_of([r16_bind()], ms.binds)
+
+    if load then desc(ops_of([def("p", KR16)], ms.ops).view(), s"LD {p}, ${ms.text}", pattern, binds.view())
+    else desc(ops_of([use("p", KR16)], ms.ops).view(), s"ST ${ms.text}, {p}", pattern, binds.view())
+
+// `PUSH M`: its mode in bits 3 and 0 of `10`.
+private push_mem(m: Mem) -> Desc[B8Cls]
+    val ms = mem_shape(m)
+    val code = m match
+        MAbs -> 0x10
+        MIdxX -> 0x11
+        MIdxY -> 0x18
+        _ -> 0x19
+
+    desc(ms.ops.view(), s"PUSH ${ms.text}", ms.prefix + bin(code, 8), ms.binds.view())
+
+// A 16-bit operation on D with a source: `word D, s`, opcode `code`.
+private on_d(word: string, code: u64, m: Mem, dir: OperandDesc[B8Cls]) -> Desc[B8Cls]
+    val ms = mem_shape(m)
+
+    desc(ops_of([dir], ms.ops).view(), s"${word} {d}, ${ms.text}", ms.prefix + bin(code, 8), ms.binds.view())
+
+// The same with an immediate word, `word D, #nn`.
+private on_d_imm(word: string, code: u64, dir: OperandDesc[B8Cls]) -> Desc[B8Cls] =
+    desc([dir, imm("nn", 0, 65535)], s"${word} {d}, #{nn:hex4}", rep("n", 16) + bin(code, 8), [bind("n", "nn")])
+
+// An instruction of one byte and no operands.
+private plain(word: string, code: u64) -> Desc[B8Cls] = desc([], word, bin(code, 8), [])
+
+private shape(op: BOp) -> Desc[B8Cls] = op match
+    BAluR(o, r) -> reg8(alu_word(o), alu_row(o), r, o)
+    BAluImm(o, _) ->
+        desc([dest8(o), imm("n", 0, 255)], s"${alu_word(o)} {r}, #{n:hex2}", rep("n", 8) + op8(alu_row(o), 1), [bind("r", "r"), bind("n", "n")])
+    BAluAbs(o, _) -> src8(alu_word(o), alu_row(o), dest8(o), MAbs)
+    BAluIndX(o) -> src8(alu_word(o), alu_row(o), dest8(o), MIndX)
+    BAluIdxX(o, _) -> src8(alu_word(o), alu_row(o), dest8(o), MIdxX)
+    BAluIdxY(o, _) -> src8(alu_word(o), alu_row(o), dest8(o), MIdxY)
+    BAluStk(o, _) -> src8(alu_word(o), alu_row(o), dest8(o), MStk)
+    // SUB reads and writes its register, as ADD does.
+    BSubR(r) -> reg8("SUB", 4, r, OAdd)
+    BSubAbs(_) -> src8("SUB", 4, usedef("r", KR8), MAbs)
+    BSubIndX -> src8("SUB", 4, usedef("r", KR8), MIndX)
+    BSubIdxX(_) -> src8("SUB", 4, usedef("r", KR8), MIdxX)
+    BSubIdxY(_) -> src8("SUB", 4, usedef("r", KR8), MIdxY)
+    BSubStk(_) -> src8("SUB", 4, usedef("r", KR8), MStk)
+    BStAbs(_) -> store8(MAbs)
+    BStIndX -> store8(MIndX)
+    BStIdxX(_) -> store8(MIdxX)
+    BStIdxY(_) -> store8(MIdxY)
+    BStStk(_) -> store8(MStk)
+    BUnary(o) -> desc([usedef("r", KR8)], s"${unary_word(o)} {r}", "1010r" + bin(unary_num(o), 3), [bind("r", "r")])
+    BSarA -> desc([usedef("a", KA)], "SAR {a}", "11101101", [])
+    BDaa -> desc([usedef("a", KA)], "DAA", "11101110", [])
+    BIncStk(_) -> desc([imm("o", 0, 255)], "INC [SP+{o}]", rep("o", 8) + "01110100", [bind("o", "o")])
+    BDecStk(_) -> desc([imm("o", 0, 255)], "DEC [SP+{o}]", rep("o", 8) + "01111100", [bind("o", "o")])
+    BPush -> desc([use("p", KR16)], "PUSH {p}", "101100pp", [r16_bind()])
+    BPushF -> plain("PUSH F", 0xB3)
+    BPop -> desc([def("p", KR16)], "POP {p}", "101101pp", [r16_bind()])
+    BPopF -> plain("POP F", 0xB7)
+    BPushAbs(_) -> push_mem(MAbs)
+    BPushIdxX(_) -> push_mem(MIdxX)
+    BPushIdxY(_) -> push_mem(MIdxY)
+    BPushStk(_) -> push_mem(MStk)
+    BIncP -> desc([usedef("p", KPtr)], "INC {p}", "1011100p", [ptr_bind("p", "p")])
+    BDecP -> desc([usedef("p", KPtr)], "DEC {p}", "1011101p", [ptr_bind("p", "p")])
+    BMovSpX -> desc([use("x", KX)], "MOV SP, {x}", "10111100", [])
+    BMovXSp -> desc([def("x", KX)], "MOV {x}, SP", "10111101", [])
+    BLeaX(_) -> desc([def("x", KX), imm("o", 0, 255)], "LEA {x}, [SP+{o}]", rep("o", 8) + "10111110", [bind("o", "o")])
+    BNop -> plain("NOP", 0xBF)
+    BLdWAbs(_) -> word16(0xC, MAbs, true)
+    BLdWIdxX(_) -> word16(0xC, MIdxX, true)
+    BLdWIdxY(_) -> word16(0xC, MIdxY, true)
+    BLdWStk(_) -> word16(0xC, MStk, true)
+    BLdWImm(_) -> desc([def("p", KR16), imm("nn", 0, 65535)], "LD {p}, #{nn:hex4}", rep("n", 16) + "110011pp", [r16_bind(), bind("n", "nn")])
+    BLdSp(_) -> desc([imm("nn", 0, 65535)], "LD SP, #{nn:hex4}", rep("n", 16) + "11001111", [bind("n", "nn")])
+    BStWAbs(_) -> word16(0xD, MAbs, false)
+    BStWIdxX(_) -> word16(0xD, MIdxX, false)
+    BStWIdxY(_) -> word16(0xD, MIdxY, false)
+    BStWStk(_) -> word16(0xD, MStk, false)
+    BMovPD -> desc([def("p", KPtr), use("d", KAcc)], "MOV {p}, {d}", "1101110p", [ptr_bind("p", "p")])
+    BMovDP -> desc([def("d", KAcc), use("p", KPtr)], "MOV {d}, {p}", "1101111p", [ptr_bind("p", "p")])
+    BAddXP -> desc([usedef("x", KX), use("q", KPtr)], "ADD {x}, {q}", "0100q001", [ptr_bind("q", "q")])
+    BAddXD -> desc([usedef("x", KX), use("d", KAcc)], "ADD {x}, {d}", "11110111", [])
+    BExtX -> desc([def("x", KX), use("a", KA)], "EXT {x}", "11111000", [])
+    // X and Y are 3 and 4, held as 1 and 2, `F9` and `FA`; `FB` is SP's.
+    BAddPImm(_) ->
+        desc([usedef("p", KPtr), imm("nn", 0, 65535)], "ADD {p}, #{nn:hex4}", rep("n", 16) + "111110pp", [bind_part("p", "p", 0, 0, false, 2), bind("n", "nn")])
+    BAddSpImm(_) -> desc([imm("nn", 0, 65535)], "ADD SP, #{nn:hex4}", rep("n", 16) + "11111011", [bind("n", "nn")])
+    BShiftD(o) -> desc([usedef("d", KAcc)], s"${shift_word(o)} {d}", bin(shift_code(o), 8), [])
+    BClrD -> desc([def("d", KAcc)], "CLR {d}", "01101100", [])
+    BNegD -> desc([usedef("d", KAcc)], "NEG {d}", "10001100", [])
+    BAddDImm(_) -> on_d_imm("ADD", 0x2C, usedef("d", KAcc))
+    BAddDStk(_) -> on_d("ADD", 0x24, MStk, usedef("d", KAcc))
+    BAddDIdxX(_) -> on_d("ADD", 0x3C, MIdxX, usedef("d", KAcc))
+    BAdcDStk(_) -> on_d("ADC", 0x34, MStk, usedef("d", KAcc))
+    BSubDStk(_) -> on_d("SUB", 0x44, MStk, usedef("d", KAcc))
+    BSubDIdxX(_) -> on_d("SUB", 0x4C, MIdxX, usedef("d", KAcc))
+    BSbcDImm(_) -> on_d_imm("SBC", 0x5C, usedef("d", KAcc))
+    BSbcDStk(_) -> on_d("SBC", 0x54, MStk, usedef("d", KAcc))
+    BCmpDImm(_) -> on_d_imm("CMP", 0x9C, use("d", KAcc))
+    BCmpDStk(_) -> on_d("CMP", 0x94, MStk, use("d", KAcc))
+    BCmpDIdxX(_) -> on_d("CMP", 0x84, MIdxX, use("d", KAcc))
+    BJr -> branch("JR", 0xE0)
+    BJcc(c) -> branch(cond_word(c), 0xE0 + cond_num(c))
+    BHlt -> plain("HLT", 0xEF)
+    BJmp(_) -> desc([imm("nn", 0, 65535)], "JMP {nn:hex4}", rep("n", 16) + "11110000", [bind("n", "nn")])
+    BCall(_) -> desc([imm("nn", 0, 65535)], "CALL {nn:hex4}", rep("n", 16) + "11110001", [bind("n", "nn")])
+    BJmpX -> desc([use("x", KX)], "JMP {x}", "11110010", [])
+    BCallX -> desc([use("x", KX)], "CALL {x}", "11110011", [])
+    BRet -> plain("RET", 0xF4)
+    BReti -> plain("RETI", 0xF5)
+    BTrap -> plain("TRAP", 0xF6)
+    BClc -> plain("CLC", 0xFC)
+    BSec -> plain("SEC", 0xFD)
+    BEi -> plain("EI", 0xFE)
+    BDi -> plain("DI", 0xFF)
+    BStF(_, _) -> syntax_desc([use("r", KR8), slot[B8Cls]("s"), imm("o", 0, 65535)], "ST [{s}+{o}], {r}")
+    BLdF(_, _) -> syntax_desc([def("r", KR8), slot[B8Cls]("s"), imm("o", 0, 65535)], "LD {r}, [{s}+{o}]")
+    BStWF(_, _) -> syntax_desc([use("p", KR16), slot[B8Cls]("s"), imm("o", 0, 65535)], "ST [{s}+{o}], {p}")
+    BLdWF(_, _) -> syntax_desc([def("p", KR16), slot[B8Cls]("s"), imm("o", 0, 65535)], "LD {p}, [{s}+{o}]")
+    BLeaF(_, _) -> syntax_desc([def("x", KX), slot[B8Cls]("s"), imm("o", 0, 65535)], "LEA {x}, [{s}+{o}]")
+    BAluF(o, _, _) -> syntax_desc([dest8(o), slot[B8Cls]("s"), imm("o", 0, 65535)], s"${alu_word(o)} {r}, [{s}+{o}]")
+    BSubF(_, _) -> syntax_desc([usedef("r", KR8), slot[B8Cls]("s"), imm("o", 0, 65535)], "SUB {r}, [{s}+{o}]")
+    BArg(_) -> syntax_desc([def_any[B8Cls]("d"), preg("r", KR16)], "ARG {r}", [Placed("d", "r")])
+    BRetV(_) -> syntax_desc([uses[B8Cls]("a"), pregs("regs", KR16)], "RET {a@regs}", [Placed("a", "regs")])
+    BCallV(_, _, _, _) ->
+        syntax_desc([uses[B8Cls]("a"), pregs("args", KR16), defs[B8Cls]("r"), pregs("results", KR16), sym[B8Cls]("f"), attr[B8Cls]("stack")],
+            "CALL {f}({a@args}){? -> {results}}", [Placed("a", "args"), Placed("r", "results")])
+    BLdWSym(_, _) -> syntax_desc([def("p", KR16), sym[B8Cls]("s"), imm("off", 0, 65535)], "LD {p}, #{s}+{off}")
+    BLdIn(_) -> syntax_desc([def("r", KR8), imm("o", 0, 65535)], "LD {r}, [ARGS+{o}]")
+    BLdWIn(_) -> syntax_desc([def("p", KR16), imm("o", 0, 65535)], "LD {p}, [ARGS+{o}]")
+    BHalf(h) -> syntax_desc([def("r", if h == RA then KA else KB), use("d", KAcc)], if h == RA then "HI {r}, {d}" else "LO {r}, {d}")
+    BPair -> syntax_desc([def("d", KAcc), use("hi", KA), use("lo", KB)], "PAIR {d}, {hi}, {lo}")
+    BCallS(_, _) -> syntax_desc([sym[B8Cls]("sym"), addend()], "CALL {sym}{add:sign}")
+    BJmpS(_, _) -> syntax_desc([sym[B8Cls]("sym"), addend()], "JMP {sym}{add:sign}")
+    BJrS(_, _) -> syntax_desc([sym[B8Cls]("sym"), addend()], "JR {sym}{add:sign}")
+    BAluImmLoS(o, _, _) -> syntax_desc([dest8(o), sym[B8Cls]("sym"), addend()], s"${alu_word(o)} {r}, #lo({sym}{add:sign})")
+    BAluImmHiS(o, _, _) -> syntax_desc([dest8(o), sym[B8Cls]("sym"), addend()], s"${alu_word(o)} {r}, #hi({sym}{add:sign})")
+    BAluAbsS(o, _, _) -> syntax_desc([dest8(o), sym[B8Cls]("sym"), addend()], s"${alu_word(o)} {r}, [{sym}{add:sign}]")
+    BSubAbsS(_, _) -> syntax_desc([usedef("r", KR8), sym[B8Cls]("sym"), addend()], "SUB {r}, [{sym}{add:sign}]")
+    BStAbsS(_, _) -> syntax_desc([use("r", KR8), sym[B8Cls]("sym"), addend()], "ST [{sym}{add:sign}], {r}")
+    BPushAbsS(_, _) -> syntax_desc([sym[B8Cls]("sym"), addend()], "PUSH [{sym}{add:sign}]")
+    BLdWAbsS(_, _) -> syntax_desc([def("p", KR16), sym[B8Cls]("sym"), addend()], "LD {p}, [{sym}{add:sign}]")
+    BLdWImmS(_, _) -> syntax_desc([def("p", KR16), sym[B8Cls]("sym"), addend()], "LD {p}, #{sym}{add:sign}")
+    BStWAbsS(_, _) -> syntax_desc([use("p", KR16), sym[B8Cls]("sym"), addend()], "ST [{sym}{add:sign}], {p}")
+end shape
+
+// A symbol twin's addend: what a `.b8o` relocation holds, a signed 16-bit number.
+private addend() -> OperandDesc[B8Cls] = imm("add", -32768, 32767)
+
+// The form symbol twin `op` is written as (D1493), or `op` itself.
+private written_as(op: BOp) -> BOp = op match
+    BCallS(_, _) -> BCall(0)
+    BJmpS(_, _) -> BJmp(0)
+    BJrS(_, _) -> BJr
+    BAluImmLoS(o, _, _) | BAluImmHiS(o, _, _) -> BAluImm(o, 0)
+    BAluAbsS(o, _, _) -> BAluAbs(o, 0)
+    BSubAbsS(_, _) -> BSubAbs(0)
+    BStAbsS(_, _) -> BStAbs(0)
+    BPushAbsS(_, _) -> BPushAbs(0)
+    BLdWAbsS(_, _) -> BLdWAbs(0)
+    BLdWImmS(_, _) -> BLdWImm(0)
+    BStWAbsS(_, _) -> BStWAbs(0)
+    _ -> op
+
+// `ST dst, r`.
+private store8(m: Mem) -> Desc[B8Cls]
+    val ms = mem_shape(m)
+
+    desc(ops_of([use("r", KR8)], ms.ops).view(), s"ST ${ms.text}, {r}", ms.prefix + op8(1, mode8(m)), binds_of([bind("r", "r")], ms.binds).view())
+
+// A relative branch, its offset byte counted from the next instruction: the field holds the distance
+// from the branch less 2 (D1076).
+private branch(word: string, code: u64) -> Desc[B8Cls] =
+    desc([label[B8Cls]("t", REL_LO, REL_HI, 1)], s"${word} {t}", rep("t", 8) + bin(code, 8), [bind_part("t", "t", 0, 0, false, 2)])
+
+// -- effects ---------------------------------------------------------------------------------------------
+
+// What each form does to the flags and the stack pointer (`bitty8/docs/bitty8.md` § 6, which `b8emu`
+// follows): arithmetic sets N, Z, V and C, and an 8-bit add H too; a carry chain's ADC and SBC read C and
+// Z, Z being sticky; logic, loads, moves into D, X or Y and the unary steps leave C; a stack access reads
+// SP, and a push, a pop, a call or a return writes it.
+private flags(op: BOp, d: Desc[B8Cls]) -> Desc[B8Cls] = op match
+    BAluR(o, _) | BAluImm(o, _) | BAluAbs(o, _) | BAluIndX(o) | BAluIdxX(o, _) | BAluIdxY(o, _) | BAluF(o, _, _) -> alu_flags(o, d)
+    BAluStk(o, _) -> alu_flags(o, d).reads(SP)
+    BSubR(_) | BSubAbs(_) | BSubIndX | BSubIdxX(_) | BSubIdxY(_) | BSubF(_, _) -> arith(d)
+    BSubStk(_) -> arith(d).reads(SP)
+    BStStk(_) -> d.reads(SP)
+    BUnary(o) -> o match
+        UInc | UDec | UNot -> nzv(d)
+        UNeg | UShl | UShr -> arith(d)
+        URol | URor -> arith(d).reads("f.c")
+    BSarA -> arith(d)
+    BDaa -> d.reads("f.c").reads("f.h").sets("f.n").sets("f.z").sets("f.v").sets("f.c")
+    BIncStk(_) | BDecStk(_) -> nzv(d).reads(SP)
+    BPush | BPop | BPushAbs(_) | BPushIdxX(_) | BPushIdxY(_) -> d.reads(SP).sets(SP)
+    BPushF -> d.reads(FLAGS).reads(SP).sets(SP)
+    BPopF -> d.sets(FLAGS).reads(SP).sets(SP)
+    BPushStk(_) -> d.reads(SP).sets(SP)
+    BIncP | BDecP -> d.sets("f.z")
+    BMovSpX -> d.sets(SP)
+    BMovXSp -> nzv(d).reads(SP)
+    BLeaX(_) -> d.reads(SP)
+    BLdWAbs(_) | BLdWIdxX(_) | BLdWIdxY(_) | BLdWImm(_) | BMovPD | BMovDP | BExtX | BClrD -> nzv(d)
+    BLdWStk(_) -> nzv(d).reads(SP)
+    BLdSp(_) -> d.sets(SP)
+    BStWStk(_) -> d.reads(SP)
+    BAddSpImm(_) -> d.reads(SP).sets(SP)
+    BShiftD(o) -> if o == HRol || o == HRor then arith(d).reads("f.c") else arith(d)
+    BNegD | BAddDImm(_) | BAddDIdxX(_) | BSubDIdxX(_) | BCmpDImm(_) | BCmpDIdxX(_) -> arith(d)
+    BAddDStk(_) | BSubDStk(_) | BCmpDStk(_) -> arith(d).reads(SP)
+    BAdcDStk(_) | BSbcDStk(_) -> arith(d).reads("f.c").reads("f.z").reads(SP)
+    BSbcDImm(_) -> arith(d).reads("f.c").reads("f.z")
+    BJcc(c) -> cond_reads(c, d)
+    BCall(_) | BCallX | BRet | BRetV(_) -> d.reads(SP).sets(SP)
+    // The whole call: the callee leaves F as the convention lets it (`bitty8/docs/abi.md`).
+    BCallV(_, _, _, _) -> d.reads(SP).sets(SP).clobbers(FLAGS)
+    BLdWSym(_, _) | BLdIn(_) | BLdWIn(_) -> nzv(d)
+    BReti -> d.sets(FLAGS).reads(SP).sets(SP)
+    // TRAP enters its handler through the vector, pushing PC and F and clearing I; hosted, the
+    // emulator serves it and leaves every flag. Either way it is the model's (D1079).
+    BTrap -> d.clobbers(FLAGS).clobbers(SP)
+    BClc | BSec -> d.sets("f.c")
+    BEi | BDi -> d.sets("f.i")
+    // A twin's effects are its final form's but the read of SP: its address is a frame object.
+    BLdF(_, _) | BLdWF(_, _) -> nzv(d)
+    _ -> d
+end flags
+
+// The flags of an 8-bit operation with a source.
+private alu_flags(o: B8Alu, d: Desc[B8Cls]) -> Desc[B8Cls] = o match
+    OLd | OAnd | OOr | OXor -> nzv(d)
+    OAdd -> arith(d).sets("f.h")
+    OAdc -> arith(d).sets("f.h").reads("f.c").reads("f.z")
+    OSbc -> arith(d).reads("f.c").reads("f.z")
+    OCmp -> arith(d)
+
+// N, Z and V from the result, C left alone.
+private nzv(d: Desc[B8Cls]) -> Desc[B8Cls] = d.sets("f.n").sets("f.z").sets("f.v")
+
+// N, Z, V and C.
+private arith(d: Desc[B8Cls]) -> Desc[B8Cls] = nzv(d).sets("f.c")
+
+// The flags condition `c` tests.
+private cond_reads(c: B8Cond, d: Desc[B8Cls]) -> Desc[B8Cls] = c match
+    CZ | CNz -> d.reads("f.z")
+    CC | CNc -> d.reads("f.c")
+    CN | CNn -> d.reads("f.n")
+    CV | CNv -> d.reads("f.v")
+    CLt | CGe -> d.reads("f.n").reads("f.v")
+    CGt | CLe -> d.reads("f.z").reads("f.n").reads("f.v")

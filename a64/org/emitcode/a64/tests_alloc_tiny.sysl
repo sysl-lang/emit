@@ -1,0 +1,247 @@
+module org.emitcode.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{SlotId, new_func, NOWHERE, SigId, Linkage}
+import org.emitcode.backend.{Target, Frame, TargetDesc, BankDesc, bank_desc, allocate, allocationText}
+
+// A small AArch64 for tests that need the file to run out: `x0`–`x3` are destroyed by a call, `x19` is
+// the one register a call keeps. Everything else is as `A64T` has it, so the same MIR runs in the same
+// interpreter.
+struct A64Tiny
+end A64Tiny
+
+// `A64T`'s description with its general bank alone, and that bank's sets replaced: `x0`–`x3` and `x19`
+// the allocator's, `x19` kept, `x0`–`x3` destroyed by a call, and the reserved registers as A64's. A
+// floating-point value has no bank.
+tiny_desc() -> TargetDesc[MOp, RegClass]
+    var t = A64T.description()
+    var banks: Buf[BankDesc] = buf()
+    val g = t.banks[0]
+
+    banks.push(bank_desc("gpr", [0, 1, 2, 3, 19], g.reserved.view(), [19]).with_clobbered([0, 1, 2, 3]).with_names(g.names.view()))
+    t.banks = banks
+    t
+
+impl Target for A64Tiny
+    type L = A64
+
+    description() -> TargetDesc[MOp, RegClass] = tiny_desc()
+
+    override frame(f: &MFunc, reg: Buf[u8], fr: Frame) -> string = A64T.frame(f, reg, fr)
+end Target
+
+// `text` compiled and allocated for the small target.
+private tiny(text: string) -> Result[AllocModule, string]
+    val mm = compile_text(text)
+    var regs: Buf[Buf[PReg]] = buf()
+
+    for f in mm.funcs
+        regs.push(allocate[A64Tiny](f)?.reg)
+
+    Ok(AllocModule(mm, regs))
+
+// `text` allocated for the small target and printed, with what its checker says first, or why not.
+tiny_text(text: string) -> string
+    tiny(text) match
+        Ok(am) ->
+            var bad = ""
+
+            for k in 0..<am.mm.funcs.len()
+                bad = bad + verify_mir(am.mm.m, am.mm.funcs[k]) + allocationText[A64Tiny](am.mm.funcs[k], am.regs[k])
+
+            if bad != "" then "verify: " + bad + "\n" + print_alloc(am) else print_alloc(am)
+        Err(e) -> "refused: " + e
+
+// `@main` run selected and, allocated for the small target, in physical registers; "" when they agree.
+tiny_agrees(text: string, args: []const u64) -> string
+    val want = mend_text(run_mir(compile_text(text), "main", args))
+
+    tiny(text) match
+        Ok(am) ->
+            val got = mend_text(run_alloc(am, "main", args))
+
+            if got == want then "" else s"${want} ≠ ${got}"
+        Err(e) -> "refused: " + e
+
+// The one-argument cases of `@main`.
+private ones() -> Buf[u64]
+    return edges(32)
+
+@test
+tiny_pressure_exactly_k_does_not_spill()
+    val text = fan(5)
+
+    assert(!tiny_text(text).contains("str"))
+    assert(!tiny_text(text).contains("ldr"))
+
+    for a in ones()
+        assert_eq(tiny_agrees(text, [a]), "")
+
+@test
+tiny_pressure_one_over_k_spills()
+    val text = fan(6)
+
+    assert(tiny_text(text).contains("str.w"))
+    assert(tiny_text(text).contains("ldr.w"))
+
+    for a in ones()
+        assert_eq(tiny_agrees(text, [a]), "")
+
+// With six values and five registers, the one spilled is the live one read last when the fifth is made:
+// `%v4`, not the argument, which `%v6` reads next.
+@test
+tiny_min_spills_the_value_whose_use_is_farthest()
+    val text = tiny_text(fan(6))
+
+    assert_eq(text.split("slot $spill").len, 2)
+    assert(text.contains("slot $spill4 : 4 align 4"))
+
+// Six values made of `%${from}` in type `ty`, all live where a block ends, and summed after it into `%${name}6`.
+private six(from: string, name: string, ty: string) -> string
+    var made = ""
+    var summed = s"br ^${name}\n^${name}:\n"
+
+    for k in 1..6
+        made = made + s"%${name}v${k} = add.wrap %${from}, ${ty} ${k}\n"
+
+    for k in 2..6
+        summed = summed + (if k == 2 then s"%${name}2 = add.wrap %${name}v1, %${name}v2\n" else s"%${name}${k} = add.wrap %${name}${k - 1}, %${name}v${k}\n")
+
+    made + summed
+
+// One value is spilled in each half, and the first is read for the last time before the second is stored: they
+// have one slot (D2558) where they are of one type.
+@test
+tiny_values_that_never_meet_share_a_slot()
+    val same = "emit 1\nfunc @main(%a: i32) -> i32 {\n" + six("a", "s", "i32") + six("s6", "t", "i32") + "ret %t6\n}\n"
+    val other = "emit 1\nfunc @main(%a: i32) -> i64 {\n" + six("a", "s", "i32") + "%w = ext.u i64, %s6\n" + six("w", "t", "i64") + "ret %t6\n}\n"
+
+    assert_eq(tiny_text(same).split("str.w").len, 3)
+    assert_eq(tiny_text(same).split("slot $spill").len, 2)
+    assert_eq(tiny_text(other).split("slot $spill").len, 3)
+
+    for a in ones()
+        assert_eq(tiny_agrees(same, [a]), "")
+        assert_eq(tiny_agrees(other, [a]), "")
+
+// Two values spilled at one time have a slot each.
+@test
+tiny_values_that_meet_have_a_slot_each()
+    val text = fan(7)
+
+    assert_eq(tiny_text(text).split("slot $spill").len, 3)
+
+    for a in ones()
+        assert_eq(tiny_agrees(text, [a]), "")
+
+// `%v1` is read in the loop's header and kept there from the preheader, but the body needs every register
+// and evicts it: the header then reads it back, as the back edge does not carry it.
+@test
+tiny_a_value_the_body_evicts_is_not_kept_for_the_header()
+    val text = raw"""
+        emit 1
+        func @main(%a: i32) -> i32 {
+            %v1 = add.wrap %a, i32 1
+            %v2 = add.wrap %v1, %a
+            br ^h(i32 0)
+            ^h(%i: i32):
+            %c = cmp.slt %i, %v1
+            br.if %c, ^body, ^done
+            ^body:
+            %t1 = add.wrap %i, i32 11
+            %t2 = add.wrap %i, i32 12
+            %t3 = add.wrap %i, i32 13
+            %t4 = add.wrap %i, i32 14
+            %t5 = add.wrap %i, i32 15
+            br ^m
+            ^m:
+            %u1 = add.wrap %t1, %t2
+            %u2 = add.wrap %u1, %t3
+            %u3 = add.wrap %u2, %t4
+            %u4 = add.wrap %u3, %t5
+            %j = add.wrap %i, i32 1
+            br ^h(%j)
+            ^done:
+            %r = add.wrap %v1, %v2
+            ret %r
+        }
+        """
+
+    assert(!tiny_text(text).contains("verify"))
+    assert(!tiny_text(text).contains("refused"))
+
+    for a in edges(32)
+        assert_eq(tiny_agrees(text, [a]), "")
+
+@test
+tiny_pressure_well_over_k()
+    for n in [7, 12, 25, 60]
+        for a in ones()
+            assert_eq(tiny_agrees(fan(n), [a]), "")
+
+// A value live across a call must be in the one register the call keeps; the second is spilled.
+private two_across() -> string = "emit 1\nfunc @g(%x: i64) -> i64 {\n    %r = add.wrap %x, i64 1\n    ret %r\n}\n" +
+    "func @main(%a: i64) -> i64 {\n    %t = add.wrap %a, i64 7\n    %u = add.wrap %a, i64 9\n    %r = call @g(%a)\n    %s = add.wrap %r, %t\n" +
+    "    %w = add.wrap %t, %u\n    %y = add.wrap %s, %w\n    %z = mul.wrap %y, %u\n    ret %z\n}\n"
+
+@test
+tiny_two_values_across_a_call_with_one_callee_saved_register()
+    assert_eq(tiny_text(two_across()), raw"""
+        mir 1 aarch64 allocated
+
+        func @g {
+            %x0:gpr64 = arg x0
+            %x0:gpr64 = add.x %x0, 1
+            ret x0: %x0
+        }
+
+        func @main {
+            slot $spill1 : 8 align 8
+
+            %x0:gpr64 = arg x0
+            %x19:gpr64 = add.x %x0, 7
+            str.x %x19, [$spill1 + 0]
+            %x19:gpr64 = add.x %x0, 9
+            %x0:gpr64 = bl @g(x0: %x0) -> x0
+            %x1:gpr64 = ldr.x [$spill1 + 0]
+            %x0:gpr64 = add.x %x0, %x1
+            %x1:gpr64 = ldr.x [$spill1 + 0]
+            %x1:gpr64 = add.x %x1, %x19
+            %x0:gpr64 = add.x %x0, %x1
+            %x0:gpr64 = mul.x %x0, %x19
+            ret x0: %x0
+        }
+        """)
+
+    for a in edges(64)
+        assert_eq(tiny_agrees(two_across(), [a]), "")
+
+// Three arguments rotate through `x0`–`x2`, `x3` holds an argument that stays, and `x19` a value kept
+// across the call: no register is free, so the cycle goes through a slot.
+private rotation() -> string = "emit 1\nfunc @h(%p: i64, %q: i64, %r: i64, %s: i64) -> i64 {\n    %a = mul.wrap %p, i64 3\n    %b = add.wrap %a, %q\n" +
+    "    %c = mul.wrap %b, i64 3\n    %d = add.wrap %c, %r\n    %e = mul.wrap %d, i64 3\n    %f = add.wrap %e, %s\n    ret %f\n}\n" +
+    "func @main(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {\n    %t = add.wrap %a, i64 7\n    %r = call @h(%b, %c, %a, %d)\n" +
+    "    %s = add.wrap %r, %t\n    %u = mul.wrap %s, %t\n    ret %u\n}\n"
+
+@test
+tiny_cycle_with_no_free_register_goes_through_a_slot()
+    val text = tiny_text(rotation())
+
+    assert(text.contains("swap0"))
+    assert(!text.contains("verify"))
+
+    for a in edges(64)
+        assert_eq(tiny_agrees(rotation(), [a, 5, 6, 7]), "")
+
+@test
+tiny_refuses_a_fixed_register_it_does_not_allocate()
+    val text = "emit 1\ndecl @g(i64, i64, i64, i64, i64) -> i64\nfunc @main(%a: i64) -> i64 {\n    %r = call @g(%a, %a, %a, %a, %a)\n    ret %r\n}\n"
+
+    assert_eq(tiny_text(text), "refused: @main: `bl` wants operand 4 in x4, which is not allocatable")
+
+@test
+tiny_refuses_a_fixed_result_it_does_not_allocate()
+    val text = "emit 1\nfunc @main(%a: i64, %b: i64, %c: i64, %d: i64, %e: i64) -> i64 {\n    ret %a\n}\n"
+
+    assert_eq(tiny_text(text), "refused: @main: `arg` gives result 0 in x4, which is not allocatable")

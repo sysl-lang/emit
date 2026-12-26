@@ -1,0 +1,287 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{count_of}
+
+// What the function assembler reads of a description beyond the forms' encodings (`docs/backends.md §
+// Assembler and objects`, D1490–D1509): the relaxations, which say what a branch becomes where no encoding
+// of its own reaches its target, and the symbol roles, which say what a twin naming a symbol becomes. Both
+// are data `verify_target` checks, and both are proved on the forms' semantics (`asm_check.sysl`).
+
+// Where a relaxation step's address goes (D1492): to the branch's own target, or to the first byte after
+// the sequence, which is where the branch would have fallen through.
+enum RelaxTo
+    RxTarget
+    RxPast
+
+relax_to_word(r: RelaxTo) -> string = r match
+    RxTarget -> "the target"
+    RxPast -> "past the sequence"
+
+// One instruction of a relaxation: `form` as the description lists it, its operand `operand` holding the
+// address `to` names — a distance where it is a label, an address where it is an immediate.
+struct RelaxStep[F]
+    form: F
+    operand: string
+    to: RelaxTo
+
+relax_step[F](form: F, operand: string, to: RelaxTo) -> RelaxStep[F] = RelaxStep(form, operand, to)
+
+// What `form`, a branch whose target is its label `label`, becomes where none of its encodings reaches
+// (D129's `relaxes_to`, D1492): `steps`, in order. Bitty8's `JZ t` becomes `JNZ past; JMP t`.
+struct Relax[F]
+    form: F
+    label: string
+    steps: Buf[RelaxStep[F]]
+
+relaxation[F](form: F, label: string, steps: []const RelaxStep[F]) -> Relax[F]
+    var ss: Buf[RelaxStep[F]] = buf()
+
+    ss.extend(steps)
+    Relax(form, label, ss)
+
+// A twin naming a symbol (D1493): `form` reads the address of its `sym` operand plus its immediate
+// `addend`, and is `final` with that address in `final`'s operand `operand`. Where `pcrel` says, the operand
+// holds the address's distance from the instruction's own; where `bits` is not 0 it holds the `bits` bits
+// from bit `shift` up, and otherwise every bit from `shift` up (the 48K's `LUI d, hi(s)` is bits 11 up, its
+// `ORI d, d, lo(s)` bits 0 to 10, Bitty8's `LD A, #hi(s)` bits 8 to 15). Every other operand of the twin is
+// the final form's of the same name.
+struct SymRole[F]
+    form: F
+    final: F
+    operand: string
+    sym: string = "sym"
+    addend: string = "add"
+    pcrel: bool = false
+    shift: u32 = 0
+    bits: u32 = 0
+
+    // The same role, the operand holding a distance from the instruction.
+    pc_relative(self) -> SymRole[F]
+        var r = self
+
+        r.pcrel = true
+        r
+
+    // The same role, the operand holding `bits` bits of the address from bit `shift` up (`bits` 0: all).
+    part(self, shift: u32, bits: u32) -> SymRole[F]
+        var r = self
+
+        r.shift = shift
+        r.bits = bits
+        r
+
+sym_role[F](form: F, final: F, operand: string) -> SymRole[F] = SymRole(form, final, operand)
+
+// The symbol role of twin `op`, if it is one.
+sym_role_of[F, C](t: TargetDesc[F, C], op: F) -> Option[SymRole[F]]
+    val k = form_index(op)
+
+    for r in t.roles.symbols
+        if form_index(r.form) == k then return Some(r)
+
+    None
+
+// The relaxations of `op`'s form, in the description's order.
+relaxes_of[F, C](t: TargetDesc[F, C], op: F) -> Buf[Relax[F]]
+    val k = form_index(op)
+    var out: Buf[Relax[F]] = buf()
+
+    for r in t.relaxes
+        if form_index(r.form) == k then out.push(r)
+
+    out
+
+// All ones in the low `n` bits, `n` up to 127.
+private ones128(n: u32) -> i128 = (i128(1) << i128(n)) - 1
+
+// The number role `r`'s operand holds for `x`, an address (or a distance from the instruction, where the
+// role is PC-relative) of `addr_bits` bits: `x` wrapped to the address width — read signed for a distance
+// and unsigned for an address, as the machine's arithmetic leaves it (D1132) — shifted down by the role's
+// `shift`, and cut to its `bits` where it has any.
+sym_part[F](r: SymRole[F], x: i128, addr_bits: u32) -> i128
+    val w = x & ones128(addr_bits)
+    val v = if r.pcrel && w > ones128(addr_bits - 1) then w - (i128(1) << i128(addr_bits)) else w
+    val s = v >> i128(r.shift)
+
+    if r.bits == 0 then s else s & ones128(r.bits)
+
+// Whether guard `g` reads operand `name`.
+guard_names(g: Guard, name: string) -> bool = g match
+    GdSame(a, b) -> a == name || b == name
+    GdIs(n, _) -> n == name
+    GdNot(n, _) -> n == name
+    GdIn(n, _) -> n == name
+
+// Whether any guard of encoding `e` reads operand `name`.
+guarded_on(e: Encoding, name: string) -> bool
+    for g in e.guards
+        if guard_names(g, name) then return true
+
+    false
+
+// The encoding a relaxation step of form `d` is written with (D1492): the shortest of those whose guards do
+// not read its address operand `name`, the first among equals, so its length is the same wherever the
+// address lies; `None` where every encoding's guards read it.
+step_encoding[C](d: Desc[C], name: string) -> Option[usize]
+    var best: Option[usize] = None
+
+    for k in 0..<d.encodings.len()
+        if guarded_on(d.encodings[k], name) then continue
+
+        best match
+            Some(b) -> if d.encodings[k].pattern.bytes.len < d.encodings[b].pattern.bytes.len then best = Some(k)
+            None -> best = Some(k)
+
+    best
+
+// -- the checks ----------------------------------------------------------------------------------------------
+
+// The operand of `d` named `name` and its place, if it has one.
+private operand_at[C](d: Desc[C], name: string) -> Option[(usize, OperandDesc[C])]
+    for i in 0..<d.operands.len()
+        if d.operands[i].name == name then return Some((i, d.operands[i]))
+
+    None
+
+// Whether two operands are the same but for their names: direction and kind.
+private same_operand[C: Eq](a: OperandDesc[C], b: OperandDesc[C]) -> bool = a.name == b.name && a.dir == b.dir && a.kind == b.kind
+
+// Every defect of the relaxations and symbol roles of `t` (D1492, D1493), one line each.
+asm_desc_errors[F, C: Eq](t: TargetDesc[F, C]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<t.roles.symbols.len()
+        val r = t.roles.symbols[i]
+
+        for j in 0..<i
+            if form_index(t.roles.symbols[j].form) == form_index(r.form)
+                out.push(s"symbol role of '${form_name(r.form)}': the twin has a role already")
+
+        for m in sym_role_errors(t, r)
+            out.push(s"symbol role of '${form_name(r.form)}': ${m}")
+
+    for r in t.relaxes
+        for m in relax_errors(t, r)
+            out.push(s"relaxation of '${form_name(r.form)}': ${m}")
+
+    out
+end asm_desc_errors
+
+// What is wrong with symbol role `r` of `t`.
+private sym_role_errors[F, C: Eq](t: TargetDesc[F, C], r: SymRole[F]) -> Buf[string]
+    var out: Buf[string] = buf()
+    val d = desc_of(t, r.form)
+    val e = desc_of(t, r.final)
+    val fin = form_name(r.final)
+
+    if form_index(r.form) == form_index(r.final) then out.push("the twin is its own final form")
+
+    if !d.encodings.is_empty() then out.push(s"the twin has ${count_of(d.encodings.len(), "encoding")}; it is written as '${fin}'")
+
+    if e.encodings.is_empty() then out.push(s"'${fin}' has no encoding")
+
+    operand_at(d, r.sym) match
+        Some((_, o)) -> if !(o.kind is OkSym) then out.push(s"'${r.sym}' is ${kind_word(o.kind)} '${r.sym}', not a symbol")
+        None -> out.push(s"the twin has no operand '${r.sym}'")
+
+    // A twin with no addend adds nothing to its symbol (D1576).
+    if r.addend != ""
+        operand_at(d, r.addend) match
+            Some((_, o)) -> if !(o.kind is OkImm(_)) then out.push(s"'${r.addend}' is ${kind_word(o.kind)} '${r.addend}', not an immediate")
+            None -> out.push(s"the twin has no operand '${r.addend}'")
+
+    operand_at(e, r.operand) match
+        Some((_, o)) ->
+            o.kind match
+                OkImm(_) -> ()
+                OkLabel(_) ->
+                    if !r.pcrel then out.push(s"label '${r.operand}' of '${fin}' holds a distance, and the role is not PC-relative")
+
+                    if r.shift != 0 || r.bits != 0 then out.push(s"label '${r.operand}' of '${fin}' holds a whole distance, not a part")
+                k -> out.push(s"'${fin}' has ${kind_word(k)} '${r.operand}', which holds no address")
+        None -> out.push(s"'${fin}' has no operand '${r.operand}'")
+
+    if r.shift >= t.addr_bits then out.push(s"it shifts by ${r.shift}, and an address has ${t.addr_bits} bits")
+    elif r.shift + r.bits > t.addr_bits then out.push(s"bits ${r.shift} to ${r.shift + r.bits - 1} are past an address's ${t.addr_bits}")
+
+    // The twin's other operands are the final form's, in its order, but for what only places values (D1576):
+    // a register list, the values it places, and an attribute, none of which the instruction's bits write.
+    var mine: Buf[OperandDesc[C]] = buf()
+    var theirs: Buf[OperandDesc[C]] = buf()
+    var placing: Buf[string] = buf()
+
+    for c in d.constraints
+        if c is Placed(v, regs)
+            placing.push(v)
+            placing.push(regs)
+
+    for o in d.operands
+        if o.name != r.sym && o.name != r.addend && !placing.contains(o.name) && !(o.kind is OkAttr) then mine.push(o)
+
+    for o in e.operands
+        if o.name != r.operand then theirs.push(o)
+
+    var same = mine.len() == theirs.len()
+
+    if same
+        for k in 0..<mine.len()
+            if !same_operand(mine[k], theirs[k]) then same = false
+
+    if !same
+        var ns: Buf[string] = buf()
+        var fs: Buf[string] = buf()
+
+        for o in mine
+            ns.push(o.name)
+
+        for o in theirs
+            fs.push(o.name)
+
+        out.push(s"its other operands (${ns.join(", ")}) are not those of '${fin}' (${fs.join(", ")})")
+
+    out
+end sym_role_errors
+
+// What is wrong with relaxation `r` of `t`.
+private relax_errors[F, C: Eq](t: TargetDesc[F, C], r: Relax[F]) -> Buf[string]
+    var out: Buf[string] = buf()
+    val d = desc_of(t, r.form)
+
+    operand_at(d, r.label) match
+        Some((_, o)) -> if !(o.kind is OkLabel(_)) then out.push(s"its '${r.label}' is ${kind_word(o.kind)} '${r.label}', not a label")
+        None -> out.push(s"the branch has no operand '${r.label}'")
+
+    // The steps are given the address and nothing else, so the branch may read nothing else either.
+    for o in d.operands
+        if o.name != r.label && (is_value_kind(o.kind) || o.kind is OkLabel(_)) then out.push(s"its ${kind_word(o.kind)} '${o.name}' is not its target, and no step is given it")
+
+    if r.steps.is_empty() then out.push("it has no steps")
+
+    var targets = 0
+
+    for k in 0..<r.steps.len()
+        val s = r.steps[k]
+        val e = desc_of(t, s.form)
+        val who = s"step ${k + 1}, '${form_name(s.form)}'"
+
+        if s.to == RxTarget then targets += 1
+
+        operand_at(e, s.operand) match
+            Some((_, o)) ->
+                o.kind match
+                    OkLabel(_) -> ()
+                    OkImm(_) -> ()
+                    x -> out.push(s"${who}: its ${kind_word(x)} '${s.operand}' holds no address")
+            None -> out.push(s"${who} has no operand '${s.operand}'")
+
+        for o in e.operands
+            if o.name != s.operand && (is_value_kind(o.kind) || o.kind is OkLabel(_)) then out.push(s"${who}: its ${kind_word(o.kind)} '${o.name}' is given nothing")
+
+        if e.encodings.is_empty() then out.push(s"${who} has no encoding")
+        elif step_encoding(e, s.operand).is_none() then out.push(s"${who}: every encoding's guards read '${s.operand}', so its length depends on where the address is")
+
+    if !r.steps.is_empty() && targets == 0 then out.push("no step goes to the target")
+
+    out
+end relax_errors

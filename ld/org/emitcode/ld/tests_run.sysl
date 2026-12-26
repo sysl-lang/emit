@@ -1,0 +1,160 @@
+module org.emitcode.ld
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{read_bytes}
+
+// Executables EMIT's linker writes, signed, checked by the system's own tools and run (D568, D569): each
+// program's exit status and output exactly.
+
+@test
+run_main_returns_42()
+    assert_eq(ran(inputs_of([ir_input("t.o", "emit 1\nfunc @main() -> i32 export {\n    ret i32 42\n}\n")])), "exit 42\n")
+
+@test
+run_hello_world_through_libsystem()
+    assert_eq(ran(inputs_of([c_input("t.c", "int puts(const char *s);\nint main(void) { puts(\"hello, world\"); return 0; }\n")])), "exit 0\nhello, world\n")
+
+@test
+run_the_signature_is_valid()
+    val got = with_exe(inputs_of([c_input("t.c", "int main(void) { return 0; }\n")]), (exe) -> run_tool("codesign", ["-v", "-v", exe]))
+
+    assert_eq(got, "exit 0\nt: valid on disk\nt: satisfies its Designated Requirement\n")
+
+@test
+run_the_signature_is_adhoc_and_linker_signed_with_the_executable_segment()
+    val got = with_exe(inputs_of([c_input("t.c", "int main(void) { return 0; }\n")]), (exe) -> run_tool("codesign", ["-d", "-v", "-v", "-v", "-v", exe]))
+    var keep: Buf[string] = buf()
+
+    for l in got.split("\n")
+        if l.starts_with("Identifier=") || l.starts_with("Format=") || l.contains("flags=0x20002") || l.starts_with("Hash type=") || l.starts_with("Executable Segment base") || l.starts_with("Executable Segment flags") || l.starts_with("Page size") || l.starts_with("Signature=")
+            keep.push(if l.starts_with("CodeDirectory") then l[0..<l.index_of(" size=").unwrap()] + l[l.index_of(" flags=").unwrap()..<l.index_of(" hashes=").unwrap()] else l)
+
+    assert_eq(keep.join("\n"), "Identifier=t\nFormat=Mach-O thin (arm64)\nCodeDirectory v=20400 flags=0x20002(adhoc,linker-signed)\nHash type=sha256 size=32\nExecutable Segment base=0\nExecutable Segment flags=0x1\nPage size=4096\nSignature=adhoc")
+
+@test
+run_printf_malloc_and_errno_through_libsystem()
+    val src = raw"""
+        int printf(const char *, ...);
+        void *malloc(unsigned long);
+        void free(void *);
+        char *strcpy(char *, const char *);
+        long strtol(const char *, char **, int);
+        int *__error(void);
+        extern void *__stderrp;
+        int fputs(const char *, void *);
+        int main(void) {
+            char *p = malloc(32);
+            strcpy(p, "heap");
+            printf("%s %d %.2f\n", p, 42, 2.5);
+            free(p);
+            *__error() = 0;
+            strtol("99999999999999999999999", 0, 10);
+            printf("errno %d\n", *__error() == 34);
+            fputs("to stderr\n", __stderrp);
+            return 3;
+        }
+        """
+
+    assert_eq(ran(inputs_of([c_input("t.c", src)])), "exit 3\nheap 42 2.50\nerrno 1\nto stderr\n")
+
+@test
+run_global_data_and_function_pointers_across_units()
+    val a = raw"""
+        int printf(const char *, ...);
+        extern int counter;
+        extern int table[3];
+        int bump(int by);
+        int (*pick(int k))(int);
+        int main(void) {
+            bump(5);
+            bump(7);
+            int (*f)(int) = pick(1);
+            printf("%d %d %d %d\n", counter, table[2], f(10), pick(0)(10));
+            return 0;
+        }
+        """
+    val b = raw"""
+        int counter = 30;
+        int table[3] = { 1, 2, 3 };
+        static int twice(int x) { return 2 * x; }
+        static int thrice(int x) { return 3 * x; }
+        static int (*fns[2])(int) = { twice, thrice };
+        int bump(int by) { counter += by; return counter; }
+        int (*pick(int k))(int) { return fns[k]; }
+        """
+
+    assert_eq(ran(inputs_of([c_input("a.c", a), c_input("b.c", b)])), "exit 0\n42 3 30 20\n")
+
+@test
+run_pointers_in_data_to_data_strings_and_imports()
+    val src = raw"""
+        int puts(const char *);
+        int value = 7;
+        int *pv = &value;
+        const char *greeting = "from data";
+        int (*say)(const char *) = puts;
+        struct pair { int *p; const char *s; } pairs[2] = { { &value, "first" }, { 0, "second" } };
+        int main(void) {
+            say(greeting);
+            puts(pairs[1].s);
+            return *pv + (pairs[0].p == &value) + (pairs[1].p == 0);
+        }
+        """
+
+    assert_eq(ran(inputs_of([c_input("t.c", src)])), "exit 9\nfrom data\nsecond\n")
+
+@test
+run_a_weak_definition_loses_to_a_strong_one_in_either_order()
+    // cmit has no `__attribute__((weak))`; the IR says it.
+    val soft = "emit 1\nfunc @which() -> i32 weak {\n    ret i32 1\n}\nfunc @main() -> i32 export {\n    %v = call @which()\n    ret %v\n}\n"
+    val strong = "int which(void) { return 2; }\n"
+
+    assert_eq(ran(inputs_of([ir_input("w.o", soft), c_input("s.c", strong)])), "exit 2\n")
+    assert_eq(ran(inputs_of([c_input("s.c", strong), ir_input("w.o", soft)])), "exit 2\n")
+    assert_eq(ran(inputs_of([ir_input("w.o", soft)])), "exit 1\n")
+
+@test
+run_common_symbols_merge_across_units_to_the_largest()
+    // cmit makes `int shared;` a definition (C17 has no common symbols); the IR asks for common ones.
+    val a = "emit 1\nglobal @shared : i32 = i32 0, align 4, common\nfunc @main() -> i32 export {\n    store i32 40, @shared, align 4\n    %v = call @get()\n    ret %v\n}\ndecl @get() -> i32\n"
+    val b = "emit 1\nglobal @shared : i64 = i64 0, align 8, common\nfunc @get() -> i32 export {\n    %v = load i32, @shared, align 4\n    %r = add.wrap %v, i32 2\n    ret %r\n}\n"
+
+    assert_eq(ran(inputs_of([ir_input("a.o", a), ir_input("b.o", b)])), "exit 42\n")
+
+@test
+run_a_definition_beats_a_common_symbol()
+    val a = "emit 1\nglobal @shared : i32 = i32 0, align 4, common\nfunc @main() -> i32 export {\n    %v = load i32, @shared, align 4\n    ret %v\n}\n"
+    val b = "int shared = 9;\n"
+
+    assert_eq(ran(inputs_of([ir_input("a.o", a), c_input("b.c", b)])), "exit 9\n")
+    assert_eq(ran(inputs_of([c_input("b.c", b), ir_input("a.o", a)])), "exit 9\n")
+
+@test
+run_local_names_of_two_units_do_not_clash()
+    val a = "static int helper(void) { return 40; }\nint other(void);\nint main(void) { return helper() + other(); }\n"
+    val b = "static int helper(void) { return 2; }\nint other(void) { return helper(); }\n"
+
+    assert_eq(ran(inputs_of([c_input("a.c", a), c_input("b.c", b)])), "exit 42\n")
+
+@test
+run_zero_data_and_large_zero_arrays()
+    val src = "static char big[1 << 20];\nint z;\nint main(void) { big[(1 << 20) - 1] = 5; return big[(1 << 20) - 1] + z; }\n"
+
+    assert_eq(ran(inputs_of([c_input("t.c", src)])), "exit 5\n")
+
+@test
+run_an_entry_point_with_its_stack_probe()
+    // A frame over 4 KiB calls `__chkstk_darwin`, which libSystem gives.
+    val src = "int main(void) { volatile char buf[20000]; buf[0] = 1; buf[19999] = 2; return buf[0] + buf[19999]; }\n"
+
+    assert_eq(ran(inputs_of([c_input("t.c", src)])), "exit 3\n")
+
+@test
+run_equal_links_are_equal_files()
+    val src = "int puts(const char *);\nint main(void) { puts(\"same\"); return 0; }\n"
+    val one = with_exe(inputs_of([c_input("t.c", src)]), (exe) -> read_bytes(exe).unwrap().view().map((b) -> s"${b}").join(","))
+    val two = with_exe(inputs_of([c_input("t.c", src)]), (exe) -> read_bytes(exe).unwrap().view().map((b) -> s"${b}").join(","))
+
+    assert(one.bytes.len > 1000)
+    assert_eq(one, two)

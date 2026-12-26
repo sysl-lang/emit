@@ -1,0 +1,353 @@
+module org.emitcode.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.remove_dir_all
+import sysl.slices.sort_by
+
+// `_Thread_local` on the machine (`docs/c17.md` § 3.3, D615–D621): programs whose threads each write and
+// read their own copies, built by cmit at -O0 and -O1 and linked by the system's linker and by EMIT's,
+// held to what the same C built by clang prints; thread-locals shared between a cmit unit and a clang
+// unit both ways; and cmit's object held to clang's in the parts the platform defines — the images, the
+// descriptors' relocations and the symbols.
+
+// Four threads meet at a barrier so all are alive at once: each checks its copies start fresh (the
+// initialised, the zero, the aggregate, the block-scope static), records its copy's address, works on its
+// copies in a loop, and checks the address is stable; a leaf function reads one; the main thread passes
+// its own copy's address to a thread, which writes the main thread's copy and its own.
+private val THREADS = raw"""
+    typedef struct _opaque_pthread_t *pthread_t;
+    int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
+    int pthread_join(pthread_t, void **);
+    int printf(const char *, ...);
+
+    #define N 4
+
+    _Thread_local int counter = 100;
+    _Thread_local long zeros[4];
+    static _Thread_local struct { int a; long b; } pair = { 7, 8 };
+    _Thread_local char tag;
+    _Alignas(16) _Thread_local long wide = 3;
+
+    static int *seen[N];
+    static long result[N][6];
+    static _Atomic int arrived;
+
+    static int leaf(void) { return counter + 1; }
+
+    static int bump(int n) {
+      static _Thread_local int calls;
+      calls++;
+      for (int i = 0; i < n; i++) counter += i;
+      zeros[n % 4] += n;
+      return calls;
+    }
+
+    static long fresh(void) {
+      return counter == 100 && zeros[0] == 0 && zeros[3] == 0 && pair.a == 7 && pair.b == 8 && tag == 0 && wide == 3 && (long)&wide % 16 == 0;
+    }
+
+    static void *worker(void *arg) {
+      int id = (int)(long)arg;
+      long ok = fresh();
+      seen[id] = &counter;
+      arrived++;
+      while (arrived < N) { }
+      int c = 0;
+      for (int k = 0; k <= id; k++) c = bump(id + k);
+      int stable = 1;
+      for (int k = 0; k < 1000; k++) if (&counter != seen[id]) stable = 0;
+      pair.a += id;
+      tag = (char)('a' + id);
+      wide += id;
+      result[id][0] = ok;
+      result[id][1] = counter;
+      result[id][2] = c;
+      result[id][3] = zeros[0] * 1000 + zeros[1] * 100 + zeros[2] * 10 + zeros[3];
+      result[id][4] = pair.a * 10 + pair.b + stable * 1000 + wide * 10000;
+      result[id][5] = leaf() + tag;
+      return 0;
+    }
+
+    static void *poke(void *p) {
+      *(int *)p = 555;
+      counter = 9;
+      return 0;
+    }
+
+    int main(void) {
+      pthread_t t[N];
+      for (int i = 0; i < N; i++) pthread_create(&t[i], 0, worker, (void *)(long)i);
+      for (int i = 0; i < N; i++) pthread_join(t[i], 0);
+      for (int i = 0; i < N; i++)
+        printf("%d: %ld %ld %ld %ld %ld %ld\n", i, result[i][0], result[i][1], result[i][2], result[i][3], result[i][4], result[i][5]);
+      int distinct = 1;
+      for (int i = 0; i < N; i++)
+        for (int j = i + 1; j < N; j++)
+          if (seen[i] == seen[j]) distinct = 0;
+      printf("distinct %d, main fresh %ld\n", distinct, fresh());
+      pthread_t p;
+      pthread_create(&p, 0, poke, &counter);
+      pthread_join(p, 0);
+      printf("main counter %d\n", counter);
+      return 0;
+    }
+    """
+
+// What clang's build of `THREADS` prints (checked by `clang_prints_what_the_threads_test_holds`).
+private val PRINTS = "exit 0\n0: 1 100 1 0 31078 198\n1: 1 101 2 120 41088 200\n2: 1 110 3 4023 51098 210\n3: 1 134 4 4563 61108 235\ndistinct 1, main fresh 1\nmain counter 555\n"
+
+// `src` built by clang at -O1 and run.
+private clang_ran(src: string) -> string
+    val d = dir_with([("t.c", src)])
+    val got = run_tool("clang", ["-arch", "arm64", "-O1", "-w", d + "/t.c", "-o", d + "/t"])
+    val out = if got == "exit 0\n" then run_tool(d + "/t", []) else s"clang: ${got}"
+
+    remove_dir_all(d).unwrap()
+    out
+
+@test
+thread_local_clang_prints_what_the_threads_test_holds()
+    assert_eq(clang_ran(THREADS), PRINTS)
+
+// cmit's build, through both linkers, at -O0 and -O1: the platform's answer.
+@test
+thread_local_threads_each_have_their_own_copies()
+    for level in ["-O0", "-O1"]
+        val d = dir_with([("t.c", THREADS)])
+
+        assert_eq(both_ways(d, [level, "t.c"]), PRINTS)
+        remove_dir_all(d).unwrap()
+
+// Two threads at once, each through a function for each place the back session puts a thread-local's
+// address (D2285): in one arm, in both, after an early return, before a loop, before two, before a loop
+// that uses it on a rare path, across a call that uses it too, at an offset, escaping, two variables, and
+// in a cycle entered two ways, which no session takes (D2289).
+private val PLACES = raw"""
+    typedef struct _opaque_pthread_t *pthread_t;
+    int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
+    int pthread_join(pthread_t, void **);
+    int printf(const char *, ...);
+
+    _Thread_local int a = 10;
+    _Thread_local struct { int x; long y[3]; } p = { 1, { 2, 3, 4 } };
+    static _Thread_local long b;
+    static _Atomic int arrived;
+    static long out[2][12];
+
+    __attribute__((noinline)) static int one_arm(int n) { if (n > 5) { a += n; } return n; }
+    __attribute__((noinline)) static int both(int n) { if (n > 5) a += n; else a -= n; return a; }
+    __attribute__((noinline)) static int early(int n) { if (n == 0) return -1; a *= n; return a; }
+    __attribute__((noinline)) static void loop(int n) { for (int i = 0; i < n; i++) a += i; }
+    __attribute__((noinline)) static void nested(int n) { for (int i = 0; i < n; i++) for (int j = 0; j < i; j++) b += i * j; }
+    __attribute__((noinline)) static int rare(int n) { int s = 0; for (int i = 0; i < n; i++) { s += i; if (i == 7) b += s; } return s; }
+    __attribute__((noinline)) static int across(int n) { a += 1; loop(n); a += 2; return a; }
+    __attribute__((noinline)) static long offset(int n) { p.y[1] += n; p.y[2] += p.y[1]; return p.x + p.y[2]; }
+    __attribute__((noinline)) static int *address(void) { return &a; }
+    __attribute__((noinline)) static long two(int n) { if (n & 1) b += 1; a += 1; return a + b; }
+    __attribute__((noinline)) static int tangled(int n) {
+      if (n & 1) goto inside;
+    top:
+      a += 3;
+    inside:
+      a += 5;
+      if (--n > 0) goto top;
+      return a;
+    }
+
+    static void *work(void *arg) {
+      int id = (int)(long)arg;
+      long *o = out[id];
+      arrived++;
+      while (arrived < 2) { }
+      o[0] = one_arm(id) + a;
+      o[1] = one_arm(6 + id) + a;
+      o[2] = both(3 + 4 * id);
+      o[3] = early(0) * 1000 + early(id + 1);
+      loop(id + 4);
+      o[4] = a;
+      nested(id + 5);
+      o[5] = b;
+      o[6] = rare(id * 10) + b;
+      o[7] = across(id + 2);
+      o[8] = offset(id + 1);
+      *address() += 100;
+      o[9] = a + (address() == &a);
+      o[10] = two(id);
+      o[11] = tangled(id + 4);
+      return 0;
+    }
+
+    int main(void) {
+      pthread_t t[2];
+      for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, work, (void *)i);
+      for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+      for (int i = 0; i < 2; i++) {
+        for (int k = 0; k < 12; k++) printf("%ld ", out[i][k]);
+        printf("\n");
+      }
+      printf("%d %ld %ld\n", a, b, p.y[1]);
+      return 0;
+    }
+    """
+
+@test
+thread_local_each_place_of_the_address_is_the_threads_own()
+    val want = "exit 0\n10 22 13 -987 19 35 35 23 9 124 159 156 \n11 24 24 -952 58 85 158 64 10 165 279 202 \n10 0 3\n"
+
+    assert_eq(clang_ran(PLACES), want)
+
+    for level in ["-O0", "-O1", "-O2"]
+        val d = dir_with([("t.c", PLACES)])
+
+        assert_eq(both_ways(d, [level, "t.c"]), want)
+        remove_dir_all(d).unwrap()
+
+// A thread-local defined in a clang unit and used from a cmit unit, and the reverse, at -O0 and -O1.
+private val DEFINES = "_Thread_local int shared = 40;\n_Thread_local long arr[3] = { 1, 2, 3 };\nint bump(void) { shared += 2; return shared; }\n"
+private val USES = raw"""
+    typedef struct _opaque_pthread_t *pthread_t;
+    int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
+    int pthread_join(pthread_t, void **);
+    int printf(const char *, ...);
+    extern _Thread_local int shared;
+    extern _Thread_local long arr[3];
+    int bump(void);
+    static long got[2];
+    static void *run(void *p) {
+      long id = (long)p;
+      shared += (int)id;
+      arr[1] *= 10;
+      got[id] = bump() * 1000 + arr[1];
+      return 0;
+    }
+    int main(void) {
+      pthread_t t[2];
+      for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, run, (void *)i);
+      for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+      printf("%ld %ld %d %ld\n", got[0], got[1], bump(), arr[1]);
+      return 0;
+    }
+    """
+
+// `defs.c` and `uses.c` compiled — each by cmit at `level` or by clang — linked by the system's linker
+// and run.
+private mixed(defs_by_cmit: bool, uses_by_cmit: bool, level: string) -> string
+    val d = dir_with([("defs.c", DEFINES), ("uses.c", USES)])
+    var got = ""
+
+    for (name, by_cmit) in [("defs", defs_by_cmit), ("uses", uses_by_cmit)]
+        if got != "" then continue
+
+        if by_cmit
+            val r = cmit_in(d, ["-c", level, name + ".c", "-o", name + ".o"])
+
+            if r.code != 0 then got = s"cmit ${name}.c: ${r.err}"
+        else
+            val c = run_tool("clang", ["-arch", "arm64", "-O1", "-w", "-c", d + "/" + name + ".c", "-o", d + "/" + name + ".o"])
+
+            if c != "exit 0\n" then got = s"clang ${name}.c: ${c}"
+
+    if got == ""
+        val l = cmit_in(d, ["defs.o", "uses.o", "-o", "p"])
+
+        got = if l.code == 0 then run_tool(d + "/p", []) else s"link: ${l.err}"
+
+    remove_dir_all(d).unwrap()
+    got
+
+// Each thread's `shared` starts at 40 and its `arr[1]` at 2, whichever unit's code touches them.
+private val MIXED = "exit 0\n42020 43020 42 2\n"
+
+@test
+thread_local_shared_with_clang_both_ways()
+    assert_eq(mixed(false, false, "-O0"), MIXED)
+
+    for level in ["-O0", "-O1"]
+        assert_eq(mixed(true, false, level), MIXED)
+        assert_eq(mixed(false, true, level), MIXED)
+        assert_eq(mixed(true, true, level), MIXED)
+
+// -- the object, beside clang's ----------------------------------------------------------------------
+
+private val OBJ = "_Thread_local int x = 5;\n_Thread_local int z;\nstatic _Thread_local long s = 7;\n_Thread_local long big[3] = { 1, 2, 3 };\nlong get(void) { return x + z + s + big[2]; }\n"
+
+// `tool args… <object>` of `OBJ` built by cmit (`-O0`) or by clang, from the line holding `from` on.
+private object_view(by_cmit: bool, tool: string, args: []const string) -> string
+    val d = dir_with([("t.c", OBJ)])
+    val made = if by_cmit then (if cmit_in(d, ["-c", "-O0", "t.c", "-o", "t.o"]).code == 0 then "exit 0\n" else "cmit failed") else run_tool("clang", ["-arch", "arm64", "-O0", "-c", d + "/t.c", "-o", d + "/t.o"])
+    var all: Buf[string] = buf()
+
+    for a in args
+        all.push(a)
+
+    all.push(d + "/t.o")
+
+    val out = if made == "exit 0\n" then run_tool(tool, all.view()) else made
+
+    remove_dir_all(d).unwrap()
+    out.replace_all(d + "/", "")
+
+// `rows` sorted, a line each.
+private sorted_lines(rows: Buf[string]) -> string
+    sort_by(rows.view_mut(), (a, b) -> a < b)
+    rows.join("\n")
+
+// The images' bytes are clang's, as words: the same values at the same alignment. The order differs where
+// clang emits a `static` one late (its lazy emission of internal definitions), so the words are compared
+// as a set.
+@test
+thread_local_object_images_match_clang()
+    val words = (text: string) ->
+        var rows: Buf[string] = buf()
+
+        for l in text.split("\n")
+            if l.contains("\t")
+                for w in l.split("\t")[1].fields()
+                    rows.push(w)
+
+        sorted_lines(rows)
+    val sys = object_view(false, "otool", ["-s", "__DATA", "__thread_data"])
+
+    assert_eq(words(sys), "00000000\n00000000\n00000000\n00000000\n00000000\n00000001\n00000002\n00000003\n00000005\n00000007")
+    assert_eq(words(object_view(true, "otool", ["-s", "__DATA", "__thread_data"])), words(sys))
+
+// The descriptors' relocations are clang's: `__tlv_bootstrap` at 0 and the image at 16, for each; clang
+// writes a section's relocations from the highest address down and EMIT from the lowest up, so they are
+// compared by what they name.
+@test
+thread_local_object_descriptor_relocations_match_clang()
+    val pick = (text: string) ->
+        var rows: Buf[string] = buf()
+
+        for l in text.split("\n")
+            if l.contains("UNSIGND") && l.contains("tlv")
+                val f = l.fields()
+
+                rows.push(s"${f[1]} ${f[2]} ${f[f.len - 1]}")
+
+        sorted_lines(rows)
+    val sys = pick(object_view(false, "otool", ["-r", "-v"]))
+
+    assert_eq(sys, "False ?( __tlv_bootstrap\nFalse ?( __tlv_bootstrap\nFalse ?( __tlv_bootstrap\nFalse ?( __tlv_bootstrap\nFalse ?( _big$tlv$init\nFalse ?( _s$tlv$init\nFalse ?( _x$tlv$init\nFalse ?( _z$tlv$init")
+    assert_eq(pick(object_view(true, "otool", ["-r", "-v"])), sys)
+    // The code's accesses are `TLVP_LOAD_PAGE21` and `TLVP_LOAD_PAGEOFF12` pairs against the descriptors.
+    val code = object_view(true, "otool", ["-r", "-v"])
+
+    assert(code.contains("True  long   True   TLVLDP  False     _x\n"))
+    assert(code.contains("False long   True   TLVLDPOFFalse     _x\n"))
+
+// The symbols are clang's, `ltmp` labels apart: each thread-local its descriptor in `__thread_vars`,
+// external or not, and its image `x$tlv$init`, local.
+@test
+thread_local_object_symbols_match_clang()
+    val pick = (text: string) ->
+        var rows: Buf[string] = buf()
+
+        for l in text.split("\n")
+            if !l.contains("ltmp") && l.len > 17 then rows.push(l[17..<l.len])
+
+        sort_by(rows.view_mut(), (a, b) -> a < b)
+        rows.join("\n")
+
+    assert_eq(pick(object_view(true, "nm", ["-m"])), pick(object_view(false, "nm", ["-m"])))

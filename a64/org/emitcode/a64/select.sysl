@@ -1,0 +1,1427 @@
+module org.emitcode.a64
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.legal.{Patterns, apply, rpo}
+import org.emitcode.opt.{Pick}
+import org.emitcode.backend.{Boundary, Derived, imm_value, imm_takes}
+
+// Instruction selection for AArch64 (`docs/mir.md § Selection`, `docs/aarch64.md § Selection`): legal,
+// flat IR (`legalise`, then `flatten`) to `Func[A64]` on virtual registers, still SSA, block
+// parameters kept. The function's locations are copied, so every `LocId` names the same place, and
+// every instruction selected for an IR operation has that operation's location.
+//
+// Each operation is a **tree root** or folds into its user (`docs/mir.md`: trees are cut at the effect
+// skeleton). A pure operation with one result used once, in its own block, is not selected where it
+// stands: it waits for its user, which either folds it — a comparison into the branch or `csel` that
+// reads it, a `ptr.add` of a constant or an `addr` into an address, a constant into an immediate —
+// or asks for its value, and then it is selected just before the user. Everything else is selected in
+// place. Constants are made at each use (`movz`/`movn` + `movk`, or one `mov` of a logical immediate,
+// whichever is shortest) unless the user takes them as an immediate.
+//
+// What selection emits for poison: a register always holds some value, so a poison constant is made
+// as zero, `freeze` is its operand's register, and an operation in a `poison` mode is the same
+// instruction as in `wrap` — every one of them is total on AArch64 (`sdiv` by zero gives 0, MIN / −1
+// wraps), so nothing the IR lets run past a poison result traps here (D26).
+//
+// A `trap` mode branches, on the condition that says the operation overflowed, to a trap block: a
+// block at the end of the function holding `brk k`, one per kind and location, with the location of
+// the operation that trapped.
+
+// What a selection rule is keyed by: the operation's family and the class of the type it is judged
+// by, as legalisation's keys are (D100).
+enum SFam
+    SfArith
+    // `add.carry` and `sub.borrow` (`carry.sysl`).
+    SfCarry
+    SfNeg
+    SfAbs
+    SfDiv
+    SfBit
+    SfNot
+    SfShift
+    SfRotate
+    SfCount
+    SfPopcnt
+    SfMinMax
+    SfMulHigh
+    SfCmp
+    SfSelect
+    SfExt
+    SfTrunc
+    SfFreeze
+    SfPtr
+    SfLoad
+    SfStore
+    SfAddr
+    SfAlloca
+    SfStack
+    SfCopy
+    SfFill
+    // `va.start`, `va.arg`, `va.copy` and `va.end`.
+    SfVa
+    SfCall
+    SfBr
+    SfBrIf
+    SfSwitch
+    SfBrLabel
+    SfRet
+    SfTailCall
+    SfTrap
+    SfUnreachable
+    // Floating point (`float.sysl`): the two-operand operations, the one-operand ones, `fma`, `fcmp`,
+    // `fext` and `ftrunc`, `ftoi`, `itof`, and `bitcast`.
+    SfFBin
+    SfFUn
+    SfFma
+    SfFCmp
+    SfFConv
+    SfFToI
+    SfIToF
+    SfBitcast
+    // The floating-point environment's four operations (`float.sysl`).
+    SfFenv
+    // The atomics and the fences (`atomic.sysl`).
+    SfAtomic
+    // The vector operations that move lanes (`vector.sysl`).
+    SfSplat
+    SfExtract
+    SfInsert
+    SfShuffle
+    // The structured operations flattening removes, and what no target computes yet.
+    SfOther
+
+// The class of a type: a condition, a byte or half (only at memory), a `w` register, an `x` register
+// (an `i64` or a pointer), an `s` or a `d` register (an `f32` or an `f64`), a vector in a `q` register, a
+// mask in one, a vector of 64 or of 32 bits in the `d` or the `s` view, none (no operand), or anything else.
+enum SCls
+    ScNone
+    ScBool
+    ScNarrow
+    ScW
+    ScX
+    ScF32
+    ScF64
+    ScV
+    ScM
+    ScV64
+    ScV32
+    ScOther
+
+struct SKey derives Eq
+    fam: SFam
+    cls: SCls
+
+// Why a checked operation traps: on the flags, under a condition, or on a register that is not zero.
+enum OvAt
+    OaCond(c: Cond)
+    OaReg(r: ValueId)
+
+// Where an address starts: a register, or a frame object.
+enum Base
+    BReg(r: ValueId)
+    BFrame(f: FrameRef, off: i64)
+
+struct TrapAt
+    kind: u16
+    loc: LocId
+    block: BlockId
+
+val NO_ID: u32 = 0xffffffff
+
+// The source line and column a trap block is shared by: those of `l`'s first place, in its file, with
+// no scope (D1479).
+private trap_place(f: &MFunc, l: LocId) -> Loc
+    val p = f.loc_at(f.first_place(l))
+
+    Loc(p.file, p.line, p.col)
+
+// Register `r`, made in block `at`, holds the bits `v` of a float of format `z`: in every lane, or, not `wide`, as a
+// scalar.
+struct MadeFloat
+    wide: bool
+    v: u64
+    z: Fz
+    r: ValueId
+    at: BlockId
+
+// The context selection rules run in.
+struct Selector
+    m: &Module
+    src: &Function
+    f: &MFunc
+    // By IR `ValueId`: the virtual register it became, or `NO_ID`.
+    vals: Buf[u32]
+    // By IR `ValueId`: an `i8` or `i16` held zero-extended in its register (a load's).
+    zext: Buf[bool]
+    // By IR `BlockId`: the block it became, or `NO_ID` for one no path reaches.
+    blocks: Buf[u32]
+    // By IR `ValueId`: how many operands and branch arguments name it, and the block of the last.
+    uses: Buf[u32]
+    use_block: Buf[u32]
+    // By IR `InstId`: selected at its user, not where it stands.
+    pending: Buf[bool]
+    cur: BlockId
+    loc: LocId
+    // The blocks in their final order, trap blocks apart.
+    order: Buf[BlockId]
+    traps: Buf[TrapAt]
+    pats: Patterns[Selector, SKey]
+    // The function's own boundary, and where an `sret` struct returned in registers is built.
+    own: Boundary
+    sret_slot: Option[Base]
+    sret_size: u64
+    // A refusal met while selecting an operation for its user.
+    err: string
+    // Selection by extraction (D1294): by IR `InstId`, the pick of `picked` whose root it computes, or
+    // `NO_ID`; the derived rules a pick names; and how many MIR instructions selecting an operation
+    // emitted, by a derived rule and by the hand rules, and every instruction emitted.
+    chosen: Buf[u32] = buf()
+    picked: Buf[Pick] = buf()
+    derived: Buf[Derived[MOp]] = buf()
+    by_rule: u32 = 0
+    by_hand: u32 = 0
+    emitted: u32 = 0
+    // The location of the IR operation being selected, as the IR had it; `loc` is that with the
+    // locations of the operations selection folds into it fused in (D1479).
+    src_loc: LocId = NOWHERE
+    // By IR `ValueId`: how many operands of picks it is. Its register holds it as its operation says for them.
+    named: Buf[u32] = buf()
+    // The IR operation being selected is volatile or atomic, and by MIR `InstId`, whether one was: its
+    // accesses stay as many as they are, and where they are (D2609).
+    steady: bool = false
+    fixed: Buf[bool] = buf()
+    // By IR `InstId`: how many conditions are still to read a comparison only conditions of its own block
+    // read (`share_comparisons`), or 0 for any other operation.
+    shared: Buf[u32] = buf()
+    // The float constants of more than one instruction made in the current block since its last call (D2731).
+    floats: Buf[MadeFloat] = buf()
+    // By IR `ValueId`: of a float lane, the register with it in every lane, or that it is to be made; of a splat, that
+    // only its lane 0 is read (`share_lanes`).
+    filled: Buf[u32] = buf()
+    // By IR `ValueId`: a float lane in `filled` whose one reader as a scalar copies it where it reads it.
+    late: Buf[bool] = buf()
+
+    // -- types and values -------------------------------------------------------------------------
+
+    cls(self, t: TypeId) -> SCls = self.m.type_at(t) match
+        TPtr(_) -> ScX
+        TInt(n) -> if n == 1 then ScBool else if n == 8 || n == 16 then ScNarrow else if n == 32 then ScW else if n == 64 then ScX else ScOther
+        TFloat(F32) -> ScF32
+        TFloat(F64) -> ScF64
+        TVec(_, e) ->
+            if self.bits(e) == 1 then ScM
+            else if self.bits(t) == 128 then ScV
+            else if self.bits(t) == 64 then ScV64
+            else if self.bits(t) == 32 then ScV32
+            else ScOther
+        _ -> ScOther
+
+    // The width an IR type is held at: `w` up to 32 bits, `x` for 64 bits and pointers; for a float or a
+    // vector, the general width as wide as it, `x` for a `q` register too.
+    sz(self, t: TypeId) -> Sz = self.cls(t) match
+        ScX -> SzX
+        ScF64 -> SzX
+        ScV -> SzX
+        ScM -> SzX
+        ScV64 -> SzX
+        _ -> SzW
+
+    // Whether IR type `t` is a scalar float a register holds, and at which format.
+    is_float(self, t: TypeId) -> bool = self.cls(t) == ScF32 || self.cls(t) == ScF64
+
+    fz(self, t: TypeId) -> Fz = if self.cls(t) == ScF32 then FzS else FzD
+
+    rc(self, t: TypeId) -> RegClass = self.cls(t) match
+        ScF32 -> RcFpr32
+        ScV32 -> RcFpr32
+        ScF64 -> RcFpr64
+        ScV64 -> RcFpr64
+        ScV -> RcFpr128
+        ScM -> RcFpr128
+        _ -> class_of(self.sz(t))
+
+    // Whether IR type `t` is held in a floating-point register.
+    in_fpr(self, t: TypeId) -> bool = is_fpr(self.rc(t))
+
+    // The bits of an IR type.
+    bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
+        TPtr(_) -> 64
+        TInt(n) -> n
+        TFloat(f) -> float_bits(f)
+        TVec(n, e) -> n * self.bits(e)
+
+    // The access that moves a value of IR type `t`: a floating-point register, or an integer's bytes
+    // zero-extended.
+    access(self, t: TypeId) -> Access =
+        if self.in_fpr(t) then class_access(self.rc(t)) else access_of(if self.cls(t) == ScX then 8 else (self.bits(t) + 7) / 8)
+
+    arg(self, i: InstId, k: u32) -> ValueId = self.src.arg(i, k)
+    aty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.src.arg(i, k))
+    result(self, i: InstId, k: u32) -> ValueId = self.src.inst_at(i).result(k)
+    rty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.result(i, k))
+
+    // The refusal of IR operation `i` for `why`.
+    refuse(self, i: InstId, why: string) -> string = s"@${self.src.name}: ${op_word(self.src.inst_at(i).op)}: ${why}"
+
+    // Records that IR value `v` is the virtual register `r`.
+    bind(*self, v: ValueId, r: ValueId)
+        val name = self.src.value_at(v).name
+
+        if name != "" && self.f.value_at(r).name == "" then self.f.name_value(r, name)
+
+        self.vals[v.ix()] = u32(r)
+
+    bind_result(*self, i: InstId, k: u32, r: ValueId) = self.bind(self.result(i, k), r)
+
+    // The constant IR value `v` holds, cut to its width, if it is one: poison and null are zero.
+    imm(self, v: ValueId) -> Option[u64] = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(t, w) -> Some(low(w[0], self.bits(t)))
+            CPoison(_) -> Some(0)
+            CNull(_) -> Some(0)
+            _ -> None
+        _ -> None
+
+    // Makes IR operation `i`'s location the current one, for the instructions selected for it; answers
+    // what `leave` puts back.
+    enter(*self, i: InstId) -> (LocId, LocId)
+        val saved = (self.loc, self.src_loc)
+
+        self.loc = self.src.inst_at(i).loc
+        self.src_loc = self.loc
+        saved
+
+    leave(*self, saved: (LocId, LocId))
+        self.loc = saved.0
+        self.src_loc = saved.1
+
+    // Selects IR operation `i`; one selected as no instruction of its own (a value already in its
+    // register, a promise, an `ext.u` of a comparison whose `cset` is the comparison's) is deleted, and
+    // says so (D1479). An instruction selected meanwhile for an operand it asked for holds that operand's
+    // place, not this one's.
+    select_or_drop(*self, i: InstId) -> string
+        val made = self.f.insts.len()
+        val e = self.select(i)
+        val l = self.src.inst_at(i).loc
+
+        for k in made..<self.f.insts.len()
+            if self.f.holds(self.f.insts[k].loc, l) then return e
+
+        self.f.drop_loc(l)
+        e
+
+    // Pending IR operation `i` is folded into the instruction being selected, which covers it: it is
+    // selected nowhere else, and its location is fused into the current one (D1479).
+    fold(*self, i: InstId)
+        self.taken(i)
+        self.loc = self.f.fuse(self.loc, self.src.inst_at(i).loc)
+
+    // A user has taken pending IR operation `i`, which waits on only where it is a comparison with more to come.
+    taken(*self, i: InstId)
+        if i.ix() < self.shared.len() && self.shared[i.ix()] > 1 then self.shared[i.ix()] -= 1 else self.pending[i.ix()] = false
+
+    // Emits `op`, which does nothing but set the flags, unless they are still what the same comparison of the
+    // same registers left them (D2610): then the instruction that did stands for both, and has the place of each.
+    set_flags(*self, op: MOp, args: []const ValueId)
+        self.flags_from(op, args) match
+            Some(i) ->
+                val l = self.f.inst_at(i).loc
+
+                if !self.f.holds(l, self.loc) then self.f.insts[i.ix()].loc = self.f.fuse(l, self.loc)
+            None -> self.emit0(op, args)
+
+    // Whether the flags are still what `op` of `args`, made not far back in this block, left them.
+    flags_stand(self, op: MOp, args: []const ValueId) -> bool = self.flags_from(op, args).is_some()
+
+    // The instruction `op` of `args`, made not far back in this block, whose flags still stand.
+    private flags_from(self, op: MOp, args: []const ValueId) -> Option[InstId]
+        val insts = self.f.block_at(self.cur).insts
+        var k = insts.len()
+
+        while k > 0 && k + FLAGS_REACH > insts.len()
+            k -= 1
+
+            val n = self.f.inst_at(insts[k])
+
+            if n.op == op && n.args_len == u32(args.len)
+                var same = true
+
+                for j in 0..<args.len
+                    if self.f.arg(insts[k], u32(j)) != args[j] then same = false
+
+                if same then return Some(insts[k])
+
+            val st = op_state(n.op)
+
+            if !st.sets.is_empty() || !st.clobbers.is_empty() then return None
+
+        None
+    end flags_from
+
+    // The pending operation defining IR value `v`, if it waits for its user.
+    pending_def(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
+        DResult(i, _) -> if self.pending[i.ix()] then Some(i) else None
+        _ -> None
+
+    // The virtual register holding IR value `v`: made now for a constant, selected now for a pending
+    // operation.
+    reg(*self, v: ValueId) -> ValueId
+        if self.vals[v.ix()] != NO_ID then return ValueId(self.vals[v.ix()])
+
+        self.src.value_at(v).def match
+            DConst(c) -> return self.constant(c, self.src.type_of(v))
+            DResult(i, _) ->
+                if self.pending[i.ix()]
+                    self.pending[i.ix()] = false
+
+                    val saved = self.enter(i)
+                    val e = self.select_or_drop(i)
+
+                    if e != "" && self.err == "" then self.err = e
+
+                    self.leave(saved)
+            _ -> ()
+
+        if self.vals[v.ix()] == NO_ID
+            if self.late[v.ix()] then return self.emit1(MCopy, [ValueId(self.filled[v.ix()])], self.rc(self.src.type_of(v)))
+
+            if self.err == "" then self.err = s"@${self.src.name}: value ${u32(v)} has no register"
+
+            return self.zero(SzX)
+
+        ValueId(self.vals[v.ix()])
+    end reg
+
+    regs(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.reg(v))
+
+        out
+
+    // Module constant `c`, of type `t`, in a register.
+    constant(*self, c: ConstId, t: TypeId) -> ValueId = self.m.const_at(c) match
+        // The running thread's copy of a thread-local is computed where it is asked for (D615): above
+        // `-O0` the back session has made each address one operation, placed for its uses (D2285).
+        CAddr(_, SymLabel(f, k), off) -> self.emit1(MAdrLabel(f, k, off), [], RcGpr64)
+        CAddr(_, s, off) -> self.emit1(if is_tls(self.m, s) then MTlv(s, off) else MAdr(s, off), [], RcGpr64)
+        CInt(_, w) -> self.materialise(low(w[0], self.bits(t)), self.sz(t))
+        CFloat(_, w) -> self.float_const(low(w[0], self.bits(t)), self.fz(t))
+        _ -> if self.m.is_vec(t) then self.vector_const(c, t) else if self.is_float(t) then self.float_const(0, self.fz(t)) else self.zero(self.sz(t))
+
+    zero(*self, sz: Sz) -> ValueId = self.emit1(MMovz(sz, 0, 0), [], class_of(sz))
+
+    // The float whose bits are `v` in a register of format `z` (D365): +0 from the zero register, a
+    // constant `fmov`'s 8-bit immediate encodes by that `fmov`, and any other as its bits built in a
+    // general register and moved across.
+    float_const(*self, v: u64, z: Fz) -> ValueId
+        if v == 0 then return self.emit1(MFZero(z), [], fclass_of(z))
+
+        fp_imm8(v, z) match
+            Some(imm) -> self.emit1(MFMovI(z, imm), [], fclass_of(z))
+            None ->
+                // Lane 0 of a register with it in every lane is the scalar (D2731).
+                self.float_made(true, v, z) match
+                    Some(r) -> self.emit1(MCopy, [r], fclass_of(z))
+                    None ->
+                        val r = self.emit1(MFFromG(z), [self.materialise(v, fz_sz(z))], fclass_of(z))
+
+                        self.floats.push(MadeFloat(false, v, z, r, self.cur))
+                        r
+
+    // The register made in this block that holds the bits `v` of format `z`, `wide` in every lane, if there is one.
+    float_made(self, wide: bool, v: u64, z: Fz) -> Option[ValueId]
+        for x in self.floats
+            if x.wide == wide && x.v == v && x.z == z && x.at == self.cur then return Some(x.r)
+
+        None
+
+    // The bits of the float constant IR value `v` is, if it is one.
+    fimm(self, v: ValueId) -> Option[u64] = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CFloat(t, w) -> Some(low(w[0], self.bits(t)))
+            _ -> None
+        _ -> None
+
+    // `v` in a register of width `sz`, in the fewest instructions: `movz` and `movk`s, `movn` and
+    // `movk`s, or one `mov` of a logical immediate.
+    materialise(*self, v: u64, sz: Sz) -> ValueId
+        val n = sz_bits(sz)
+        val x = low(v, n)
+        val chunks = n / 16
+        var nz: u32 = 0
+        var nf: u32 = 0
+
+        for k in 0..<chunks
+            val h = (x >> u64(16 * k)) & 0xffff
+
+            if h != 0 then nz += 1
+
+            if h != 0xffff then nf += 1
+
+        val cz = if nz == 0 then 1 else nz
+        val cf = if nf == 0 then 1 else nf
+
+        if cz > 1 && cf > 1 && is_logical_imm(x, n) then return self.emit1(MMovI(sz, x), [], class_of(sz))
+
+        val inverted = cf < cz
+        var r: Option[ValueId] = None
+
+        for k in 0..<chunks
+            val h = u16((x >> u64(16 * k)) & 0xffff)
+            val skip = if inverted then h == 0xffff else h == 0
+
+            if skip then continue
+
+            r = r match
+                None -> Some(if inverted then self.emit1(MMovn(sz, ~h, u8(16 * k)), [], class_of(sz)) else self.emit1(MMovz(sz, h, u8(16 * k)), [], class_of(sz)))
+                Some(p) -> Some(self.emit1(MMovk(sz, h, u8(16 * k)), [p], class_of(sz)))
+
+        r match
+            Some(p) -> p
+            None -> if inverted then self.emit1(MMovn(sz, 0, 0), [], class_of(sz)) else self.zero(sz)
+    end materialise
+
+    // -- emitting ---------------------------------------------------------------------------------
+
+    emit(*self, op: MOp, args: []const ValueId, results: []const RegClass) -> InstId
+        self.emitted += 1
+
+        // A call keeps no whole vector register, so nothing made before one is worth reading after it.
+        if op is MCall(_, _, _, _) then self.floats = buf()
+
+        val i = self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+
+        if self.steady
+            while self.fixed.len() < i.ix()
+                self.fixed.push(false)
+
+            self.fixed.push(true)
+
+        i
+
+    emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId = self.f.inst_at(self.emit(op, args, [c])).result(0)
+
+    emit0(*self, op: MOp, args: []const ValueId)
+        self.emit(op, args, [])
+
+    // A branch ending the current block.
+    branch(*self, op: MOp, args: []const ValueId, succs: []const (BlockId, []const ValueId)) -> InstId = self.f.inst(self.cur, op, args, [], succs, 0, "", self.loc)
+
+    // A new block the current one continues in, after a branch that splits it.
+    split(*self) -> BlockId
+        val b = self.f.block(self.f.body(), [], "")
+
+        self.order.push(b)
+        b
+
+    // The trap block for kind `k` at the current location: one per kind and source line and column,
+    // whichever `LocId` names them and whatever scope they were inlined through. The place is the IR
+    // operation's own (`src_loc`), not what selection fused into it, so folding an operand never splits a
+    // trap block. A block reached again from another place has its `brk`'s location fused with that
+    // place's, so a trap shared by two inlined copies keeps both (D1479).
+    trap_block(*self, k: u16) -> BlockId
+        val here = trap_place(self.f, self.src_loc)
+
+        for t in self.traps
+            if t.kind == k && trap_place(self.f, t.loc) == here
+                val brk = self.f.block_at(t.block).insts[0]
+                var x = self.f.insts[brk.ix()]
+
+                x.loc = self.f.fuse(x.loc, self.loc)
+                self.f.insts[brk.ix()] = x
+                return t.block
+
+        val b = self.f.block(self.f.body(), [], "trap")
+
+        self.f.inst(b, MBrk(k), [], [], [], 0, "", self.loc)
+        self.traps.push(TrapAt(k, self.src_loc, b))
+        b
+
+    // Traps with kind `k` where `o` says, and continues in a new block.
+    trap_on(*self, o: OvAt, k: u16)
+        val t = self.trap_block(k)
+        val cont = self.split()
+
+        o match
+            OaCond(c) -> self.branch(MBcond(c), [], [(t, []), (cont, [])])
+            OaReg(r) -> self.branch(MCb(true, SzW), [r], [(t, []), (cont, [])])
+
+        self.cur = cont
+
+    // The `i1` `o` says, as 1 or 0.
+    flag_of(*self, o: OvAt) -> ValueId = o match
+        OaCond(c) -> self.emit1(MCset(c, SzW), [], RcGpr32)
+        OaReg(r) -> r
+
+    // -- operands with immediates -----------------------------------------------------------------
+
+    // `a k b` at width `sz`, an encodable constant as the immediate: for `add` and `sub` its negation
+    // too (by the other one); for the commutative ones either operand. `adds` and `subs` take only the
+    // constant as it is, since their flags are what the caller reads. A 0 that `sub` or `subs` subtracts
+    // from is the zero register.
+    alu(*self, k: Alu, sz: Sz, a: ValueId, b: ValueId) -> ValueId
+        val n = sz_bits(sz)
+        val commutes = k == AlAdd || k == AlAdds || k == AlAnd || k == AlOrr || k == AlEor
+        val (x, y) = if commutes && self.imm(a).is_some() && self.imm(b).is_none() then (b, a) else (a, b)
+
+        self.imm(y) match
+            Some(v) ->
+                // An identity — `add`, `sub`, `orr`, `eor` of 0, `and` of all ones — is its operand.
+                val none = low(~u64(0), n)
+                val identity = (v == 0 && (k == AlAdd || k == AlSub || k == AlOrr || k == AlEor)) || (v == none && k == AlAnd)
+
+                if identity then return self.reg(x)
+
+                if alu_logical(k)
+                    if is_logical_imm(v, n) then return self.emit1(MAluI(k, sz, v), [self.reg(x)], class_of(sz))
+                else
+                    if is_arith_imm(v) then return self.emit1(MAluI(k, sz, v), [self.reg(x)], class_of(sz))
+
+                    val neg = negate(v, n)
+
+                    if (k == AlAdd || k == AlSub) && is_arith_imm(neg)
+                        return self.emit1(MAluI(if k == AlAdd then AlSub else AlAdd, sz, neg), [self.reg(x)], class_of(sz))
+            None -> ()
+
+        // A subtraction from 0 reads the zero register, which `neg` and `negs` are.
+        if (k == AlSub || k == AlSubs) && self.imm(x) == Some(0) then return self.emit1(MNeg(sz, SkLsl, k == AlSubs, 0), [self.reg(y)], class_of(sz))
+
+        // An operand extended from 32 bits, perhaps shifted, is extended by the operation (D2600): the second,
+        // or either of an `add`.
+        if sz == SzX && (k == AlAdd || k == AlSub)
+            self.extended(y) match
+                Some(e) -> return self.emit1(MAluX(k == AlSub, e.signed, e.amount), [self.reg(x), self.reg(e.from)], RcGpr64)
+                None -> ()
+
+            if k == AlAdd
+                self.extended(x) match
+                    Some(e) -> return self.emit1(MAluX(false, e.signed, e.amount), [self.reg(y), self.reg(e.from)], RcGpr64)
+                    None -> ()
+
+        val rx = self.reg(x)
+        val ry = self.reg(y)
+
+        self.emit1(MAlu(k, sz, SkLsl, 0), [rx, ry], class_of(sz))
+    end alu
+
+    // Sets the flags as `cmp a, b` at width `sz`, a constant second operand as an immediate (or as
+    // `cmn` of its negation, which sets the same flags for every constant but 0 and the minimum).
+    cmp(*self, sz: Sz, a: ValueId, b: ValueId)
+        val n = sz_bits(sz)
+
+        self.imm(b) match
+            Some(v) ->
+                if is_arith_imm(v)
+                    self.set_flags(MCmpI(sz, v), [self.reg(a)])
+                    return
+
+                val neg = negate(v, n)
+
+                if v != 0 && neg != v && is_arith_imm(neg)
+                    self.set_flags(MCmnI(sz, neg), [self.reg(a)])
+                    return
+            None -> ()
+
+        val ra = self.reg(a)
+
+        if sz == SzX
+            self.extended(b) match
+                Some(e) ->
+                    val rm = self.reg(e.from)
+
+                    self.emit0(MCmpX(e.signed, e.amount), [ra, rm])
+                    return
+                None -> ()
+
+        val rb = self.reg(b)
+
+        self.set_flags(MCmp(sz, SkLsl, 0), [ra, rb])
+    end cmp
+
+    // Emits comparison `i` (an IR `cmp` or `cmp.borrow`) and answers the condition its result is true
+    // under. A constant first operand is swapped to the second, and so is one the comparison may extend.
+    compare(*self, i: InstId) -> Cond
+        val cc = self.src.inst_at(i).op match
+            OpCmp(cc) -> cc
+            _ -> return self.compare_borrow(i)
+        val a = self.arg(i, 0)
+        val b = self.arg(i, 1)
+        val sz = self.sz(self.aty(i, 0))
+        val saved = self.enter(i)
+
+        // An `and` compared with 0 is `tst` (D2606).
+        self.test_at(i) match
+            Some(j) ->
+                val c = self.test(i, j)
+
+                self.leave(saved)
+                return c
+            None -> ()
+
+        val swap = self.imm(b).is_none() && (self.imm(a).is_some() || (self.extension(a).is_some() && self.extension(b).is_none()))
+        val joined = (cc == CcEq || cc == CcNe) && self.imm(b) == Some(0) && self.same_all(a, sz)
+
+        if joined then () else if swap then self.cmp(sz, b, a) else self.cmp(sz, a, b)
+
+        self.leave(saved)
+        cc_cond(if swap then cc_swap(cc) else cc)
+    end compare
+
+    // Sets the flags so that the returned condition holds exactly when the `i1` `v` is 1: a pending
+    // comparison is folded, and so is a chain of them (`conds.sysl`); a pending `not` inverts the condition
+    // and is no instruction (D2598); anything else is compared with zero.
+    cond_of(*self, v: ValueId) -> Cond
+        val (x, inverted) = self.strip_nots(v)
+        val c = self.flags_of_cond(x)
+
+        if inverted then invert(c) else c
+
+    // `cond_of` a value that is no waiting `not`.
+    private flags_of_cond(*self, v: ValueId) -> Cond
+        self.pending_def(v) match
+            Some(i) ->
+                if compares(self.src.inst_at(i).op)
+                    self.taken(i)
+
+                    return if self.src.inst_at(i).op is OpFCmp(_, _, _) then self.fcompare(i) else self.compare(i)
+
+                self.joined(v) match
+                    Some(c) -> return c
+                    None -> ()
+
+                if self.low_bit(i)
+                    self.fold(i)
+                    self.set_flags(MTstI(self.sz(self.aty(i, 0)), 1), [self.reg(self.arg(i, 0))])
+
+                    return CoNe
+            None -> ()
+
+        val r = self.reg(v)
+
+        self.emit0(MCmpI(SzW, 0), [r])
+        CoNe
+    end flags_of_cond
+
+    // Emits float comparison `i` (an IR `fcmp`) and answers the one condition its result is true under
+    // (D367). After `fcmp a, b` twelve of the fourteen predicates are a condition of the flags. `one`
+    // and `ueq` are not, so a conditional compare follows: where the operands are ordered it compares
+    // them again, and where they are not it sets Z alone, after which `ne` is `one` and `eq` is `ueq`.
+    fcompare(*self, i: InstId) -> Cond
+        val (p, signal) = self.src.inst_at(i).op match
+            OpFCmp(p, s, _) -> (p, s)
+            _ -> (FpOeq, false)
+        val z = self.fz(self.aty(i, 0))
+        val a = self.reg(self.arg(i, 0))
+        val b = self.reg(self.arg(i, 1))
+        val saved = self.enter(i)
+
+        // A signalling comparison is `fcmpe`, which raises invalid for a quiet NaN too (D548); the
+        // conditional compare after it runs only where the operands are ordered, so it raises nothing
+        // more.
+        self.emit0(if signal then MFCmpE(z) else MFCmp(z), [a, b])
+
+        if p == FpOne || p == FpUeq then self.emit0(MFCcmp(CoVc, 4, z), [a, b])
+
+        self.leave(saved)
+        fpred_cond(p)
+    end fcompare
+
+    // -- addresses --------------------------------------------------------------------------------
+
+    // The addressing mode and its operands for an access of `bytes` bytes at IR pointer `p`: an
+    // `addr` folds into its frame object, a `ptr.add` of a constant into the offset (of a frame object
+    // too), a `ptr.add` of an index into the register-offset form, scaled when the index is shifted or
+    // multiplied by the access size and extended when it is an extension of 32 bits.
+    address(*self, p: ValueId, bytes: u32) -> (AMode, Buf[ValueId])
+        var ops: Buf[ValueId] = buf()
+
+        self.pending_def(p) match
+            Some(j) -> self.src.inst_at(j).op match
+                OpAddr(s) ->
+                    self.fold(j)
+
+                    return (AmFrame(FrSlot(s), 0), ops)
+                OpPtrAdd(_) ->
+                    val base = self.arg(j, 0)
+                    val off = self.arg(j, 1)
+
+                    self.imm(off) match
+                        Some(k) ->
+                            val o = as_signed(k)
+
+                            self.pending_def(base) match
+                                Some(bj) ->
+                                    if self.src.inst_at(bj).op is OpAddr(_)
+                                        val s = self.src.inst_at(bj).op match
+                                            OpAddr(s) -> s
+                                            _ -> SlotId(0)
+
+                                        self.fold(j)
+                                        self.fold(bj)
+
+                                        return (AmFrame(FrSlot(s), o), ops)
+                                None -> ()
+
+                            if is_mem_offset(o, bytes)
+                                self.fold(j)
+                                ops.push(self.reg(base))
+
+                                return (AmOff(o), ops)
+                        None ->
+                            // An index extended and then scaled by another size than the access's is one `add`, which
+                            // extends and shifts it, and two instructions before the access otherwise.
+                            if self.scaled_apart(off, bytes)
+                                ops.push(self.reg(p))
+
+                                return (AmOff(0), ops)
+
+                            self.fold(j)
+
+                            val (sh, idx) = self.scaled(off, bytes)
+
+                            ops.push(self.reg(base))
+
+                            // An index extended from 32 bits is extended by the access (D2600).
+                            self.extension(idx) match
+                                Some((x, signed)) ->
+                                    self.fold(x)
+                                    ops.push(self.reg(self.arg(x, 0)))
+
+                                    return (AmExt(signed, sh), ops)
+                                None -> ()
+
+                            ops.push(self.reg(idx))
+
+                            return (AmIdx(sh), ops)
+                _ -> ()
+            None -> ()
+
+        ops.push(self.reg(p))
+        (AmOff(0), ops)
+    end address
+
+    // An index for an access of `bytes` bytes: one a pending `shl` or `mul` scales by the access size
+    // is taken unscaled with the shift in the address; anything else is taken as it is.
+    scaled(*self, idx: ValueId, bytes: u32) -> (u8, ValueId)
+        val want = log2(u64(bytes))
+
+        if want == 0 then return (0, idx)
+
+        self.pending_def(idx) match
+            Some(j) ->
+                val amount = self.src.inst_at(j).op match
+                    OpShift(ShShl, _) -> self.imm(self.arg(j, 1))
+                    OpArith(ArMul, OvWrap) -> self.imm(self.arg(j, 1)) match
+                        Some(v) -> if v == u64(bytes) then Some(u64(want)) else None
+                        None -> None
+                    _ -> None
+
+                if amount.unwrap_or(64) == u64(want)
+                    self.fold(j)
+
+                    return (want, self.arg(j, 0))
+            None -> ()
+
+        (0, idx)
+
+    // The mode and operands for `off` bytes past `b`.
+    at(self, b: Base, off: i64) -> (AMode, Buf[ValueId])
+        var ops: Buf[ValueId] = buf()
+
+        b match
+            BReg(r) ->
+                ops.push(r)
+                (AmOff(off), ops)
+            BFrame(fr, o) -> (AmFrame(fr, o + off), ops)
+
+    // -- the walk ---------------------------------------------------------------------------------
+
+    // Selects IR operation `i` at the end of the current block: the form of its derived rule where the
+    // back session picked one for it, else by the hand rules.
+    select(*self, i: InstId) -> string
+        val before = self.emitted
+
+        // A chain of comparisons is dearer as the operations it is made of, whatever forms they take.
+        if self.chain_value(i)
+            self.by_hand += self.emitted - before
+            return ""
+
+        // So is the extension of a sign, as two shifts or as a load and what follows it.
+        if self.sign_extension(i)
+            self.by_hand += self.emitted - before
+            return ""
+
+        // So is a `tst`, as an `and`, a 0 and a comparison of the two.
+        if self.test_at(i).is_none() && i.ix() < self.chosen.len() && self.chosen[i.ix()] != NO_ID && self.select_picked(i, self.picked[usize(self.chosen[i.ix()])])
+            self.by_rule += self.emitted - before
+            return ""
+
+        val e = apply(self.pats, self, self.key(i), i, no_rule)
+
+        self.by_hand += self.emitted - before
+        e
+
+    // Pick `p`'s form for operation `i`, over its operands: whether it was written. One whose immediates
+    // its rule's checks refuse, or its form cannot hold, is left to the hand rules.
+    private select_picked(*self, i: InstId, p: Pick) -> bool
+        val r = self.derived[usize(p.rule)]
+        var imms: Buf[i128] = buf()
+
+        for k in 0..<r.slots.len()
+            r.checks[k] match
+                Some(c) -> self.imm(p.ops[k]) match
+                    Some(v) -> if imm_takes(c, v) then imms.push(imm_value(c, v)) else return false
+                    None -> return false
+                None -> imms.push(0)
+
+        // A rule of several steps (level 1, D1333) emits each in turn, a step's reads its operands' registers
+        // or the results of the steps before it; a rule of one step is level 0's. Every step's instance is
+        // made before any is emitted, so a refusal emits nothing.
+        var ops: Buf[MOp] = buf()
+
+        for j in 0..<r.steps.len()
+            ops.push(r.instance_of(j, imms) match
+                Some(x) -> x
+                None -> return false)
+
+        val (last, at) = r.out match
+            DoWrite(s, w) -> (usize(s), usize(w))
+            _ -> return false
+        var outs: Buf[Buf[ValueId]] = buf()
+        val res = self.result(i, 0)
+
+        for j in 0..<r.steps.len()
+            val st = r.steps[j]
+            var args: Buf[ValueId] = buf()
+            var classes: Buf[RegClass] = buf()
+
+            for rd in st.reads
+                if rd.imm then continue
+
+                rd.src match
+                    DsOp(k) -> args.push(self.reg(p.ops[usize(k)]))
+                    DsRes(s, w) -> args.push(outs[usize(s)][usize(w)])
+                    _ -> return false
+
+            for k in 0..<st.writes.len()
+                classes.push(if j == last && k == at then self.rc(self.src.type_of(res)) else class_of(if st.writes[k] > 32 then SzX else SzW))
+
+            val n = self.emit(ops[j], args.view(), classes.view())
+            var mine: Buf[ValueId] = buf()
+
+            for k in 0..<st.writes.len()
+                mine.push(self.f.inst_at(n).result(u32(k)))
+
+            outs.push(mine)
+
+        self.bind(res, outs[last][at])
+        true
+
+    key(self, i: InstId) -> SKey
+        val op = self.src.inst_at(i).op
+        val a0 = (f: SFam) -> SKey(f, self.cls(self.aty(i, 0)))
+        val none = (f: SFam) -> SKey(f, ScNone)
+
+        op match
+            OpArith(_, _) -> a0(SfArith)
+            OpCarry(_, _) -> a0(SfCarry)
+            OpCmpBorrow(_) -> a0(SfCmp)
+            OpNeg(_) -> a0(SfNeg)
+            OpAbs(_) -> a0(SfAbs)
+            OpDiv(_, _) -> a0(SfDiv)
+            OpBit(_) -> a0(SfBit)
+            OpNot -> a0(SfNot)
+            OpShift(_, _) -> a0(SfShift)
+            OpCount(k) -> if k == CtRotl || k == CtRotr then a0(SfRotate) else if k == CtPopcnt then a0(SfPopcnt) else a0(SfCount)
+            OpMinMax(_) -> a0(SfMinMax)
+            OpMulHigh(_) -> a0(SfMulHigh)
+            OpCmp(_) -> a0(SfCmp)
+            OpSelect -> SKey(SfSelect, self.cls(self.aty(i, 1)))
+            OpExt(_, _) -> a0(SfExt)
+            OpTrunc(_, _) -> a0(SfTrunc)
+            OpFreeze -> a0(SfFreeze)
+            OpFBin(_, _) -> a0(SfFBin)
+            OpFUn(_, _) -> a0(SfFUn)
+            OpFma(_) -> a0(SfFma)
+            OpFCmp(_, _, _) -> a0(SfFCmp)
+            OpFExt(_, _) -> a0(SfFConv)
+            OpFTrunc(_, _) -> a0(SfFConv)
+            OpFToI(_, _, _, _) -> a0(SfFToI)
+            OpIToF(_, _, _) -> a0(SfIToF)
+            OpBitcast(_) -> a0(SfBitcast)
+            OpFenvRound -> none(SfFenv)
+            OpFenvSetRound -> none(SfFenv)
+            OpFenvFlags -> none(SfFenv)
+            OpFenvSetFlags -> none(SfFenv)
+            OpPtrAdd(_) -> a0(SfPtr)
+            OpPtrAddr -> a0(SfPtr)
+            OpPtrExpose -> a0(SfPtr)
+            OpPtrFromExposed(_) -> a0(SfPtr)
+            OpPtrWithAddr -> a0(SfPtr)
+            OpLoad(t, _, _, _) -> SKey(SfLoad, self.cls(t))
+            OpStore(_, _) -> a0(SfStore)
+            OpAddr(_) -> none(SfAddr)
+            OpAlloca(_) -> none(SfAlloca)
+            OpStackSave -> none(SfStack)
+            OpStackRestore -> none(SfStack)
+            OpCopy(_, _) -> none(SfCopy)
+            OpFill(_) -> none(SfFill)
+            OpVaStart -> none(SfVa)
+            OpVaArg(_) -> none(SfVa)
+            OpVaArgInto(_) -> none(SfVa)
+            OpVaCopy -> none(SfVa)
+            OpVaEnd -> none(SfVa)
+            OpCall(_) -> none(SfCall)
+            OpCallIndirect(_) -> none(SfCall)
+            OpBr -> none(SfBr)
+            OpBrIf -> none(SfBrIf)
+            OpSwitch -> a0(SfSwitch)
+            OpBrLabel -> a0(SfBrLabel)
+            OpRet -> none(SfRet)
+            OpTailCall(_) -> none(SfTailCall)
+            OpTrap -> none(SfTrap)
+            OpUnreachable -> none(SfUnreachable)
+            OpLoadAtomic(_, _, _, _) -> none(SfAtomic)
+            OpStoreAtomic(_, _, _) -> none(SfAtomic)
+            OpRmw(_, _, _, _) -> none(SfAtomic)
+            OpCmpxchg(_, _, _, _, _) -> none(SfAtomic)
+            OpFence(_, _) -> none(SfAtomic)
+            OpLoadAtomicPair(_, _, _, _) -> none(SfAtomic)
+            OpStoreAtomicPair(_, _, _) -> none(SfAtomic)
+            OpCmpxchgPair(_, _, _, _, _) -> none(SfAtomic)
+            OpVecSplat(_) -> none(SfSplat)
+            OpVecExtract -> a0(SfExtract)
+            OpVecInsert -> a0(SfInsert)
+            OpVecShuffle(_) -> a0(SfShuffle)
+            _ -> none(SfOther)
+    end key
+end Selector
+
+// The refusal of an operation no rule covers.
+private no_rule(c: *Selector, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val on = if n.args_len > 0 then s" on ${type_text(c.m, c.aty(i, 0))}" else ""
+
+    c.refuse(i, s"selection has no rule for it${on}")
+
+// The condition an IR comparison holds under, after `cmp a, b`.
+cc_cond(cc: Cc) -> Cond = cc match
+    CcEq -> CoEq
+    CcNe -> CoNe
+    CcSlt -> CoLt
+    CcSle -> CoLe
+    CcSgt -> CoGt
+    CcSge -> CoGe
+    CcUlt -> CoLo
+    CcUle -> CoLs
+    CcUgt -> CoHi
+    CcUge -> CoHs
+
+// The condition an IR float predicate holds under, after `fcmp a, b` — and, for `one` and `ueq`, the
+// conditional compare `fcompare` adds. The flags are `0110` equal, `1000` less, `0010` greater and
+// `0011` unordered, so an ordered predicate takes a condition false on `0011` and an unordered one a
+// condition true on it.
+fpred_cond(p: FPred) -> Cond = p match
+    FpOeq -> CoEq
+    FpOne -> CoNe
+    FpOlt -> CoMi
+    FpOle -> CoLs
+    FpOgt -> CoGt
+    FpOge -> CoGe
+    FpOrd -> CoVc
+    FpUeq -> CoEq
+    FpUne -> CoNe
+    FpUlt -> CoLt
+    FpUle -> CoLe
+    FpUgt -> CoHi
+    FpUge -> CoPl
+    FpUno -> CoVs
+
+// Whether `op` is a comparison, whose result is a condition of the flags it sets.
+compares(op: Op) -> bool = op is OpCmp(_) || op is OpCmpBorrow(_) || op is OpFCmp(_, _, _)
+
+// The comparison of the operands swapped.
+cc_swap(cc: Cc) -> Cc = cc match
+    CcSlt -> CcSgt
+    CcSle -> CcSge
+    CcSgt -> CcSlt
+    CcSge -> CcSle
+    CcUlt -> CcUgt
+    CcUle -> CcUge
+    CcUgt -> CcUlt
+    CcUge -> CcUle
+    c -> c
+
+// -- functions and modules ------------------------------------------------------------------------
+
+// The selected copy of IR function `f` (legal and flat), or the first refusal.
+select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey]) -> Result[&MFunc, string] =
+    Ok(select_counted(m, f, pats, buf(), buf())?.0)
+
+// `select_func`, with `picks` (the back session's, on `f`) selected by `rules`: the function, and how
+// many operations a derived rule and the hand rules selected (D1294).
+select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: Buf[Pick],
+        rules: Buf[Derived[MOp]]) -> Result[(&MFunc, u32, u32), string]
+    val g = new_func[A64](f.name, f.sig, f.linkage, [])
+
+    g.effects = f.effects
+    g.file = f.file
+    g.used = f.used
+
+    g.scopes.extend(f.scopes.view())
+    g.inherit_locs(f.locs, f.fused)
+
+    for sl in f.slots
+        g.slot(sl.name, sl.size, sl.align)
+
+    if !f.is_defined() then return Ok((g, 0, 0))
+
+    val own = classify(m, f.sig, []) match
+        Ok(b) -> b
+        Err(e) -> return Err(s"@${f.name}: its signature ${e}")
+
+    val order = rpo(f, f.body())
+    var vals: Buf[u32] = buf_filled(f.values.len(), NO_ID)
+    var zext: Buf[bool] = buf_filled(f.values.len(), false)
+    var uses: Buf[u32] = buf_filled(f.values.len(), 0)
+    var use_block: Buf[u32] = buf_filled(f.values.len(), NO_ID)
+    var blocks: Buf[u32] = buf_filled(f.blocks.len(), NO_ID)
+    var pending: Buf[bool] = buf_filled(f.insts.len(), false)
+
+    for b in order
+        for i in f.block_at(b).insts
+            val n = f.inst_at(i)
+
+            if n.nregions > 0 then return Err(s"@${f.name}: ${op_word(n.op)}: selection takes flattened IR, and this operation owns regions")
+
+            for v in f.args(i)
+                uses[v.ix()] += 1
+                use_block[v.ix()] = u32(b)
+
+            for k in 0..<n.succ_len
+                for v in f.succ_args(f.succ(i, k))
+                    uses[v.ix()] += 1
+                    use_block[v.ix()] = u32(b)
+
+    var chosen: Buf[u32] = buf_filled(f.insts.len(), NO_ID)
+
+    for k in 0..<picks.len()
+        f.value_at(picks[k].root).def match
+            DResult(i, r) -> if r == 0 then chosen[i.ix()] = u32(k)
+            _ -> ()
+
+    var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
+        chosen, picks, rules)
+
+    c.shared = share_comparisons(&c, order)
+    share_lanes(&c, order)
+    c.named = buf_filled(f.values.len(), 0)
+
+    for p in picks
+        for v in p.ops
+            c.named[v.ix()] += 1
+
+    // Every block is made first, in reverse postorder, so a branch may name one selected after it.
+    for b in order
+        val blk = f.block_at(b)
+        var ps: Buf[RegClass] = buf()
+
+        for k in 0..<blk.nparams
+            val t = f.type_of(blk.param(k))
+
+            if c.cls(t) == ScOther then return Err(s"@${f.name}: ^${blk.name}: a parameter of ${type_text(m, t)}, which selection does not hold")
+
+            ps.push(c.rc(t))
+
+        val nb = if b == f.entry() then g.entry() else g.block(g.body(), ps.view(), blk.name)
+
+        c.blocks[b.ix()] = u32(nb)
+
+        if b != f.entry()
+            for k in 0..<blk.nparams
+                c.bind(blk.param(k), g.block_at(nb).param(k))
+
+    val e = c.prologue()
+
+    if e != "" then return Err(e)
+
+    // How many operations deep each that waits is, itself counted.
+    var deep: Buf[u32] = buf_filled(f.insts.len(), 0)
+
+    for b in order
+        c.cur = BlockId(c.blocks[b.ix()])
+        c.order.push(c.cur)
+        c.floats = buf()
+
+        for i in f.block_at(b).insts
+            val n = f.inst_at(i)
+
+            if deferred(&c, b, i)
+                val d = wait_depth(&c, deep.view(), i)
+
+                if d <= WAIT_MOST
+                    c.pending[i.ix()] = true
+                    deep[i.ix()] = d
+                    continue
+
+            c.loc = n.loc
+            c.src_loc = n.loc
+            c.steady = is_steady(n.op)
+
+            val err = c.select_or_drop(i)
+
+            if err != "" then return Err(err)
+
+            if c.err != "" then return Err(c.err)
+
+    for t in c.traps
+        c.order.push(t.block)
+
+    // A block the walk never reached is dead: what it held is deleted (D1479).
+    for b in f.region_at(f.body()).blocks
+        if c.blocks[b.ix()] == NO_ID then drop_block_locs(g, f, b)
+
+    // So is an operation that waited for its user and was never asked for: its one user selected no
+    // instruction that reads it (a `va.end`'s address).
+    for k in 0..<c.pending.len()
+        if c.pending[k] then g.drop_loc(f.insts[k].loc)
+
+    g.regions[0] = Region(None, c.order, "")
+
+    // Where nothing is optimised every access stays its own, at its own place in the source.
+    if !rules.is_empty() then pair_accesses(g, c.fixed)
+
+    Ok((g, c.by_rule, c.by_hand))
+end select_counted
+
+// How far back `set_flags` looks for the comparison that set the flags.
+val FLAGS_REACH: usize = 16
+
+// The integer comparisons more than one operation reads, every one of them a `select` or a `br.if` of the
+// comparison's own block reading it as its condition, each with how many (D2610): by IR `InstId`, 0 for any other
+// operation. Such a comparison is made where it is read — once, while nothing between writes the flags — and
+// never put in a register to be compared again: a wide `select` is a `cmp` and a `csel` a limb. Its operands
+// are read more than once by that, so they are counted once more and each is in a register before.
+private share_comparisons(c: *Selector, order: Buf[BlockId]) -> Buf[u32]
+    val f = c.src
+    var shared: Buf[u32] = buf_filled(f.insts.len(), 0)
+
+    for b in order
+        var read: Buf[InstId] = buf()
+
+        for i in f.block_at(b).insts
+            val op = f.inst_at(i).op
+
+            if op != OpSelect && op != OpBrIf then continue
+
+            f.value_at(f.arg(i, 0)).def match
+                DResult(d, _) ->
+                    if f.inst_at(d).block == b && f.inst_at(d).op is OpCmp(_) && c.cls(f.type_of(f.arg(i, 0))) == ScBool
+                        if shared[d.ix()] == 0 then read.push(d)
+
+                        shared[d.ix()] += 1
+                _ -> ()
+
+        for d in read
+            if shared[d.ix()] < 2 || shared[d.ix()] != c.uses[f.inst_at(d).result(0).ix()] then shared[d.ix()] = 0
+            else
+                val mask = lone_mask(c, b, d)
+
+                for v in f.args(if mask.is_some() then mask.unwrap() else d)
+                    c.uses[v.ix()] += 1
+
+    shared
+end share_comparisons
+
+// The `and` that comparison `d` of block `b` compares with 0, where `d` alone reads it: it waits, and what the
+// `tst`s of `d`'s readers read is its two operands. One of a constant no `tst` holds is none: the constant would be
+// made again for each reader.
+private lone_mask(c: *Selector, b: BlockId, d: InstId) -> Option[InstId]
+    val z = c.with_zero(d) match
+        Some(z) -> z
+        None -> return None
+
+    if c.uses[z.v.ix()] != 1 then return None
+
+    val j = c.src.value_at(z.v).def match
+        DResult(j, _) -> j
+        _ -> return None
+
+    if c.src.inst_at(j).block != b || c.src.inst_at(j).op != OpBit(BwAnd) then return None
+
+    val (_, y) = c.and_sides(j)
+
+    if c.imm(y).is_some() && c.mask_imm(y, z.sz).is_none() then None else Some(j)
+end lone_mask
+
+// Whether the accesses of IR operation `op` stay as they are: it is volatile, or it synchronises, as every
+// atomic does.
+private is_steady(op: Op) -> bool = (desc(op).effects & EFF_SYNC) != 0
+
+// Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`, or a
+// comparison `share_comparisons` found.
+private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
+    val n = c.src.inst_at(i)
+
+    if n.nresults != 1 || !desc(n.op).pure() then return false
+
+    // A link of a chain stands right after the one whose carry it takes, where C still holds it (D2538).
+    if n.op is OpCarry(_, _) then return false
+
+    if c.shared[i.ix()] != 0 then return true
+
+    val r = n.result(0)
+
+    if !(c.uses[r.ix()] == 1 && c.use_block[r.ix()] == u32(b)) then return false
+
+    // An operation that rounds reads `FPCR` when the machine runs it, so it is not moved past one that
+    // touches the environment — a mode set around a static-mode operation among them (D548). A call is
+    // no stop: the operation is `rne`, which may assume the mode is the default one there too (D545).
+    if !op_rounds(n.op) then return true
+
+    val insts = c.src.block_at(b).insts
+    var k: usize = 0
+
+    while insts[k] != i
+        k += 1
+
+    for j in k + 1..<insts.len()
+        for v in c.src.args(insts[j])
+            if v == r then return true
+
+        if touches_env(c.src.inst_at(insts[j]).op) then return false
+
+    true
+end deferred
+
+// The most operations that wait for one another, each for the next. A reader selects what waits for it from inside its
+// own selection, so what waits is as deep as the stack it takes; one more is selected where it stands (D2672).
+val WAIT_MOST: u32 = 256
+
+// How deep operation `i` would wait: one more than the deepest of its operands that wait, `deep` holding theirs.
+private wait_depth(c: *Selector, deep: []const u32, i: InstId) -> u32
+    var most: u32 = 0
+
+    for v in c.src.args(i)
+        c.pending_def(v) match
+            Some(j) -> if deep[j.ix()] > most then most = deep[j.ix()]
+            None -> ()
+
+    most + 1
+
+// Whether `op` is one of the environment's operations or a float operation in `dyn` or `observe` —
+// what reads or writes `FPCR` and `FPSR` itself, a call apart (D548).
+private touches_env(op: Op) -> bool = op match
+    OpFenvRound -> true
+    OpFenvSetRound -> true
+    OpFenvFlags -> true
+    OpFenvSetFlags -> true
+    _ -> fp_touches(op_env(op))
+
+// Selects every function of `m`, which is legal and flat; the declarations stay in `m`, where a call
+// names them.
+select_module(m: &Module, picks: Buf[Buf[Pick]] = buf()) -> Result[MirModule, string] =
+    Ok(select_module_counted(m, picks)?.0)
+
+// `select_module`, with `picks[k]` the back session's picks on function `k` of `m` (D1294): the module,
+// and how many operations derived rules and the hand rules selected in it.
+select_module_counted(m: &Module, picks: Buf[Buf[Pick]]) -> Result[(MirModule, u64, u64), string]
+    val pats = select_patterns()
+    val rules = if picks.is_empty() then buf() else a64_derived().rules
+    var out: Buf[&MFunc] = buf()
+    var by_rule: u64 = 0
+    var by_hand: u64 = 0
+
+    for k in 0..<m.funcs.len()
+        val f = m.funcs[k]
+
+        if !f.is_defined() then continue
+
+        val (g, r, h) = select_counted(m, f, pats, if k < picks.len() then picks[k] else buf(), rules)?
+
+        sink_dispatch(g)
+        out.push(g)
+        by_rule += u64(r)
+        by_hand += u64(h)
+
+    Ok((MirModule(m, out), by_rule, by_hand))
+
+// Whether `s` names a thread-local global of `m`.
+is_tls(m: &Module, s: Sym) -> bool = s match
+    SymGlobal(g) -> g.ix() < m.globals.len() && m.globals[g.ix()].thread_local
+    _ -> false
+
+// Compiles `m` for AArch64 to selected MIR, in place: it is checked for what the convention cannot place
+// yet, legalised, flattened, then selected, with no stage's checkers run — the stages alone, as the
+// selection tests read them (`compile_with` is the checked path).
+compile(m: &Module) -> Result[MirModule, string] = compile_with(m, unchecked())
+
+// Refuses at a `cc c` boundary what Darwin's convention gives no place: an integer wider than 128 bits,
+// which Apple's ABI names none of (clang's `_BitInt` stops at 128), passed, returned, or read by
+// `va.arg` (D2110). One of 65 to 128 bits is placed by `classify` from its limbs (D1760), after a `...`
+// too (D2111).
+boundary_widths(m: &Module) -> string
+    val none = "and Darwin's convention places no integer wider than 128 bits"
+
+    for f in m.funcs
+        val w = too_wide(m, f.sig)
+
+        if w != "" then return s"@${f.name}: its signature ${w}, ${none}"
+
+        for i in 0..<f.insts.len()
+            val at = InstId(u32(i))
+
+            f.insts[i].op match
+                OpCallIndirect(s) ->
+                    val v = too_wide(m, s)
+
+                    if v != "" then return s"@${f.name}: call.indirect: its signature ${v}, ${none}"
+
+                    val x = too_wide_extra(m, f, at, 1 + u32(m.sig_at(s).params.len()))
+
+                    if x != "" then return s"@${f.name}: call.indirect: it passes ${x} after the `...`, ${none}"
+                OpCall(g) ->
+                    val callee = m.func_at(g)
+                    val x = too_wide_extra(m, f, at, u32(m.sig_at(callee.sig).params.len()))
+
+                    if x != "" then return s"@${f.name}: call @${callee.name}: it passes ${x} after the `...`, ${none}"
+                OpVaArg(t) ->
+                    if m.int_bits(t) > 128 then return s"@${f.name}: va.arg: it reads ${type_text(m, t)}, ${none}"
+                _ -> ()
+
+    ""
+end boundary_widths
+
+// What signature `s` passes or returns that is an integer wider than 128 bits, said, or "".
+private too_wide(m: &Module, s: SigId) -> string
+    val sig = m.sig_at(s)
+
+    for t in sig.params
+        if m.int_bits(t) > 128 then return s"passes ${type_text(m, t)}"
+
+    for t in sig.results
+        if m.int_bits(t) > 128 then return s"returns ${type_text(m, t)}"
+
+    ""
+
+// The type of the first operand of call `i` from `first` on that is an integer wider than 128 bits, or
+// "": the arguments no signature lists.
+private too_wide_extra(m: &Module, f: &Function, i: InstId, first: u32) -> string
+    for k in first..<f.inst_at(i).args_len
+        val t = f.type_of(f.arg(i, k))
+
+        if m.int_bits(t) > 128 then return type_text(m, t)
+
+    ""
+
+// A 64-bit word as the two's complement number it is.
+as_signed(v: u64) -> i64 = if (v >> 63) == 1 then -i64(~v) - 1 else i64(v)
+
+// `−v` modulo 2ⁿ.
+negate(v: u64, n: u32) -> u64
+    val x = low(v, n)
+
+    if x == 0 then 0 else low(~x, n) + 1

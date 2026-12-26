@@ -1,0 +1,273 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{split}
+import org.emitcode.ir.*
+
+// Calls of functions that only compute (D2542): one of two equal calls is made, a call whose arguments its
+// loop does not change is made before the loop, and neither where the program would not have come to the call,
+// where memory it reads was written, or where what it may do instead of returning would be seen.
+
+// A function of each kind: `@f` may not return, `@g` always does, `@t` may trap, `@r` reads, `@x` reads and
+// exposes, `@e` may do anything.
+private val HEAD = "emit 1\n\ndecl @f(i32) -> i32 effects(control)\n\ndecl @g(i32) -> i32 effects()\n\ndecl @t(i32) -> i32 effects(traps)\n\n" +
+    "decl @r(ptr) -> i32 effects(reads)\n\ndecl @x(ptr) -> i32 effects(reads, exposes, control)\n\ndecl @e(i32) -> i32\n\ndecl @w(i32) -> i32 effects(writes)\n\n" +
+    "decl @o(i32) -> i32 effects(sync)\n\ndecl @m(i32) -> i32 effects(fpenv)\n\ndecl @two(i32) -> (i32, i32) effects()\n\ndecl @no() -> i32 effects()\n\ndecl @v(i32) effects()\n\n" +
+    "global @gl : i32 = i32 5, align 4\n\n"
+
+private val PARAMS = "(%p: ptr, %q: ptr, %n: i32, %k: i32) -> i32 {\nslot $s : 16 align 8\n%t = addr $s\n"
+
+// The calls of `text`, in order, after a session: `d:name`, `d` how many `loop`s enclose it.
+private calls(text: string) -> string
+    val got = rewritten(text)
+
+    if !got.starts_with("emit 1") then return got
+
+    val lines = split(split(got, "func @main")[1], "\n")
+    var out = ""
+
+    for l in lines
+        val at = l.index_of("call @")
+
+        if at.is_some()
+            val name = split(l[at.unwrap() + 6..<l.bytes.len], "(")[0]
+            // Each line of a region is written four columns further in.
+            var depth = 0
+
+            for k in lines
+                if k.bytes.len > 0 && k.contains("loop '") && inside(lines, k, l) then depth += 1
+
+            out = (if out == "" then "" else out + " ") + s"${depth}:${name}"
+
+    out
+end calls
+
+private margin(l: string) -> usize = l.bytes.len - l.trim_start().bytes.len
+
+// Whether line `l` is in the region line `head` of `lines` opens.
+private inside(lines: []const string, head: string, l: string) -> bool
+    var open = false
+
+    for x in lines
+        if open && x.trim() != "" && margin(x) <= margin(head) then open = false
+
+        if open && x == l then return true
+
+        if x == head then open = true
+
+    false
+
+// `body` in a function that gives `%n` back.
+private line(body: string) -> string = calls(HEAD + "func @main" + PARAMS + body + "ret %n\n}\n")
+
+private lap(label: string, body: string) -> string =
+    s"loop '${label} (%${label} = i32 0) {\n${body}%j${label} = add.wrap %${label}, i32 1\n%c${label} = cmp.eq %j${label}, %n\nif %c${label} {\nbreak '${label}\n}\ncontinue '${label} %j${label}\n}\n"
+
+// `body` in a loop of `%i`, after `before`.
+private round(body: string, before: string = "") -> string = line(before + lap("i", body))
+
+@test
+calls_equal_calls_are_one()
+    assert_eq(line("%a = call @f(%n)\n%b = call @f(%n)\n%c = add.wrap %a, %b\nstore %c, %p, align 4\n"), "0:f")
+    // The graph sees that two arguments are one value.
+    assert_eq(line("%m = add.wrap %n, %k\n%a = call @g(%m)\n%o = add.wrap %k, %n\n%b = call @g(%o)\n"), "0:g")
+    assert_eq(line("%a = call @t(%n)\n%b = call @t(%n)\n"), "0:t")
+    assert_eq(line("%a = call @no()\n%b = call @no()\n"), "0:no")
+    // Every result is the first call's.
+    assert_eq(line("%a, %b = call @two(%n)\n%c, %d = call @two(%n)\n"), "0:two")
+
+    val both = rewritten(HEAD + "func @main" + PARAMS + "%a, %b = call @two(%n)\n%c, %d = call @two(%n)\n%x = sub.wrap %c, %d\nret %x\n}\n")
+
+    assert(both.contains("    %a, %b = call @two(%n)\n    %x = sub.wrap %a, %b\n    ret %x\n"))
+
+@test
+calls_unequal_calls_are_two()
+    assert_eq(line("%a = call @f(%n)\n%b = call @f(%k)\n"), "0:f 0:f")
+    assert_eq(line("%a = call @f(%n)\n%b = call @g(%n)\n"), "0:f 0:g")
+    // Of a function that does more than compute, each is made.
+    for f in ["e", "w", "o", "m"]
+        assert_eq(line(s"%a = call @${f}(%n)\n%b = call @${f}(%n)\n"), s"0:${f} 0:${f}")
+
+    // One with no result is left where it is.
+    assert_eq(line("call @v(%n)\ncall @v(%n)\n"), "0:v 0:v")
+
+@test
+calls_a_call_stands_only_for_what_it_dominates()
+    val c = "%c = cmp.eq %n, %k\n"
+
+    assert_eq(line(c + "if %c {\n%a = call @f(%n)\nyield\n} else {\n%b = call @f(%n)\nyield\n}\n%d = call @f(%n)\n"), "0:f 0:f 0:f")
+    assert_eq(line(c + "%d = call @f(%n)\nif %c {\n%a = call @f(%n)\nyield\n} else {\n%b = call @f(%n)\nyield\n}\n"), "0:f")
+
+// A call that reads gives the same only while nothing it may read is written.
+@test
+calls_that_read_find_memory_as_it_was()
+    val two = (between: string) -> line("%a = call @r(%p)\n" + between + "%b = call @r(%p)\n")
+
+    assert_eq(two(""), "0:r")
+    assert_eq(two("store %n, %q, align 4\n"), "0:r 0:r")
+    assert_eq(two("store %n, @gl, align 4\n"), "0:r 0:r")
+    // It cannot reach the function's own memory.
+    assert_eq(two("store %n, %t, align 4\n"), "0:r")
+    assert_eq(two("%z = call @e(%n)\n"), "0:r 0:e 0:r")
+    assert_eq(two("%z = call @f(%n)\n"), "0:r 0:f")
+    assert_eq(two("fence seq_cst\n"), "0:r 0:r")
+    // What it exposes, it exposed the first time.
+    assert_eq(line("%a = call @x(%p)\n%b = call @x(%p)\n"), "0:x")
+    // Given its address, it can.
+    assert_eq(line("%a = call @r(%t)\nstore %n, %t, align 4\n%b = call @r(%t)\n"), "0:r 0:r")
+    // What it does not write, a load finds as it was.
+    val s = session_of(parsed(HEAD + "func @main" + PARAMS + "%a = load i32, %p, align 4\n%z = call @x(%q)\n%b = load i32, %p, align 4\n%c = add.wrap %a, %b\nret %c\n}\n"))
+
+    assert_eq(s.merged, 1)
+
+@test
+calls_leave_a_loop_that_does_not_change_them()
+    assert_eq(round("%a = call @f(%k)\n"), "0:f")
+    assert_eq(round("%m = add.wrap %k, i32 3\n%a = call @g(%m)\n"), "0:g")
+    assert_eq(round("%a, %b = call @two(%k)\nstore %b, %p, align 4\n"), "0:two")
+    assert_eq(round("%a = call @g(%i)\n"), "1:g")
+    assert_eq(round("%a = call @e(%k)\n"), "1:e")
+    // Out of both loops, or of the one that does not change it.
+    assert_eq(line(lap("o", lap("i", "%a = call @f(%k)\n"))), "0:f")
+    assert_eq(line(lap("o", lap("i", "%a = call @f(%o)\n"))), "1:f")
+    // One that takes another's result follows it, whichever loop pass moved the first.
+    assert_eq(round("%a = call @f(%k)\n%b = call @g(%a)\n%c = add.wrap %b, %a\n%d = call @t(%c)\n"), "0:f 0:g 0:t")
+
+@test
+calls_are_moved_in_the_programs_order()
+    // `@t` traps only where `@f` returned.
+    assert_eq(round("%a = call @f(%k)\n%b = call @t(%k)\n"), "0:f 0:t")
+    assert_eq(round("%b = call @t(%k)\n%a = call @f(%k)\n"), "0:t 0:f")
+
+    // Even where what the later one is given is ready first.
+    val got = rewritten(HEAD + "func @main" + PARAMS + lap("i", "%x = load i32, %q, align 4\n%a = call @f(%k)\n%y = load i32, %p, align 4\n%b = call @t(%y)\n") + "ret %n\n}\n")
+
+    assert(got.contains("    %a = call @f(%k)\n    %y = load i32, %p, align 4\n    %b = call @t(%y)\n    "))
+
+// Where the program may not come to a call, it is not made: its callee may be undefined for what it is given.
+@test
+calls_are_made_only_where_the_program_comes_to_them()
+    assert_eq(round("%c = cmp.eq %i, %k\nif %c {\n%a = call @g(%k)\nyield\n}\n"), "1:g")
+    assert_eq(round("%c = cmp.eq %i, %k\nif %c {\nbreak 'i\n}\n%a = call @g(%k)\n"), "1:g")
+    assert_eq(round("%z = call @e(%i)\n%a = call @g(%k)\n"), "1:e 1:g")
+    assert_eq(round("%z = call @f(%i)\n%a = call @g(%k)\n"), "1:f 1:g")
+    assert_eq(round("%z = call @t(%i)\n%a = call @g(%k)\n"), "1:t 1:g")
+    assert_eq(round("%z = div.s.trap %k, %i\n%a = call @g(%k)\n"), "1:g")
+    // One that returns and traps nowhere is no such reason.
+    assert_eq(round("%z = call @g(%i)\n%a = call @f(%k)\n"), "0:f 1:g")
+    // Moved out of the inner loop alone, a call may still keep the next from leaving the outer one.
+    assert_eq(line(lap("o", lap("i", "%a = call @f(%o)\n%b = call @g(%k)\n"))), "1:f 1:g")
+
+// What a call may do instead of returning comes after the writes the program made before it.
+@test
+calls_that_may_not_return_stay_after_what_is_seen()
+    val after = (first: string, f: string) -> round(first + s"%a = call @${f}(%k)\n")
+
+    assert_eq(after("store %i, %p, align 4\n", "g"), "0:g")
+    assert_eq(after("store %i, %p, align 4\n", "t"), "0:t")
+    assert_eq(after("store %i, %p, align 4\n", "f"), "1:f")
+    assert_eq(after("store.volatile %i, %p, align 4\n", "g"), "0:g")
+    assert_eq(after("store.volatile %i, %p, align 4\n", "t"), "1:t")
+    assert_eq(after("store.volatile %i, %p, align 4\n", "f"), "1:f")
+    assert_eq(after("%z = load.volatile i32, %p, align 4\n", "t"), "1:t")
+    // A write after it is none of these.
+    assert_eq(round("%a = call @f(%k)\nstore %i, %p, align 4\n"), "0:f")
+
+@test
+calls_that_read_leave_a_loop_that_does_not_write()
+    assert_eq(round("%a = call @r(%p)\n"), "0:r")
+    assert_eq(round("%a = call @x(%p)\n"), "0:x")
+    assert_eq(round("%a = call @r(%p)\nstore %i, %t, align 4\n"), "0:r")
+    assert_eq(round("%a = call @r(%p)\nstore %i, %q, align 4\n"), "1:r")
+    assert_eq(round("%a = call @r(%p)\nstore %i, @gl, align 4\n"), "1:r")
+    // Out of the loop that writes nothing it reads, and no further.
+    assert_eq(line(lap("o", lap("i", "%a = call @r(%p)\n") + "store %o, %q, align 4\n")), "1:r")
+    // What it is given must not be written either, slot or not.
+    assert_eq(round("%a = call @r(%t)\nstore %i, %t, align 4\n"), "1:r")
+
+@test
+calls_in_a_loop_of_plain_blocks_leave_it()
+    val text = (body: string) -> HEAD + "func @main" + PARAMS + s"br ^h(i32 0)\n^h(%i: i32):\n${body}%j = add.wrap %i, i32 1\n%c = cmp.eq %j, %n\nbr.if %c, ^x, ^h(%j)\n^x:\nret %a\n}\n"
+
+    assert(rewritten(text("%a = call @f(%k)\n")).contains("    %a = call @f(%k)\n    br ^h(i32 0)\n"))
+    assert(rewritten(text("%a = call @e(%k)\n")).contains("^h(%i: i32):\n    %a = call @e(%k)\n"))
+
+// A load after a call that left the loop leaves it too, after the call.
+@test
+calls_moved_out_let_a_load_follow()
+    val order = (f: string) ->
+        val got = rewritten(HEAD + "func @main" + PARAMS + lap("i", s"%a = call @${f}(%k)\n%b = load ptr, %p, align 8\nstore %b, %t, align 8\n") + "%z = load ptr, %t, align 8\nstore %z, %q, align 8\nret %n\n}\n")
+        var out = ""
+
+        for l in split(split(got, "func @main")[1], "\n")
+            for w in ["call @", "load ptr, %p", "loop '"]
+                if l.contains(w) then out = out + "|" + w
+
+        out
+
+    assert_eq(order("f"), "|call @|load ptr, %p|loop '")
+    assert_eq(order("e"), "|loop '|call @|load ptr, %p")
+
+// The audit holds each moved call to what let it move.
+@test
+calls_the_audit_refuses_one_moved_wrongly()
+    val moved = (body: string) -> session_of(parsed(HEAD + "func @main" + PARAMS + lap("i", body) + "ret %n\n}\n"))
+    val s = moved("%a = call @r(%p)\n")
+    val c = s.mem.moves[0]
+
+    assert_eq(int.wrap(s.mem.moves.len()), 1)
+    assert_eq(s.audit(), "")
+
+    var other = c.vers.copy()
+
+    other[0] = other[0] + 1
+    s.mem.moves[0] = Move(c.inst, c.to, c.index, other)
+    assert_eq(s.audit(), s"call ${u32(c.inst)}: memory is not at the versions it reads where it is written")
+
+    // A call that stayed, said to have moved.
+    val e = moved("%a = call @e(%k)\n")
+    val w = moved("%m = add.wrap %i, %k\n%a = call @g(%m)\n")
+    val b = moved("%z = call @e(%i)\n%a = call @g(%k)\n")
+    val claim = (x: &Session, f: string, k: u32) ->
+        for q in 0..<x.f.insts.len()
+            val yes = x.f.insts[q].op match
+                OpCall(g) -> x.m.func_at(g).name == f
+                _ -> false
+
+            if yes then x.mem.moves.push(Move(InstId(u32(q)), x.dom.idom[usize(x.forest.loops[0].head)], k, x.mem.ver_out[0]))
+
+        x.audit()
+
+    assert_eq(claim(e, "e", 0), s"call ${u32(e.mem.moves[0].inst)} is moved, and its callee does more than compute")
+
+    val early = claim(w, "g", 1)
+
+    assert_eq(early, s"call ${u32(w.mem.moves[0].inst)} is written before its argument g${w.of[w.f.arg(w.mem.moves[0].inst, 0).ix()]}")
+    assert_eq(claim(b, "g", 1), s"call ${u32(b.mem.moves[0].inst)} is written where the program did not come to it")
+end calls_the_audit_refuses_one_moved_wrongly
+
+// Functions with bodies, summarised, then optimised: what the program does is what it did.
+@test
+calls_the_optimised_program_gives_what_the_written_one_does()
+    val text = "emit 1\n\nglobal @seen : i32 = i32 0, align 4\n\n" +
+        "func @fact(%n: i32) -> i32 inline.never {\n%c = cmp.sle %n, i32 1\n%r = if %c -> i32 {\nyield i32 1\n} else {\n%m = sub.wrap %n, i32 1\n%x = call @fact(%m)\n%y = mul.wrap %x, %n\nyield %y\n}\nret %r\n}\n\n" +
+        "func @peek(%p: ptr) -> i32 inline.never {\n%x = load i32, %p, align 4\n%y = load i32, @seen, align 4\n%z = add.wrap %x, %y\nret %z\n}\n\n" +
+        "func @main(%n: i32) -> i32 {\nslot $s : 4 align 4\n%p = addr $s\nstore %n, %p, align 4\n%r = loop 'l (%i = i32 0, %acc = i32 0) -> i32 {\n" +
+        "%a = call @fact(%n)\n%b = call @peek(%p)\nstore %i, @seen, align 4\n%d = call @peek(%p)\n%e = call @fact(%n)\n" +
+        "%s1 = add.wrap %acc, %a\n%s2 = add.wrap %s1, %b\n%s3 = sub.wrap %s2, %d\n%s4 = xor %s3, %e\n%j = add.wrap %i, i32 1\n%c = cmp.sge %j, %n\nif %c {\nbreak 'l %s4\n}\ncontinue 'l %j, %s4\n}\nret %r\n}\n"
+    val m = parsed(text)
+
+    summarise(m)
+    assert_eq(agree(print_module(m), [[0], [1], [2], [5], [-3]]), agree(text, [[0], [1], [2], [5], [-3]]))
+    assert(!agree(print_module(m), [[0], [1], [2], [5], [-3]]).contains("≠"))
+
+    // One call of `@fact` is left, before the loop.
+    assert_eq(optimise(m, O1, (name: string) -> verify_text(m)), "")
+
+    val main = split(print_module(m), "func @main")[1]
+
+    assert_eq(int.wrap(split(main, "call @fact").len), 2)
+    assert_eq(int.wrap(split(split(main, "loop '")[0], "call @fact").len), 2)
+    assert_eq(int.wrap(split(main, "call @peek").len), 3)
+end calls_the_optimised_program_gives_what_the_written_one_does

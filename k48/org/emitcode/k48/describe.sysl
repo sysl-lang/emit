@@ -1,0 +1,805 @@
+module org.emitcode.k48
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.{Desc, OperandDesc, BankDesc, ClassDesc, StateDesc, TargetDesc, FormDesc, Bind, Guard, PReg, desc, def, use,
+    usedef, imm, label, bind, bind_const, bind_part, same, equals, differs, within, bank_desc, class_desc, state_desc, describe_forms, holds, Roles,
+    FrameDesc, JumpTableRole, TbJump, RegName, reg_named, copy_role, call_role, set_role, slot_role, frame_role, access_role, slot, syntax_desc,
+    SmPop, FamilyDesc, family, sym, sym_role}
+import org.emitcode.ir.{SlotId}
+
+// The 48K as description data (`docs/retro-targets.md` § 9, D1059–D1066): its register file, its flags as
+// one-bit units, and each form's operands, syntax and encodings. A form's syntax is `k48as`'s own, the
+// text `isa79`'s `format` writes; its first encoding is the 32-bit one, and the 16-bit ones follow,
+// each guarded by when the assembler's `compress` takes it, in the order `compress` tries them (D1000).
+
+// The 48K's register classes: every register, r0 to r15; every register but r0, where r0 would mean pc
+// or is illegal (a base, `DBNZ`'s counter, `CAS`'s compared value); and r1 to r14, a frame pointer.
+enum K48Cls derives Hash
+    KGpr
+    KNz
+    KFrame
+
+// The flags, `nzcv`, as STATUS holds them in bits 3:0: C, V, Z and N from bit 0 up.
+val NZCV = "nzcv"
+
+// The 17-bit signed immediate of the I and S formats.
+val SIMM_LO: i64 = -65536
+val SIMM_HI: i64 = 65535
+
+// The bytes a 21-bit halfword offset reaches.
+val OFF21_LO: i64 = -2097152
+val OFF21_HI: i64 = 2097150
+
+private regs(lo: PReg, hi: PReg) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    for r in lo..<hi + 1
+        out.push(r)
+
+    out
+
+// One bank of sixteen: r0 reads as zero, r14 is the link register and r15 the stack pointer, both
+// reserved; r9 to r13 are kept across a call (a sketch the ABI work completes, D1003).
+k48_banks() -> Buf[BankDesc]
+    var banks: Buf[BankDesc] = buf()
+
+    var names: Buf[RegName] = buf()
+
+    for r in 0..<16
+        names.push(reg_named(PReg(r), s"r${r}"))
+
+    banks.push(bank_desc("gpr", regs(1, 13).view(), [0, 14, 15], regs(9, 13).view()).with_zero(0).with_names(names.view()))
+    banks
+
+// The roles the 48K's forms fill (D1223): the copy, `ORI d, s, 0` (setting N and Z); the jump, `BRA`;
+// the calls, `JAL` and `JALR`; the saves and restores of a frame, `MOVEM` with the base written back —
+// a store lists at most r1 to r15, a load pc too, and a load listing pc returns (D996); and the jump
+// through a table, `CASE`, which bounds its index and is followed by its table of signed halfwords
+// relative to it (D1002). The frame (D1360): MOVEM's base is the stack pointer, r15; the return is `JR
+// r14`, `JALR r0, [r14]`; `ADDI r15, r15, imm` moves the stack pointer; `LINK r13` and `UNLK r13` make and
+// undo the frame of a function that moves the stack pointer at run time; and a frame object is reached
+// through the twins `KLoadF`, `KStoreF` and `KAddrF`, which the frame pass makes `[r15 + off]` (two bytes
+// to 252 for a word) and `ADDI d, r15, imm`, or, past 65535 bytes, the load or store through an address
+// made by `ADDI` and `ADDI` again. A register spills by `SW v, [$s + 0]`. The target does not allocate yet
+// (D1224): its register file needs the allocator's work of R11.
+k48_roles() -> Roles[KOp, K48Cls]
+    var r: Roles[KOp, K48Cls] = Roles()
+
+    r.copies.push(copy_role(Some(KGpr), Some(KGpr), KAluI(IOri, 0)))
+    r.jump = Some(KBcc(CBra))
+    r.calls.push(call_role(KJal))
+    r.calls.push(call_role(KJalr(0)))
+    r.calls.push(call_role(KJalrPc(0)))
+    r.save_set = Some(set_role(KMovem(false, true, 0), ["mask"], 15).on_sp(["base"]))
+    r.restore_set = Some(set_role(KMovem(true, true, 0), ["mask"], 16).moving(SmPop).on_sp(["base"]))
+    r.restore_set_and_return = Some(set_role(KMovem(true, true, 0), ["mask"], 16).moving(SmPop).on_sp(["base"]).returning(0))
+    r.jump_table = Some(JumpTableRole(KCase(0), "s", "bound", 2, TbJump, true))
+    r.returns.push(KJalr(0))
+    r.sp_moves.push(frame_role(KAluI(IAddi, 0), "imm").on_sp(["d", "s"]))
+    r.link = Some(frame_role(KLink(0), "size").on_fp(["d"]))
+    r.unlink = Some(frame_role(KUnlk).on_fp(["d"]))
+    for c in [KGpr, KNz, KFrame]
+        r.spills.push(slot_role(Some(c), KStoreF(SSw, SlotId(0), 0)))
+        r.reloads.push(slot_role(Some(c), KLoadF(LLw, SlotId(0), 0)))
+
+    for w in [LLb, LLbu, LLh, LLhu, LLw]
+        r.frame_access.push(access_role(KLoadF(w, SlotId(0), 0), KLoad(w, 0), "off").on_sp(["base"]).through(KLoad(w, 0), "base"))
+
+    for w in [SSb, SSh, SSw]
+        r.frame_access.push(access_role(KStoreF(w, SlotId(0), 0), KStore(w, 0), "off").on_sp(["base"]).through(KStore(w, 0), "base"))
+
+    r.frame_addr = Some(access_role(KAddrF(SlotId(0), 0), KAluI(IAddi, 0), "imm").on_sp(["s"]))
+    r.addr_add = Some(frame_role(KAluI(IAddi, 0), "imm").on_addr(["d", "s"]))
+
+    // Each symbol twin written as its final form, the address the operand the linker fills (D1493): a
+    // call's distance as B21, an address's high and low bits as HI21 and LO11, from pc as PCHI21 and
+    // PCLO11, and a load's or a store's distance as PCREL17.
+    r.symbols.push(sym_role(KJalS("", 0), KJal, "t").pc_relative())
+    r.symbols.push(sym_role(KLuiS("", 0), KLui(0), "imm").part(11, 0))
+    r.symbols.push(sym_role(KOriLoS("", 0), KAluI(IOri, 0), "imm").part(0, 11))
+    r.symbols.push(sym_role(KAddpcS("", 0), KAddpc(0), "imm").pc_relative().part(11, 0))
+    r.symbols.push(sym_role(KAddiPcLoS("", 0), KAluI(IAddi, 0), "imm").pc_relative().part(0, 11))
+
+    for w in [LLb, LLbu, LLh, LLhu, LLw]
+        r.symbols.push(sym_role(KLoadPcS(w, "", 0), KLoadPc(w, 0), "off").pc_relative())
+
+    for w in [SSb, SSh, SSw]
+        r.symbols.push(sym_role(KStorePcS(w, "", 0), KStorePc(w, 0), "off").pc_relative())
+
+    r
+
+k48_classes() -> Buf[ClassDesc[K48Cls]]
+    var classes: Buf[ClassDesc[K48Cls]] = buf()
+
+    classes.push(class_desc(KGpr, "gpr", 0, regs(0, 15).view(), 32))
+    classes.push(class_desc(KNz, "nz", 0, regs(1, 15).view(), 32))
+    classes.push(class_desc(KFrame, "frame", 0, regs(1, 14).view(), 32))
+    classes
+
+k48_states() -> Buf[StateDesc]
+    var out: Buf[StateDesc] = buf()
+
+    out.push(state_desc(NZCV, 4, ["c", "v", "z", "n"]))
+    out
+
+// The 48K's location-polymorphic operands (D994, D1458): an operation's second source `t`, read from a
+// register by `op rd, rs, rt`, is an immediate in `ADDI`, `SLTI`, `SLTIU`, `ANDI`, `ORI` and `XORI`, and a
+// shift's amount in `SLLI`, `SRLI`, `SRAI` and `ROLI`. No operation reads memory or a frame object, so
+// none folds a reload.
+k48_families() -> Buf[FamilyDesc[KOp]]
+    var out: Buf[FamilyDesc[KOp]] = buf()
+    val imms: [6](KAlu, KImm) = [(OAdd, IAddi), (OSlt, ISlti), (OSltu, ISltiu), (OAnd, IAndi), (OOr, IOri), (OXor, IXori)]
+    val shifts: [4](KAlu, KShift) = [(OSll, HSlli), (OSrl, HSrli), (OSra, HSrai), (ORol, HRoli)]
+
+    for (r, i) in imms
+        out.push(family(KAluR(r), "t", [KAluI(i, 0)]))
+
+    for (r, h) in shifts
+        out.push(family(KAluR(r), "t", [KShi(h, 0)]))
+
+    out
+
+// The 48K: 32-bit addresses, and MOVEM's register list as its printer's own format (D1058).
+k48_target() -> TargetDesc[KOp, K48Cls]
+    var formats: Buf[string] = buf()
+
+    formats.push("regs")
+
+    // A word-aligned stack (D1003); r13 the frame pointer when a function needs one, r14 the link register;
+    // no scratch register (D996).
+    var t = TargetDesc("k48", k48_banks(), k48_classes(), describe_forms(op -> k48_describe(op)), k48_states(), 32, formats)
+
+    t.roles = k48_roles()
+    t.families = k48_families()
+    t.frame = FrameDesc(4, 0, false, Some(13), Some(14), None, Some(15))
+    t.frames = true
+    t.conventions = k48_conventions()
+
+    // Every class holds integers (D1296); the immediates are ranges, and no predicate is needed.
+    for c in [KGpr, KNz, KFrame]
+        t.int_classes.push(c)
+
+    t
+
+// A symbol twin's effects are its final form's.
+k48_describe(op: KOp) -> Desc[K48Cls] = flags(written_as(op), shape(op)).with_sem(k48_semantics(op))
+
+// -- patterns --------------------------------------------------------------------------------------------
+
+// `v` in `n` binary digits.
+private bin(v: u64, n: u32) -> string
+    var out = ""
+
+    for i in 0..<n
+        out = out + (if ((v >> u64(n - 1 - i)) & 1) == 1 then "1" else "0")
+
+    out
+
+private rep(c: string, n: u32) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+// The R format: function `func` in bits 23:19, then the rt, rs and rd fields (each four letters or
+// digits), then the major opcode.
+private r_fmt(func: u64, t: string, s: string, d: string, major: u64) -> string = "00000000" + bin(func, 5) + t + s + d + bin(major, 5) + "11"
+
+// The I and S formats: a 17-bit immediate `i`, then the rs and rd fields.
+private i_fmt(s: string, d: string, major: u64) -> string = rep("i", 17) + s + d + bin(major, 5) + "11"
+
+// The B and J formats: a 21-bit offset `o` in halfwords, then the rd field.
+private b_fmt(d: string, major: u64) -> string = rep("o", 21) + d + bin(major, 5) + "11"
+
+// A 16-bit form: x, s, d, op5 and the quadrant.
+private h_fmt(x: string, s: string, d: string, op5: string, q: string) -> string = x + s + d + op5 + q
+
+// The three binds of a 6-bit immediate `{op5[0], x, s}` of operand `name`, divided by `scale`, or
+// complemented: bits 3:0 in `i`, bit 4 in `j`, bit 5 in `k`.
+private imm6(name: string, scale: i64 = 0, invert: bool = false) -> Buf[Bind]
+    var out: Buf[Bind] = buf()
+
+    out.push(bind_part("i", name, 0, scale, invert))
+    out.push(bind_part("j", name, 4, scale, invert))
+    out.push(bind_part("k", name, 5, scale, invert))
+    out
+
+// `binds` and `more`, as one list.
+private with_binds(binds: Buf[Bind], more: []const Bind) -> Buf[Bind]
+    var out: Buf[Bind] = buf()
+
+    out.extend(more)
+    out.extend(binds.view())
+    out
+
+// -- names -----------------------------------------------------------------------------------------------
+
+alu_word(op: KAlu) -> string = op match
+    OAdd -> "ADD"
+    OAddc -> "ADDC"
+    OSub -> "SUB"
+    OSubc -> "SUBC"
+    OAnd -> "AND"
+    OOr -> "OR"
+    OXor -> "XOR"
+    OSll -> "SLL"
+    OSrl -> "SRL"
+    OSra -> "SRA"
+    OSlt -> "SLT"
+    OSltu -> "SLTU"
+    ORol -> "ROL"
+    ORor -> "ROR"
+    OMul -> "MUL"
+    OMulh -> "MULH"
+    OMulhu -> "MULHU"
+    ODiv -> "DIV"
+    ODivu -> "DIVU"
+    ORem -> "REM"
+    ORemu -> "REMU"
+    OBset -> "BSET"
+    OBclr -> "BCLR"
+    OBchg -> "BCHG"
+end alu_word
+
+// The function code of `op`.
+alu_func(op: KAlu) -> u64 = op match
+    OAdd -> 0
+    OAddc -> 1
+    OSub -> 2
+    OSubc -> 3
+    OAnd -> 4
+    OOr -> 5
+    OXor -> 6
+    OSll -> 7
+    OSrl -> 8
+    OSra -> 9
+    OSlt -> 10
+    OSltu -> 11
+    ORol -> 13
+    ORor -> 14
+    OMul -> 16
+    OMulh -> 17
+    OMulhu -> 18
+    ODiv -> 20
+    ODivu -> 21
+    ORem -> 22
+    ORemu -> 23
+    OBset -> 29
+    OBclr -> 30
+    OBchg -> 31
+end alu_func
+
+unary_word(op: KUnary) -> string = op match
+    UClz -> "CLZ"
+    USextb -> "SEXTB"
+    USexth -> "SEXTH"
+    UZextb -> "ZEXTB"
+    UZexth -> "ZEXTH"
+
+private unary_func(op: KUnary) -> u64 = op match
+    UClz -> 12
+    USextb -> 24
+    USexth -> 25
+    UZextb -> 26
+    UZexth -> 27
+
+imm_word(op: KImm) -> string = op match
+    IAddi -> "ADDI"
+    ISlti -> "SLTI"
+    ISltiu -> "SLTIU"
+    IAndi -> "ANDI"
+    IOri -> "ORI"
+    IXori -> "XORI"
+
+private imm_major(op: KImm) -> u64 = op match
+    IAddi -> 1
+    ISlti -> 2
+    ISltiu -> 3
+    IAndi -> 4
+    IOri -> 5
+    IXori -> 6
+
+shift_word(k: KShift) -> string = k match
+    HSlli -> "SLLI"
+    HSrli -> "SRLI"
+    HSrai -> "SRAI"
+    HRoli -> "ROLI"
+
+private shift_kind(k: KShift) -> u64 = k match
+    HSlli -> 0
+    HSrli -> 1
+    HSrai -> 2
+    HRoli -> 3
+
+bf_word(op: KBf) -> string = op match
+    BExtu -> "EXTU"
+    BExts -> "EXTS"
+    BIns -> "INS"
+
+private bf_op(op: KBf) -> u64 = op match
+    BExtu -> 0
+    BExts -> 1
+    BIns -> 2
+
+load_word(w: KLoadW) -> string = w match
+    LLb -> "LB"
+    LLbu -> "LBU"
+    LLh -> "LH"
+    LLhu -> "LHU"
+    LLw -> "LW"
+
+// LDX's width field; the offset form's major is 12 more.
+private load_num(w: KLoadW) -> u64 = w match
+    LLb -> 0
+    LLbu -> 1
+    LLh -> 2
+    LLhu -> 3
+    LLw -> 4
+
+// The bytes a load reads.
+load_size(w: KLoadW) -> u32 = w match
+    LLb | LLbu -> 1
+    LLh | LLhu -> 2
+    LLw -> 4
+
+store_word(w: KStoreW) -> string = w match
+    SSb -> "SB"
+    SSh -> "SH"
+    SSw -> "SW"
+
+// STX's width field.
+private store_num(w: KStoreW) -> u64 = w match
+    SSb -> 0
+    SSh -> 2
+    SSw -> 4
+
+private store_major(w: KStoreW) -> u64 = w match
+    SSb -> 18
+    SSh -> 19
+    SSw -> 20
+
+store_size(w: KStoreW) -> u32 = w match
+    SSb -> 1
+    SSh -> 2
+    SSw -> 4
+
+private auto_num(m: KAuto) -> u64 = if m == APost then 1 else 2
+
+cond_word(c: KCond) -> string = c match
+    CBra -> "BRA"
+    CBrn -> "BRN"
+    CBhi -> "BHI"
+    CBls -> "BLS"
+    CBhs -> "BHS"
+    CBlo -> "BLO"
+    CBne -> "BNE"
+    CBeq -> "BEQ"
+    CBvc -> "BVC"
+    CBvs -> "BVS"
+    CBpl -> "BPL"
+    CBmi -> "BMI"
+    CBge -> "BGE"
+    CBlt -> "BLT"
+    CBgt -> "BGT"
+    CBle -> "BLE"
+end cond_word
+
+cond_num(c: KCond) -> u64 = c match
+    CBra -> 0
+    CBrn -> 1
+    CBhi -> 2
+    CBls -> 3
+    CBhs -> 4
+    CBlo -> 5
+    CBne -> 6
+    CBeq -> 7
+    CBvc -> 8
+    CBvs -> 9
+    CBpl -> 10
+    CBmi -> 11
+    CBge -> 12
+    CBlt -> 13
+    CBgt -> 14
+    CBle -> 15
+end cond_num
+
+sys_reg_word(r: KSysReg) -> string = r match
+    RStatus -> "STATUS"
+    REpc -> "EPC"
+    RCause -> "CAUSE"
+    RBadVAddr -> "BADVADDR"
+    RScratch -> "SCRATCH"
+    REntryHi -> "ENTRYHI"
+    REntryLo -> "ENTRYLO"
+    RIndex -> "INDEX"
+    RRandom -> "RANDOM"
+    RSid -> "SID"
+end sys_reg_word
+
+private sys_reg_num(r: KSysReg) -> u64 = r match
+    RStatus -> 0
+    REpc -> 1
+    RCause -> 2
+    RBadVAddr -> 3
+    RScratch -> 4
+    REntryHi -> 5
+    REntryLo -> 6
+    RIndex -> 7
+    RRandom -> 8
+    RSid -> 9
+end sys_reg_num
+
+// -- shapes ----------------------------------------------------------------------------------------------
+
+// A memory operand: `[{base}{? {off:+}}]`, or with base `pc`.
+private at_off(base: string) -> string = "[" + base + "{? {off:+}}]"
+
+// The 16-bit forms of the two-register ALU operations (quadrant 1, op5 0 to 5 and the bit operations,
+// 28 and 29): op5 and x of each, where the operation has one.
+private pair_code(op: KAlu) -> Option[(string, string)] = op match
+    OAnd -> Some(("00010", "0"))
+    OOr -> Some(("00010", "1"))
+    OXor -> Some(("00011", "0"))
+    OAddc -> Some(("00011", "1"))
+    OSubc -> Some(("00100", "0"))
+    OSll -> Some(("00100", "1"))
+    OSrl -> Some(("00101", "0"))
+    OSra -> Some(("00101", "1"))
+    OBset -> Some(("11100", "1"))
+    OBclr -> Some(("11101", "0"))
+    OBchg -> Some(("11101", "1"))
+    _ -> None
+
+private alu_shape(op: KAlu) -> Desc[K48Cls]
+    val d = desc([def("d", KGpr), use("s", KGpr), use("t", KGpr)], s"${alu_word(op)} {d}, {s}, {t}", r_fmt(alu_func(op), "tttt", "ssss", "dddd", 0),
+        [bind("d", "d"), bind("s", "s"), bind("t", "t")])
+
+    op match
+        // `MV rd, rs` is ADD with rt = r0; `ADD rd, rs` adds to rd.
+        OAdd -> d.encoded(h_fmt("0", "ssss", "dddd", "00000", "01"), [bind("d", "d"), bind("s", "s")], [equals("t", 0)])
+            .encoded(h_fmt("1", "tttt", "dddd", "00000", "01"), [bind("d", "d"), bind("t", "t")], [same("s", "d")])
+        // `SUB rd, rs` subtracts from rd; `CMP rd, rs` is SUB into r0, its rd in the d field.
+        OSub -> d.encoded(h_fmt("0", "tttt", "dddd", "00001", "01"), [bind("d", "d"), bind("t", "t")], [same("s", "d")])
+            .encoded(h_fmt("1", "tttt", "ssss", "00001", "01"), [bind("s", "s"), bind("t", "t")], [equals("d", 0)])
+        _ -> pair_code(op) match
+            Some((op5, x)) -> d.encoded(h_fmt(x, "tttt", "dddd", op5, "01"), [bind("d", "d"), bind("t", "t")], [same("s", "d")])
+            None -> d
+
+// The one-register group's sub-op of a unary operation with a 16-bit form.
+private one_code(op: KUnary) -> Option[u64] = op match
+    USextb -> Some(3)
+    USexth -> Some(4)
+    UZextb -> Some(5)
+    UZexth -> Some(6)
+    UClz -> None
+
+private unary_shape(op: KUnary) -> Desc[K48Cls]
+    val d = desc([def("d", KGpr), use("s", KGpr)], s"${unary_word(op)} {d}, {s}", r_fmt(unary_func(op), "0000", "ssss", "dddd", 0),
+        [bind("d", "d"), bind("s", "s")])
+
+    one_code(op) match
+        Some(sub) -> d.encoded(h_fmt("0", bin(sub, 4), "dddd", "00110", "01"), [bind("d", "d")], [same("s", "d")])
+        None -> d
+
+private imm_shape(op: KImm) -> Desc[K48Cls]
+    val d = desc([def("d", KGpr), use("s", KGpr), imm("imm", SIMM_LO, SIMM_HI)], s"${imm_word(op)} {d}, {s}, {imm}", i_fmt("ssss", "dddd", imm_major(op)),
+        [bind("d", "d"), bind("s", "s"), bind("i", "imm")])
+
+    if op != IAddi then return d
+
+    // `ADDI rd, simm6` adds to rd; `LI rd, simm6` adds to r0.
+    d.encoded(h_fmt("j", "iiii", "dddd", "0100k", "01"), with_binds(imm6("imm"), [bind("d", "d")]).view(), [same("s", "d"), within("imm", -32, 31)])
+        .encoded(h_fmt("j", "iiii", "dddd", "0101k", "01"), with_binds(imm6("imm"), [bind("d", "d")]).view(), [equals("s", 0), within("imm", -32, 31)])
+
+private shift_shape(k: KShift) -> Desc[K48Cls]
+    val d = desc([def("d", KGpr), use("s", KGpr), imm("amount", 0, 31)], s"${shift_word(k)} {d}, {s}, {amount}",
+        "0000000000" + bin(shift_kind(k), 2) + "aaaaa" + "ssss" + "dddd" + "01000" + "11", [bind("d", "d"), bind("s", "s"), bind("a", "amount")])
+    val op5 = k match
+        HSlli -> "01110"
+        HSrli -> "01111"
+        HSrai -> "10000"
+        HRoli -> ""
+
+    if op5 == "" then return d
+
+    d.encoded(h_fmt("j", "iiii", "dddd", op5, "01"), [bind("d", "d"), bind_part("i", "amount", 0), bind_part("j", "amount", 4)], [same("s", "d")])
+
+private bf_shape(op: KBf) -> Desc[K48Cls]
+    // INS writes the field into rd, so it reads rd too.
+    val d = if op == BIns then usedef("d", KGpr) else def("d", KGpr)
+
+    // The width, 1 to 32, is held as one less.
+    desc([d, use("s", KGpr), imm("pos", 0, 31), imm("width", 1, 32)], s"${bf_word(op)} {d}, {s}, {pos}, {width}",
+        "00000" + bin(bf_op(op), 2) + "wwwww" + "ppppp" + "ssss" + "dddd" + "11110" + "11",
+        [bind("d", "d"), bind("s", "s"), bind("p", "pos"), bind_part("w", "width", 0, 0, false, 1)])
+
+// The 16-bit word load and store through a base: quadrant 0, `[rs + uimm5×4]`, the value in `d`.
+private q0(store: bool, base: string) -> string = h_fmt(if store then "1" else "0", base, "dddd", "ooooo", "00")
+
+private load_shape(w: KLoadW, pc: bool) -> Desc[K48Cls]
+    val base = if pc then "pc" else "{base}"
+    var ops: Buf[OperandDesc[K48Cls]] = buf()
+    var binds: Buf[Bind] = buf()
+
+    ops.push(def("d", KGpr))
+    binds.push(bind("d", "d"))
+    binds.push(bind("i", "off"))
+
+    if !pc
+        ops.push(use("base", KNz))
+        binds.push(bind("s", "base"))
+
+    ops.push(imm("off", SIMM_LO, SIMM_HI))
+
+    val d = desc(ops.view(), s"${load_word(w)} {d}, ${at_off(base)}", i_fmt(if pc then "0000" else "ssss", "dddd", 12 + load_num(w)), binds.view())
+
+    w match
+        LLw ->
+            if pc
+                // 0x0000, `LW r0, [pc]`, is illegal: r0 takes an offset from 4.
+                d.encoded(q0(false, "0000"), [bind("d", "d"), bind_part("o", "off", 0, 4)], [differs("d", 0), within("off", 0, 124, 4)])
+                    .encoded(q0(false, "0000"), [bind("d", "d"), bind_part("o", "off", 0, 4)], [within("off", 4, 124, 4)])
+            else
+                // Through any base to 124 bytes; through r15, the stack, to 252.
+                d.encoded(q0(false, "ssss"), [bind("d", "d"), bind("s", "base"), bind_part("o", "off", 0, 4)], [within("off", 0, 124, 4)])
+                    .encoded(h_fmt("j", "iiii", "dddd", "1001k", "01"), with_binds(imm6("off", 4), [bind("d", "d")]).view(), [equals("base", 15), within("off", 0, 252, 4)])
+        LLbu ->
+            var more: Buf[Bind] = buf()
+
+            more.push(bind("d", "d"))
+
+            if !pc then more.push(bind("s", "base"))
+
+            d.encoded(h_fmt("j", if pc then "0000" else "ssss", "dddd", "100kk", "10"), with_binds(byte_off(), more.view()).view(), [within("off", 0, 7)])
+        _ -> d
+
+// The binds of `{op5[1:0], x}`, a byte offset 0 to 7: bit 0 in `j`, bits 2:1 in `k`.
+private byte_off() -> Buf[Bind]
+    var out: Buf[Bind] = buf()
+
+    out.push(bind_part("j", "off", 0))
+    out.push(bind_part("k", "off", 1))
+    out
+
+private store_shape(w: KStoreW, pc: bool) -> Desc[K48Cls]
+    val base = if pc then "pc" else "{base}"
+    var ops: Buf[OperandDesc[K48Cls]] = buf()
+    var binds: Buf[Bind] = buf()
+    var more: Buf[Bind] = buf()
+
+    ops.push(use("v", KGpr))
+    binds.push(bind("d", "v"))
+    binds.push(bind("i", "off"))
+    more.push(bind("d", "v"))
+
+    if !pc
+        ops.push(use("base", KNz))
+        binds.push(bind("s", "base"))
+        more.push(bind("s", "base"))
+
+    ops.push(imm("off", SIMM_LO, SIMM_HI))
+
+    val d = desc(ops.view(), s"${store_word(w)} {v}, ${at_off(base)}", i_fmt(if pc then "0000" else "ssss", "dddd", store_major(w)), binds.view())
+
+    w match
+        SSw ->
+            if pc
+                d.encoded(q0(true, "0000"), [bind("d", "v"), bind_part("o", "off", 0, 4)], [within("off", 0, 124, 4)])
+            else
+                d.encoded(q0(true, "ssss"), [bind("d", "v"), bind("s", "base"), bind_part("o", "off", 0, 4)], [within("off", 0, 124, 4)])
+                    .encoded(h_fmt("j", "iiii", "dddd", "1010k", "01"), with_binds(imm6("off", 4), [bind("d", "v")]).view(), [equals("base", 15), within("off", 0, 252, 4)])
+        SSb -> d.encoded(h_fmt("j", if pc then "0000" else "ssss", "dddd", "101kk", "10"), with_binds(byte_off(), more.view()).view(), [within("off", 0, 7)])
+        SSh -> d
+
+// `[{base} + {index}]`, scaled by the access size.
+private indexed(w: KLoadW, base: string) -> string =
+    if load_size(w) == 1 then "[" + base + " + {index}]" else s"[${base} + {index}*${load_size(w)}]"
+
+private load_x_shape(w: KLoadW, pc: bool) -> Desc[K48Cls]
+    if pc
+        return desc([def("d", KGpr), use("index", KGpr)], s"${load_word(w)} {d}, ${indexed(w, "pc")}", r_fmt(load_num(w), "tttt", "0000", "dddd", 17),
+            [bind("d", "d"), bind("t", "index")])
+
+    desc([def("d", KGpr), use("base", KNz), use("index", KGpr)], s"${load_word(w)} {d}, ${indexed(w, "{base}")}", r_fmt(load_num(w), "tttt", "ssss", "dddd", 17),
+        [bind("d", "d"), bind("s", "base"), bind("t", "index")])
+
+private auto_at(m: KAuto) -> string = if m == APost then "[{base}]+" else "-[{base}]"
+
+private load_a_shape(w: KLoadW, m: KAuto) -> Desc[K48Cls]
+    val d = desc([def("d", KGpr), usedef("base", KNz)], s"${load_word(w)} {d}, ${auto_at(m)}", r_fmt(auto_num(m) * 8 + load_num(w), "0000", "ssss", "dddd", 17),
+        [bind("d", "d"), bind("s", "base")])
+    val x = if m == APost then "0" else "1"
+
+    w match
+        LLw -> d.encoded(h_fmt(x, "ssss", "dddd", "11000", "01"), [bind("d", "d"), bind("s", "base")])
+        LLbu -> d.encoded(h_fmt(x, "ssss", "dddd", "11010", "01"), [bind("d", "d"), bind("s", "base")])
+        _ -> d
+
+private store_a_shape(w: KStoreW, m: KAuto) -> Desc[K48Cls]
+    val d = desc([use("v", KGpr), usedef("base", KNz)], s"${store_word(w)} {v}, ${auto_at(m)}", r_fmt(auto_num(m) * 8 + store_num(w), "0000", "ssss", "dddd", 21),
+        [bind("d", "v"), bind("s", "base")])
+    val x = if m == APost then "0" else "1"
+
+    w match
+        SSw -> d.encoded(h_fmt(x, "ssss", "dddd", "11001", "01"), [bind("d", "v"), bind("s", "base")])
+        SSb -> d.encoded(h_fmt(x, "ssss", "dddd", "11011", "01"), [bind("d", "v"), bind("s", "base")])
+        SSh -> d
+
+// MOVEM: the list is `mask`, bit i for ri and bit 0 for pc, which a store may not list. The base is
+// written back where `wb` says, and read only otherwise.
+private movem_shape(load: bool, wb: bool, pc: bool) -> Desc[K48Cls]
+    val at = if pc then "[pc]" elif !wb then "[{base}]" elif load then "[{base}]+" else "-[{base}]"
+    val syntax = if load then "MOVEM {mask:regs}, " + at else "MOVEM " + at + ", {mask:regs}"
+    val mask = if load then imm[K48Cls]("mask", 0, 65535) else imm("mask", 0, 65534, 2)
+    val pattern = (if load then "1" else "0") + rep("m", 16) + (if pc then "0000" else "ssss") + "000" + (if wb then "1" else "0") + "10110" + "11"
+
+    if pc then return desc([mask], syntax, pattern, [bind_part("m", "mask", 0, 1)])
+
+    desc([if wb then usedef("base", KNz) else use("base", KNz), mask], syntax, pattern, [bind("s", "base"), bind_part("m", "mask", 0, 1)])
+
+private bcc_shape(c: KCond) -> Desc[K48Cls]
+    var short: Buf[Bind] = buf()
+
+    short.push(bind_part("i", "t", 0))
+    short.push(bind_part("j", "t", 4))
+    short.push(bind_part("k", "t", 5))
+    desc([label[K48Cls]("t", OFF21_LO, OFF21_HI, 2)], s"${cond_word(c)} {t}", b_fmt(bin(cond_num(c), 4), 23), [bind("o", "t")])
+        .encoded(h_fmt("j", "iiii", bin(cond_num(c), 4), "00kkk", "10"), short.view(), [within("t", -256, 254, 2)])
+
+// `J`, JAL r0 within ±4 KB: `{op5[2:0], d, x, s}`.
+private j_short() -> Buf[Bind]
+    var out: Buf[Bind] = buf()
+
+    out.push(bind_part("i", "t", 0))
+    out.push(bind_part("j", "t", 4))
+    out.push(bind_part("m", "t", 5))
+    out.push(bind_part("k", "t", 9))
+    out
+
+private jalr_shape(pc: bool) -> Desc[K48Cls]
+    if pc
+        return desc([def("d", KGpr), imm("off", SIMM_LO, SIMM_HI)], "JALR {d}, " + at_off("pc"), i_fmt("0000", "dddd", 26), [bind("d", "d"), bind("i", "off")])
+
+    // `JR rs` and `JALR rs`: the one-register group's sub-ops 0 and 1, the base in the d field.
+    desc([def("d", KGpr), use("base", KNz), imm("off", SIMM_LO, SIMM_HI)], "JALR {d}, " + at_off("{base}"), i_fmt("ssss", "dddd", 26),
+        [bind("d", "d"), bind("s", "base"), bind("i", "off")])
+        .encoded(h_fmt("0", "0000", "bbbb", "00110", "01"), [bind("b", "base")], [equals("d", 0), equals("off", 0)])
+        .encoded(h_fmt("0", "0001", "bbbb", "00110", "01"), [bind("b", "base")], [equals("d", 14), equals("off", 0)])
+
+// A SYS function with no operands.
+private sys0(word: string, func: u64) -> Desc[K48Cls] = desc([], word, r_fmt(func, "0000", "0000", "0000", 27), [])
+
+private shape(op: KOp) -> Desc[K48Cls] = op match
+    KAluR(o) -> alu_shape(o)
+    KUnaryR(o) -> unary_shape(o)
+    KBtst ->
+        // The 16-bit form keeps the word in the d field and the bit number in s.
+        desc([use("s", KGpr), use("t", KGpr)], "BTST {s}, {t}", r_fmt(28, "tttt", "ssss", "0000", 0), [bind("s", "s"), bind("t", "t")])
+            .encoded(h_fmt("0", "tttt", "ssss", "11100", "01"), [bind("s", "s"), bind("t", "t")])
+    KAluI(o, _) -> imm_shape(o)
+    KCmpi(_) ->
+        desc([use("s", KGpr), imm("imm", SIMM_LO, SIMM_HI)], "CMPI {s}, {imm}", i_fmt("ssss", "0000", 7), [bind("s", "s"), bind("i", "imm")])
+            .encoded(h_fmt("j", "iiii", "ssss", "0110k", "01"), with_binds(imm6("imm"), [bind("s", "s")]).view(), [within("imm", -32, 31)])
+    KShi(k, _) -> shift_shape(k)
+    KBitf(o, _, _) -> bf_shape(o)
+    KLui(_) -> desc([def("d", KGpr), imm("imm", 0, 2097151)], "LUI {d}, {imm:HEX}", rep("i", 21) + "dddd" + "01001" + "11", [bind("d", "d"), bind("i", "imm")])
+    KAddpc(_) -> desc([def("d", KGpr), imm("imm", -1048576, 1048575)], "ADDPC {d}, {imm}", rep("i", 21) + "dddd" + "01010" + "11", [bind("d", "d"), bind("i", "imm")])
+    KLink(_) -> desc([usedef("d", KFrame), imm("size", SIMM_LO, SIMM_HI)], "LINK {d}, {size}", i_fmt("0000", "dddd", 11), [bind("d", "d"), bind("i", "size")])
+    KUnlk ->
+        desc([usedef("d", KFrame)], "UNLK {d}", r_fmt(18, "0000", "0000", "dddd", 27), [bind("d", "d")])
+            .encoded(h_fmt("0", "0010", "dddd", "00110", "01"), [bind("d", "d")])
+    KLoad(w, _) -> load_shape(w, false)
+    KLoadPc(w, _) -> load_shape(w, true)
+    KStore(w, _) -> store_shape(w, false)
+    KStorePc(w, _) -> store_shape(w, true)
+    KLoadX(w) -> load_x_shape(w, false)
+    KLoadXPc(w) -> load_x_shape(w, true)
+    KLoadA(w, m) -> load_a_shape(w, m)
+    KStoreA(w, m) -> store_a_shape(w, m)
+    KMovem(load, wb, _) -> movem_shape(load, wb, false)
+    KMovemPc(load, _) -> movem_shape(load, false, true)
+    KBcc(c) -> bcc_shape(c)
+    KDbnz ->
+        // The 16-bit form counts back 2 to 128 bytes, its field `~(off / 2)`.
+        desc([usedef("d", KNz), label("t", OFF21_LO, OFF21_HI, 2)], "DBNZ {d}, {t}", b_fmt("dddd", 24), [bind("d", "d"), bind("o", "t")])
+            .encoded(h_fmt("j", "iiii", "dddd", "1011k", "01"), with_binds(imm6("t", 0, true), [bind("d", "d")]).view(), [within("t", -128, -2, 2)])
+    KJal ->
+        desc([def("d", KGpr), label("t", OFF21_LO, OFF21_HI, 2)], "JAL {d}, {t}", b_fmt("dddd", 25), [bind("d", "d"), bind("o", "t")])
+            .encoded(h_fmt("j", "iiii", "mmmm", "01kkk", "10"), j_short().view(), [equals("d", 0), within("t", -4096, 4094, 2)])
+    KJalr(_) -> jalr_shape(false)
+    KJalrPc(_) -> jalr_shape(true)
+    KCase(_) -> desc([use("s", KGpr), imm("bound", 0, 65535)], "CASE {s}, {bound}", i_fmt("ssss", "0000", 29), [bind("s", "s"), bind("i", "bound")])
+    KSyscall(_) ->
+        // Every number has a 16-bit form, its fields where the 32-bit one keeps them: bits 8:0 in 15:7,
+        // bits 11:9 in op5's low three.
+        desc([imm[K48Cls]("n", 0, 4095)], "SYSCALL #{n}", "0000000000000" + rep("n", 12) + "11011" + "11", [bind("n", "n")])
+            .encoded(rep("n", 9) + "11kkk10", [bind_part("n", "n", 0), bind_part("k", "n", 9)])
+            .alias([holds("n", 0)], "SYSCALL")
+    KBreak -> sys0("BREAK", 1)
+    KEret -> sys0("ERET", 2)
+    KWait -> sys0("WAIT", 3)
+    KMfsr(r) -> desc([def("d", KGpr)], s"MFSR {d}, ${sys_reg_word(r)}", r_fmt(4, bin(sys_reg_num(r), 4), "0000", "dddd", 27), [bind("d", "d")])
+    KMtsr(r) -> desc([use("s", KGpr)], s"MTSR ${sys_reg_word(r)}, {s}", r_fmt(5, bin(sys_reg_num(r), 4), "ssss", "0000", 27), [bind("s", "s")])
+    KXsr(r) -> desc([usedef("d", KGpr)], s"XSR {d}, ${sys_reg_word(r)}", r_fmt(6, bin(sys_reg_num(r), 4), "0000", "dddd", 27), [bind("d", "d")])
+    KTlbp -> sys0("TLBP", 7)
+    KTlbwi -> sys0("TLBWI", 8)
+    KTlbwr -> sys0("TLBWR", 9)
+    KSwap -> desc([usedef("d", KGpr), use("base", KNz)], "SWAP {d}, [{base}]", r_fmt(16, "0000", "ssss", "dddd", 27), [bind("d", "d"), bind("s", "base")])
+    KSwapPc -> desc([usedef("d", KGpr)], "SWAP {d}, [pc]", r_fmt(16, "0000", "0000", "dddd", 27), [bind("d", "d")])
+    KCas ->
+        desc([usedef("d", KNz), use("t", KGpr), use("base", KNz)], "CAS {d}, {t}, [{base}]", r_fmt(17, "tttt", "ssss", "dddd", 27),
+            [bind("d", "d"), bind("t", "t"), bind("s", "base")])
+    KCasPc -> desc([usedef("d", KNz), use("t", KGpr)], "CAS {d}, {t}, [pc]", r_fmt(17, "tttt", "0000", "dddd", 27), [bind("d", "d"), bind("t", "t")])
+    KCop(_) -> desc([imm[K48Cls]("bits", 0, 33554431)], "COP {bits:HEX}", rep("c", 25) + "11100" + "11", [bind("c", "bits")])
+    KLoadF(w, _, _) -> syntax_desc([def("d", KGpr), slot[K48Cls]("s"), imm("off", 0, FRAME_HI)], s"${load_word(w)} {d}, [{s} + {off}]")
+    KStoreF(w, _, _) -> syntax_desc([use("v", KGpr), slot[K48Cls]("s"), imm("off", 0, FRAME_HI)], s"${store_word(w)} {v}, [{s} + {off}]")
+    KAddrF(_, _) -> syntax_desc([def("d", KGpr), slot[K48Cls]("s"), imm("imm", 0, FRAME_HI)], "ADDI {d}, {s}, {imm}")
+    KJalS(_, _) -> syntax_desc([def("d", KGpr), sym[K48Cls]("sym"), addend()], "JAL {d}, {sym}+{add}")
+    KLuiS(_, _) -> syntax_desc([def("d", KGpr), sym[K48Cls]("sym"), addend()], "LUI {d}, %hi({sym}+{add})")
+    KOriLoS(_, _) -> syntax_desc([def("d", KGpr), use("s", KGpr), sym[K48Cls]("sym"), addend()], "ORI {d}, {s}, %lo({sym}+{add})")
+    KAddpcS(_, _) -> syntax_desc([def("d", KGpr), sym[K48Cls]("sym"), addend()], "ADDPC {d}, %pchi({sym}+{add})")
+    KAddiPcLoS(_, _) -> syntax_desc([def("d", KGpr), use("s", KGpr), sym[K48Cls]("sym"), addend()], "ADDI {d}, {s}, %pclo({sym}+{add})")
+    KLoadPcS(w, _, _) -> syntax_desc([def("d", KGpr), sym[K48Cls]("sym"), addend()], s"${load_word(w)} {d}, [{sym}+{add}]")
+    KStorePcS(w, _, _) -> syntax_desc([use("v", KGpr), sym[K48Cls]("sym"), addend()], s"${store_word(w)} {v}, [{sym}+{add}]")
+end shape
+
+// A symbol twin's addend: what a `.k48o` relocation holds, a signed 32-bit number.
+private addend() -> OperandDesc[K48Cls] = imm("add", -2147483648, 2147483647)
+
+// The form symbol twin `op` is written as (D1493), or `op` itself.
+private written_as(op: KOp) -> KOp = op match
+    KJalS(_, _) -> KJal
+    KLuiS(_, _) -> KLui(0)
+    KOriLoS(_, _) -> KAluI(IOri, 0)
+    KAddpcS(_, _) -> KAddpc(0)
+    KAddiPcLoS(_, _) -> KAluI(IAddi, 0)
+    KLoadPcS(w, _, _) -> KLoadPc(w, 0)
+    KStorePcS(w, _, _) -> KStorePc(w, 0)
+    _ -> op
+
+// The farthest into a frame object a twin's offset reaches.
+val FRAME_HI: i64 = 2147483647
+
+// -- effects ---------------------------------------------------------------------------------------------
+
+// Which flags `op` sets and reads (`isa79/docs/isa.md`): all four from an add, a subtract, a compare, a
+// shift or a rotate; N and Z from a logical operation, a multiply, an extension, a bit field and every
+// load; Z alone from a bit operation and CAS; DIV's V besides. ADDC and SUBC read C and Z, Z being
+// sticky; a branch reads what its condition tests. ERET, and a write to STATUS, change them past saying.
+private flags(op: KOp, d: Desc[K48Cls]) -> Desc[K48Cls] = op match
+    KAluR(o) -> o match
+        OAdd | OSub | OSll | OSrl | OSra | ORol | ORor -> d.sets(NZCV)
+        OAddc | OSubc -> d.sets(NZCV).reads("nzcv.c").reads("nzcv.z")
+        ODiv -> nz(d).sets("nzcv.v")
+        OBset | OBclr | OBchg -> d.sets("nzcv.z")
+        _ -> nz(d)
+    KUnaryR(_) -> nz(d)
+    KBtst -> d.sets("nzcv.z")
+    KAluI(o, _) -> if o == IAddi then d.sets(NZCV) else nz(d)
+    KCmpi(_) -> d.sets(NZCV)
+    KShi(_, _) -> d.sets(NZCV)
+    KBitf(_, _, _) -> nz(d)
+    KLoad(_, _) | KLoadPc(_, _) | KLoadX(_) | KLoadXPc(_) | KLoadA(_, _) | KLoadF(_, _, _) -> nz(d)
+    // `ADDI`'s carry and overflow come of the stack pointer, which the twin does not name.
+    KAddrF(_, _) -> d.clobbers(NZCV)
+    KBcc(c) -> cond_reads(c, d)
+    KCas | KCasPc -> d.sets("nzcv.z")
+    KEret -> d.clobbers(NZCV)
+    KMtsr(r) -> if r == RStatus then d.clobbers(NZCV) else d
+    KXsr(r) -> if r == RStatus then d.clobbers(NZCV) else d
+    _ -> d
+
+private nz(d: Desc[K48Cls]) -> Desc[K48Cls] = d.sets("nzcv.n").sets("nzcv.z")
+
+// The flags condition `c` tests.
+private cond_reads(c: KCond, d: Desc[K48Cls]) -> Desc[K48Cls] = c match
+    CBra | CBrn -> d
+    CBhi | CBls -> d.reads("nzcv.c").reads("nzcv.z")
+    CBhs | CBlo -> d.reads("nzcv.c")
+    CBne | CBeq -> d.reads("nzcv.z")
+    CBvc | CBvs -> d.reads("nzcv.v")
+    CBpl | CBmi -> d.reads("nzcv.n")
+    CBge | CBlt -> d.reads("nzcv.n").reads("nzcv.v")
+    CBgt | CBle -> d.reads("nzcv.z").reads("nzcv.n").reads("nzcv.v")

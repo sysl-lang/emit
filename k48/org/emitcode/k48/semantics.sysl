@@ -1,0 +1,351 @@
+module org.emitcode.k48
+
+import org.emitcode.backend.{Sem, SV, new_sem, BaSlot}
+import org.emitcode.ir.{DvDivS, DvDivU, DvRemS, DvRemU, CtClz, CcEq, CcNe, CcSlt, CcUlt, CcUle}
+
+// What each 48K form does, in the shared vocabulary (`docs/backends.md § Semantics`, D930–D937), from
+// `isa79/docs/isa.md`: every register 32 bits, the flags as the units of `nzcv` (D991, D1056), an
+// address 32 bits (D1053), and the instruction's own address and the next one's where pc is read (D1055).
+// What moves the stack pointer, r15, which the frame pass and the model own, and what traps or changes
+// the machine's mode, is handed to the model, as A64's frame and calls are.
+
+// The bit operations' and shifts' count: the low five bits of `b`.
+private count5(s: Sem, b: SV) -> SV = s.band(b, s.k(31, 32))
+
+// N and Z from result `r`.
+private set_nz(s: Sem, r: SV)
+    s.set_state("nzcv.n", s.extract(r, 31, 1))
+    s.set_state("nzcv.z", s.cmp(CcEq, r, s.k(0, 32)))
+
+private set_cv(s: Sem, c: SV, v: SV)
+    s.set_state("nzcv.c", c)
+    s.set_state("nzcv.v", v)
+
+// The sign bit of `x`.
+private sign(s: Sem, x: SV) -> SV = s.extract(x, 31, 1)
+
+// `a + b + cin` with all four flags: C the carry out of bit 31, V signed overflow. With `sticky`, Z is
+// cleared by a nonzero result and kept otherwise (ADDC).
+private add_flags(s: Sem, a: SV, b: SV, cin: SV, sticky: bool) -> SV
+    val wide = s.add(s.add(s.zext(a, 33), s.zext(b, 33)), s.zext(cin, 33))
+    val r = s.trunc(wide, 32)
+
+    flags_of(s, r, s.extract(wide, 32, 1), sign(s, s.band(s.bxor(a, r), s.bxor(b, r))), sticky)
+    r
+
+// `a − b − bin` with all four flags: C the borrow, set when a < b + bin unsigned, V signed overflow.
+private sub_flags(s: Sem, a: SV, b: SV, bin: SV, sticky: bool) -> SV
+    val r = s.sub(s.sub(a, b), s.zext(bin, 32))
+    val borrow = s.cmp(CcUlt, s.zext(a, 33), s.add(s.zext(b, 33), s.zext(bin, 33)))
+
+    flags_of(s, r, borrow, sign(s, s.band(s.bxor(a, b), s.bxor(a, r))), sticky)
+    r
+
+private flags_of(s: Sem, r: SV, c: SV, v: SV, sticky: bool)
+    val zero = s.cmp(CcEq, r, s.k(0, 32))
+
+    s.set_state("nzcv.n", s.extract(r, 31, 1))
+    s.set_state("nzcv.z", if sticky then s.band(s.state("nzcv.z", 1), zero) else zero)
+    set_cv(s, c, v)
+
+// A shift or rotate of `a` by `b`'s low five bits, with its flags: C the last bit out, 0 for a count of
+// 0 (for a rotate, the result's bit 0 left or bit 31 right); V cleared.
+private shift_flags(s: Sem, kind: KShift, a: SV, b: SV, right_rotate: bool) -> SV
+    val n = count5(s, b)
+    val zero = s.cmp(CcEq, n, s.k(0, 32))
+    val (r, c) = kind match
+        HSlli -> (s.shl(a, n), s.extract(s.shl(s.zext(a, 64), s.zext(n, 64)), 32, 1))
+        HSrli -> (s.lshr(a, n), s.extract(s.lshr(s.concat(a, s.k(0, 1)), s.zext(n, 33)), 0, 1))
+        HSrai -> (s.ashr(a, n), s.extract(s.lshr(s.concat(a, s.k(0, 1)), s.zext(n, 33)), 0, 1))
+        HRoli ->
+            val rot = if right_rotate then s.rotr(a, n) else s.rotl(a, n)
+
+            (rot, s.select(zero, s.k(0, 1), s.extract(rot, if right_rotate then 31 else 0, 1)))
+
+    set_nz(s, r)
+    set_cv(s, c, s.k(0, 1))
+    r
+
+// `a` with bit `b` (its low five bits) set, cleared or flipped, and Z from the bit's old value.
+private bit_op(s: Sem, a: SV, b: SV) -> (SV, SV)
+    val bit = s.shl(s.k(1, 32), count5(s, b))
+
+    s.set_state("nzcv.z", s.cmp(CcEq, s.band(a, bit), s.k(0, 32)))
+    (bit, a)
+
+// The low half of a product, or the high half signed or unsigned.
+private mul_high(s: Sem, a: SV, b: SV, signed: bool) -> SV
+    val wa = if signed then s.sext(a, 64) else s.zext(a, 64)
+    val wb = if signed then s.sext(b, 64) else s.zext(b, 64)
+
+    s.extract(s.mul(wa, wb), 32, 32)
+
+private alu(s: Sem, op: KAlu, a: SV, b: SV) -> SV
+    val zero = s.k(0, 1)
+
+    op match
+        OAdd -> add_flags(s, a, b, zero, false)
+        OAddc -> add_flags(s, a, b, s.state("nzcv.c", 1), true)
+        OSub -> sub_flags(s, a, b, zero, false)
+        OSubc -> sub_flags(s, a, b, s.state("nzcv.c", 1), true)
+        OSll -> shift_flags(s, HSlli, a, b, false)
+        OSrl -> shift_flags(s, HSrli, a, b, false)
+        OSra -> shift_flags(s, HSrai, a, b, false)
+        ORol -> shift_flags(s, HRoli, a, b, false)
+        ORor -> shift_flags(s, HRoli, a, b, true)
+        OBset | OBclr | OBchg ->
+            val (bit, w) = bit_op(s, a, b)
+
+            if op == OBset then s.bor(w, bit) elif op == OBclr then s.band(w, s.bnot(bit)) else s.bxor(w, bit)
+        _ ->
+            val r = op match
+                OAnd -> s.band(a, b)
+                OOr -> s.bor(a, b)
+                OXor -> s.bxor(a, b)
+                OSlt -> s.zext(s.cmp(CcSlt, a, b), 32)
+                OSltu -> s.zext(s.cmp(CcUlt, a, b), 32)
+                OMul -> s.mul(a, b)
+                OMulh -> mul_high(s, a, b, true)
+                OMulhu -> mul_high(s, a, b, false)
+                _ -> divide(s, op, a, b)
+
+            set_nz(s, r)
+            r
+end alu
+
+// DIV, DIVU, REM and REMU: a divisor of 0 raises *divide by zero* before anything is written; DIV of
+// 0x8000_0000 by −1 answers 0x8000_0000 and sets V, and REM of them answers 0.
+private divide(s: Sem, op: KAlu, a: SV, b: SV) -> SV
+    s.need(s.cmp(CcNe, b, s.k(0, 32)), "divide by zero")
+
+    val ov = s.band(s.cmp(CcEq, a, s.k(0x80000000, 32)), s.cmp(CcEq, b, s.k(0xffffffff, 32)))
+    val safe = s.select(ov, s.k(1, 32), b)
+
+    op match
+        ODiv ->
+            s.set_state("nzcv.v", ov)
+            s.div(DvDivS, a, safe)
+        ODivu -> s.div(DvDivU, a, b)
+        ORem -> s.div(DvRemS, a, safe)
+        _ -> s.div(DvRemU, a, b)
+
+private unary(s: Sem, op: KUnary, a: SV) -> SV = op match
+    UClz -> s.count(CtClz, a)
+    USextb -> s.sext(s.trunc(a, 8), 32)
+    USexth -> s.sext(s.trunc(a, 16), 32)
+    UZextb -> s.zext(s.trunc(a, 8), 32)
+    UZexth -> s.zext(s.trunc(a, 16), 32)
+
+// A load of `w` at `addr` into `d`: checked for alignment, extended, and N and Z from the value.
+private load_into(s: Sem, w: KLoadW, addr: SV) -> SV
+    aligned(s, addr, load_size(w))
+
+    val v = s.load(addr, 8 * load_size(w))
+    val x = w match
+        LLb | LLh -> s.sext(v, 32)
+        LLbu | LLhu -> s.zext(v, 32)
+        LLw -> v
+
+    set_nz(s, x)
+    x
+
+// A halfword address must be even and a word address a multiple of 4.
+private aligned(s: Sem, addr: SV, size: u32)
+    if size > 1 then s.need(s.cmp(CcEq, s.band(addr, s.k(u128(size - 1), 32)), s.k(0, 32)), "misaligned")
+
+private store_from(s: Sem, w: KStoreW, addr: SV, v: SV)
+    aligned(s, addr, store_size(w))
+    s.store(addr, if store_size(w) == 4 then v else s.trunc(v, 8 * store_size(w)))
+
+// `base + off`, or `pc + off`.
+private address(s: Sem, pc: bool, off: string) -> SV = s.add(if pc then s.pc(32) else s.r("base", 32), s.r(off, 32))
+
+// The index of an indexed load, scaled by the access size.
+private index(s: Sem, w: KLoadW) -> SV = s.mul(s.r("index", 32), s.k(u128(load_size(w)), 32))
+
+// The address an auto-modify access uses and the base afterwards.
+private auto_addr(s: Sem, m: KAuto, size: u32) -> (SV, SV)
+    val b = s.r("base", 32)
+    val k = s.k(u128(size), 32)
+
+    if m == APost then (b, s.add(b, k)) else (s.sub(b, k), s.sub(b, k))
+
+// Whether condition `c` holds of the flags.
+private cond(s: Sem, c: KCond) -> SV
+    val f = (u: string) -> s.state("nzcv." + u, 1)
+    val inv = (x: SV) -> s.bxor(x, s.k(1, 1))
+
+    c match
+        CBra -> s.k(1, 1)
+        CBrn -> s.k(0, 1)
+        CBhi -> s.band(inv(f("c")), inv(f("z")))
+        CBls -> s.bor(f("c"), f("z"))
+        CBhs -> inv(f("c"))
+        CBlo -> f("c")
+        CBne -> inv(f("z"))
+        CBeq -> f("z")
+        CBvc -> inv(f("v"))
+        CBvs -> f("v")
+        CBpl -> inv(f("n"))
+        CBmi -> f("n")
+        CBge -> s.cmp(CcEq, f("n"), f("v"))
+        CBlt -> s.cmp(CcNe, f("n"), f("v"))
+        CBgt -> s.band(inv(f("z")), s.cmp(CcEq, f("n"), f("v")))
+        CBle -> s.bor(f("z"), s.cmp(CcNe, f("n"), f("v")))
+end cond
+
+// The jump of JALR: the target is checked before rd is written, and rd takes the next address.
+private jalr(s: Sem, pc: bool)
+    val target = address(s, pc, "off")
+
+    s.need(s.cmp(CcEq, s.band(target, s.k(1, 32)), s.k(0, 32)), "misaligned")
+    s.set("d", s.next(32))
+    s.jump(target)
+
+// `op d, s, b` with its flags.
+private alu_imm(s: Sem, op: KImm, b: SV)
+    val a = s.r("s", 32)
+    val r = op match
+        IAddi -> add_flags(s, a, b, s.k(0, 1), false)
+        _ ->
+            val x = op match
+                ISlti -> s.zext(s.cmp(CcSlt, a, b), 32)
+                ISltiu -> s.zext(s.cmp(CcUlt, a, b), 32)
+                IAndi -> s.band(a, b)
+                IOri -> s.bor(a, b)
+                _ -> s.bxor(a, b)
+
+            set_nz(s, x)
+            x
+
+    s.set("d", r)
+
+// The address symbol `sym` plus `add` is.
+private at_sym(s: Sem) -> SV = s.sym("sym", s.r("add", 32))
+
+// Bits 10:0 of `x`, and `x` with them clear.
+private low11(s: Sem, x: SV) -> SV = s.band(x, s.k(0x7ff, 32))
+
+private high21(s: Sem, x: SV) -> SV = s.band(x, s.k(0xfffff800, 32))
+
+k48_semantics(op: KOp) -> Sem
+    val s = new_sem()
+
+    op match
+        KAluR(o) -> s.set("d", alu(s, o, s.r("s", 32), s.r("t", 32)))
+        KUnaryR(o) ->
+            val r = unary(s, o, s.r("s", 32))
+
+            set_nz(s, r)
+            s.set("d", r)
+        KBtst ->
+            bit_op(s, s.r("s", 32), s.r("t", 32))
+            ()
+        KAluI(o, _) -> alu_imm(s, o, s.r("imm", 32))
+        KCmpi(_) ->
+            sub_flags(s, s.r("s", 32), s.r("imm", 32), s.k(0, 1), false)
+            ()
+        KShi(k, _) -> s.set("d", shift_flags(s, k, s.r("s", 32), s.r("amount", 32), false))
+        KBitf(o, _, _) ->
+            val a = s.r("s", 32)
+            val pos = s.r("pos", 32)
+            val width = s.r("width", 32)
+            val r = o match
+                BIns ->
+                    val m = s.shl(s.lshr(s.k(0xffffffff, 32), s.sub(s.k(32, 32), width)), pos)
+
+                    s.bor(s.band(s.r("d", 32), s.bnot(m)), s.band(s.shl(a, pos), m))
+                _ ->
+                    val up = s.shl(a, s.sub(s.k(32, 32), s.add(pos, width)))
+                    val down = s.sub(s.k(32, 32), width)
+
+                    if o == BExts then s.ashr(up, down) else s.lshr(up, down)
+
+            set_nz(s, r)
+            s.set("d", r)
+        KLui(_) -> s.set("d", s.shl(s.r("imm", 32), s.k(11, 32)))
+        KAddpc(_) -> s.set("d", s.add(s.pc(32), s.shl(s.r("imm", 32), s.k(11, 32))))
+        KLink(_) -> s.model("LINK pushes onto r15, the stack the frame pass and the model own")
+        KUnlk -> s.model("UNLK pops from r15, the stack the frame pass and the model own")
+        KLoad(w, _) -> s.set("d", load_into(s, w, address(s, false, "off")))
+        KLoadPc(w, _) -> s.set("d", load_into(s, w, address(s, true, "off")))
+        KStore(w, _) -> store_from(s, w, address(s, false, "off"), s.r("v", 32))
+        KStorePc(w, _) -> store_from(s, w, address(s, true, "off"), s.r("v", 32))
+        KLoadX(w) -> s.set("d", load_into(s, w, s.add(s.r("base", 32), index(s, w))))
+        KLoadXPc(w) -> s.set("d", load_into(s, w, s.add(s.pc(32), index(s, w))))
+        KLoadA(w, m) ->
+            val (addr, after) = auto_addr(s, m, load_size(w))
+            val v = load_into(s, w, addr)
+
+            // A load into its own base keeps the loaded value: the base is written first.
+            s.set("base", after)
+            s.set("d", v)
+        KStoreA(w, m) ->
+            // The value stored is read before the base moves, so a store of its own base stores the old.
+            val v = s.r("v", 32)
+            val (addr, after) = auto_addr(s, m, store_size(w))
+
+            store_from(s, w, addr, v)
+            s.set("base", after)
+        KMovem(_, _, _) | KMovemPc(_, _) -> s.model("MOVEM moves the registers its list names, which the model walks")
+        KBcc(c) -> s.branch_if(cond(s, c), "t")
+        KDbnz ->
+            val n = s.sub(s.r("d", 32), s.k(1, 32))
+
+            s.set("d", n)
+            s.branch_if(s.cmp(CcNe, n, s.k(0, 32)), "t")
+        KJal ->
+            s.set("d", s.next(32))
+            s.branch("t")
+        KJalr(_) -> jalr(s, false)
+        KJalrPc(_) -> jalr(s, true)
+        KCase(_) -> s.model("CASE reads its table only for a selector in range, which the model does")
+        KSyscall(_) -> s.model("SYSCALL raises the system call exception")
+        KBreak -> s.model("BREAK raises the breakpoint exception")
+        KEret -> s.model("ERET returns from an exception, restoring the mode and the flags")
+        KWait -> s.model("WAIT stops until an interrupt")
+        KMfsr(_) | KMtsr(_) | KXsr(_) -> s.model("the system registers are the model's")
+        KTlbp | KTlbwi | KTlbwr -> s.model("the TLB is the model's")
+        KSwap | KSwapPc ->
+            val addr = if op == KSwapPc then s.pc(32) else s.r("base", 32)
+
+            aligned(s, addr, 4)
+
+            val old = s.load(addr, 32, true)
+
+            s.store(addr, s.r("d", 32), true)
+            s.set("d", old)
+        KCas | KCasPc ->
+            val addr = if op == KCasPc then s.pc(32) else s.r("base", 32)
+
+            aligned(s, addr, 4)
+
+            val old = s.load(addr, 32, true)
+            val eq = s.cmp(CcEq, old, s.r("d", 32))
+
+            // The word is written either way, the old value back where the compare fails: the 48K
+            // translates CAS as a write before it reads.
+            s.store(addr, s.select(eq, s.r("t", 32), old), true)
+            s.set_state("nzcv.z", eq)
+            s.set("d", old)
+        KCop(_) -> s.model("COP raises the coprocessor exception")
+        // The twins: the stack forms' work `off` bytes into the slot.
+        KLoadF(w, _, _) -> s.set("d", load_into(s, w, s.frame(BaSlot("s"), s.r("off", 32))))
+        KStoreF(w, _, _) -> store_from(s, w, s.frame(BaSlot("s"), s.r("off", 32)), s.r("v", 32))
+        KAddrF(_, _) -> s.set("d", s.frame(BaSlot("s"), s.r("imm", 32)))
+        // The symbol twins: their final forms' work at the symbol's address, or at its distance from pc.
+        KJalS(_, _) ->
+            s.set("d", s.next(32))
+            s.jump(at_sym(s))
+        KLuiS(_, _) -> s.set("d", high21(s, at_sym(s)))
+        KOriLoS(_, _) -> alu_imm(s, IOri, low11(s, at_sym(s)))
+        KAddpcS(_, _) ->
+            val pc = s.pc(32)
+
+            s.set("d", s.add(pc, high21(s, s.sub(at_sym(s), pc))))
+        KAddiPcLoS(_, _) -> alu_imm(s, IAddi, low11(s, s.sub(at_sym(s), s.pc(32))))
+        KLoadPcS(w, _, _) -> s.set("d", load_into(s, w, at_sym(s)))
+        KStorePcS(w, _, _) -> store_from(s, w, at_sym(s), s.r("v", 32))
+
+    s
+end k48_semantics

@@ -1,0 +1,324 @@
+module org.emitcode.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import org.emitcode.ir.parse_module
+import org.emitcode.opt.{OptLevel, O0, O1}
+
+// Carry chains (`docs/aarch64.md § Carry chains`, D2536–D2539): what each wide operation is selected as,
+// where the carry cannot stay in the flags, and that both run as the IR does.
+
+// The instructions of `@main` before allocation, on one line, without their classes and its arguments.
+private code_at(params: string, result: string, body: string, l: OptLevel) -> string
+    val m = parse_module(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n", 64).unwrap()
+    var out: Buf[string] = buf()
+
+    for line in print_mir(compile_with(m, Checks(true, None, l)).unwrap()).split("\n")
+        if line.starts_with("    ") && !line.contains(" = arg ") then out.push(replace_all(replace_all(line[4..<line.len], ":gpr32", ""), ":gpr64", ""))
+
+    out.join("; ")
+
+private code(params: string, result: string, body: string) -> string = code_at(params, result, body, O1)
+
+private count(text: string, what: string) -> usize = text.split(what).len - 1
+
+private val PAIR: string = "%a: i128, %b: i128"
+
+// Four 64-bit values, each of the ones that make a carry, a borrow or a tie.
+private fours() -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+    val vs: [4]u64 = [0, 1, 0x8000000000000000, ~u64(0)]
+
+    for a in vs
+        for b in vs
+            for c in vs
+                for d in vs
+                    var row: Buf[u64] = buf()
+
+                    row.push(a)
+                    row.push(b)
+                    row.push(c)
+                    row.push(d)
+                    out.push(row)
+
+    out
+
+// A `@main` of four i64: `%x` and `%y` of `n` bits, whose limbs are `%a` and `%b`, and `%c` and `%d`, in turn, then `lines`.
+private limbs(n: u32, result: string, lines: string) -> string
+    var b = ""
+
+    for (v, p, q) in [("x", "a", "b"), ("y", "c", "d")]
+        b = b + s"%${v}0 = ext.u i512, %${p}\n"
+
+        for k in 1..<8
+            val at = if k % 2 == 1 then q else p
+
+            b = b + s"%${v}e${k} = ext.u i512, %${at}\n%${v}s${k} = shl.mod %${v}e${k}, i512 ${k * 64}\n%${v}${k} = or %${v}${k - 1}, %${v}s${k}\n"
+
+        b = b + s"%${v} = trunc.wrap i${n}, %${v}7\n"
+
+    func_text("%a: i64, %b: i64, %c: i64, %d: i64", result, b + lines)
+end limbs
+
+// -- what is selected --------------------------------------------------------------------------------------
+
+@test
+carry_a_128_bit_add_and_subtract_are_two_instructions()
+    for l in [O0, O1]
+        for m in ["wrap", "poison.s", "poison.u", "poison.su"]
+            assert_eq(code_at(PAIR, "i128", s"%r = add.${m} %a, %b\nret %r", l), "%r = adds.x %a, %b; %r.1 = adc.x %a.1, %b.1; ret x0: %r, x1: %r.1")
+            assert_eq(code_at(PAIR, "i128", s"%r = sub.${m} %a, %b\nret %r", l), "%r = subs.x %a, %b; %r.1 = sbc.x %a.1, %b.1; ret x0: %r, x1: %r.1")
+
+@test
+carry_each_128_bit_order_is_three_instructions()
+    for (cc, exchanged, c) in [("slt", false, "lt"), ("sge", false, "ge"), ("ult", false, "lo"), ("uge", false, "hs"),
+            ("sgt", true, "lt"), ("sle", true, "ge"), ("ugt", true, "lo"), ("ule", true, "hs")]
+        val (x, y) = if exchanged then ("%b", "%a") else ("%a", "%b")
+
+        for l in [O0, O1]
+            assert_eq(code_at(PAIR, "i1", s"%r = cmp.${cc} %a, %b\nret %r", l), s"cmp.x ${x}, ${y}; cmpc.x ${x}.1, ${y}.1; %r = cset.w ${c}; ret w0: %r")
+
+@test
+carry_128_bit_equality_is_cmp_and_ccmp()
+    // The optimiser puts the operands of the `or` between them in its own order.
+    for (l, first, second) in [(O0, ".1", ""), (O1, "", ".1")]
+        for c in ["eq", "ne"]
+            assert_eq(code_at(PAIR, "i1", s"%r = cmp.${c} %a, %b\nret %r", l),
+                s"cmp.x %a${first}, %b${first}; ccmp.x %a${second}, %b${second}, 0, eq; %r = cset.w ${c}; ret w0: %r")
+
+// The flags a comparison leaves are what a branch and a select read.
+@test
+carry_a_wide_comparison_folds_into_a_branch_and_a_select()
+    for (cc, c, last) in [("slt", "lt", "cmpc.x"), ("uge", "hs", "cmpc.x"), ("eq", "eq", "ccmp.x"), ("ne", "ne", "ccmp.x")]
+        val br = code(PAIR, "i32", s"%r = cmp.${cc} %a, %b\nbr.if %r, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2")
+        val sel = code(PAIR + ", %x: i64, %y: i64", "i64", s"%r = cmp.${cc} %a, %b\n%s = select %r, %x, %y\nret %s")
+
+        assert(br.contains(last) && br.contains(s"b.${c} ^t, ^f"))
+        assert(sel.contains(last) && sel.contains(s"csel.x %x, %y, ${c}"))
+        assert(!br.contains("cset") && !sel.contains("cset"))
+
+// 256 and 512 bits are the same links, and leave no carry in a register.
+@test
+carry_longer_chains_are_one_instruction_a_limb()
+    for (n, inner) in [(192, 1), (256, 2), (512, 6)]
+        val at = (line: string) ->
+            code("%p: ptr, %q: ptr", "i32", s"%x = load i${n}, %p, align 16\n%y = load i${n}, %q, align 16\n${line}")
+        val add = at("%r = add.wrap %x, %y\nstore %r, %p, align 16\nret i32 0")
+        val sub = at("%r = sub.wrap %x, %y\nstore %r, %p, align 16\nret i32 0")
+        val lt = at("%r = cmp.slt %x, %y\n%s = ext.u i32, %r\nret %s")
+        val eq = at("%r = cmp.eq %x, %y\n%s = ext.u i32, %r\nret %s")
+
+        assert_eq(s"${n}: ${count(add, "adds.x")} ${count(add, "adcs.x")} ${count(add, "adc.x")} ${count(add, "cset")}", s"${n}: 1 ${inner} 1 0")
+        assert_eq(s"${n}: ${count(sub, "subs.x")} ${count(sub, "sbcs.x")} ${count(sub, "sbc.x")} ${count(sub, "cset")}", s"${n}: 1 ${inner} 1 0")
+        assert_eq(s"${n}: ${count(lt, "cmp.x")} ${count(lt, "cmpc.x")} ${count(lt, "sbcs")} ${count(lt, "cset")}", s"${n}: 1 ${inner + 1} 0 1")
+        assert_eq(s"${n}: ${count(eq, " cmp.x")} ${count(eq, "ccmp.x")} ${count(eq, "eor")} ${count(eq, "cset")}", s"${n}: 1 ${inner + 1} 0 1")
+
+// Eight registers are compared in a chain; nine are not.
+@test
+carry_an_equality_of_nine_limbs_is_an_or()
+    val got = code("%p: ptr, %q: ptr", "i1", "%x = load i576, %p, align 16\n%y = load i576, %q, align 16\n%r = cmp.eq %x, %y\nret %r")
+
+    assert_eq(count(got, "ccmp"), 0)
+    assert_eq(count(got, "eor.x"), 9)
+
+// A `ccmp` holds five bits; what is wider, or negative, is a register.
+@test
+carry_a_ccmp_s_immediate_is_five_bits()
+    // Without the optimiser, which may exchange the two.
+    val at = (hi: string) -> code_at("%a: i64, %b: i64", "i1", s"%x = xor %a, i64 5\n%y = xor %b, i64 ${hi}\n%o = or %x, %y\n%r = cmp.eq %o, i64 0\nret %r", O0)
+
+    assert(at("31").contains("cmp.x %a, 5; ccmp.x %b, 31, 0, eq; "))
+    assert_eq(count(at("31"), "mov"), 0)
+
+    for k in ["32", "-1"]
+        assert(at(k).contains("cmp.x %a, 5; ccmp.x %b, %"))
+        assert_eq(count(at(k), "mov"), 1)
+
+    // An `or` of no difference stays one.
+    val plain = code("%a: i64, %b: i64", "i1", "%o = or %a, %b\n%r = cmp.eq %o, i64 0\nret %r")
+
+    assert(plain.contains("orr.x %a, %b") && !plain.contains("ccmp"))
+
+// Overflow: the top link's own flags say it.
+@test
+carry_overflow_of_128_bits_is_read_from_the_top_link()
+    for (op, one, two, c) in [("add.flag.s", "adds.x", "adcs.x", "vs"), ("add.flag.u", "adds.x", "adcs.x", "hs"),
+            ("sub.flag.s", "subs.x", "sbcs.x", "vs"), ("sub.flag.u", "subs.x", "sbcs.x", "lo")]
+        assert_eq(code(PAIR, "(i128, i1)", s"%r, %o = ${op} %a, %b\nret %r, %o"),
+            s"%r = ${one} %a, %b; %r.1 = ${two} %a.1, %b.1; %o = cset.w ${c}; ret x0: %r, x1: %r.1, w2: %o")
+
+// -- where the carry comes from ----------------------------------------------------------------------------
+
+private val THREE: string = "%a: i64, %b: i64, %c: i64"
+
+// A carry in a register is set again: `cmp r, 1` for an add, `negs` for a subtraction.
+@test
+carry_from_a_register_is_put_back_in_the_flags()
+    assert_eq(code("%a: i64, %b: i64, %c: i1", "i64", "%r = add.carry.wrap %a, %b, %c\nret %r"), "cmp.w %c, 1; %r = adc.x %a, %b; ret x0: %r")
+
+    val sub = code("%a: i64, %b: i64, %c: i1", "i64", "%r = sub.borrow.wrap %a, %b, %c\nret %r")
+
+    assert(sub.contains(" = negs.w %c; %r = sbc.x %a, %b; "))
+
+    val less = code("%a: i64, %b: i64, %c: i1", "i1", "%r = cmp.borrow.slt %a, %b, %c\nret %r")
+
+    assert(less.contains(" = negs.w %c; cmpc.x %a, %b; %r = cset.w lt; "))
+
+// A comparison that waits is itself the borrow (`ult`) or the carry (`uge`); any other goes through a register.
+@test
+carry_from_a_comparison()
+    val at = (cc: string, op: string) -> code(THREE, "i64", s"%f = cmp.${cc} %a, %b\n%r = ${op} %c, %a, %f\nret %r")
+
+    assert_eq(at("ult", "sub.borrow.wrap"), "cmp.x %a, %b; %r = sbc.x %c, %a; ret x0: %r")
+    assert_eq(at("uge", "add.carry.wrap"), "cmp.x %a, %b; %r = adc.x %c, %a; ret x0: %r")
+
+    for (cc, op) in [("uge", "sub.borrow.wrap"), ("ult", "add.carry.wrap"), ("ugt", "add.carry.wrap"), ("slt", "sub.borrow.wrap")]
+        assert_eq(s"${cc} ${op} ${count(at(cc, op), "cset.w")}", s"${cc} ${op} 1")
+
+// The carry of the other kind has the opposite sense in C, so it is not read from there.
+@test
+carry_of_the_other_kind_goes_through_a_register()
+    for (from, op, set) in [("add.flag.u", "sub.borrow.wrap", "negs.w"), ("sub.flag.u", "add.carry.wrap", "cmp.w")]
+        val body = s"%d, %f = ${from} %a, %b\n%r = ${op} %c, %b, %f\nret %d, %r"
+        val got = code(THREE, "(i64, i64)", body)
+
+        assert(got.contains("cset.w") && got.contains(set))
+        agrees(func_text(THREE, "(i64, i64)", body), triples(64))
+
+    // Nor from the carry out of a link of the other kind.
+    for (one, two, op, set) in [("add.flag.u", "add.carry.flag.u", "sub.borrow.wrap", "negs.w"), ("sub.flag.u", "sub.borrow.flag.u", "add.carry.wrap", "cmp.w")]
+        val body = s"%d, %f = ${one} %a, %b\n%e, %g = ${two} %b, %c, %f\n%r = ${op} %c, %a, %g\nret %d, %e, %r"
+        val got = code(THREE, "(i64, i64, i64)", body)
+
+        assert_eq((count(got, "cset.w"), count(got, set)), (1, 1))
+        agrees(func_text(THREE, "(i64, i64, i64)", body), triples(64))
+
+// A signed overflow is no carry.
+@test
+carry_a_signed_overflow_is_not_the_carry()
+    for (from, op) in [("add.flag.s", "add.carry.wrap"), ("sub.flag.s", "sub.borrow.wrap")]
+        val body = s"%d, %f = ${from} %a, %b\n%r = ${op} %c, %b, %f\nret %d, %r"
+
+        assert(code(THREE, "(i64, i64)", body).contains("cset.w vs"))
+        agrees(func_text(THREE, "(i64, i64)", body), triples(64))
+
+// Read twice, the carry is in a register as well as in the flags.
+@test
+carry_read_twice_keeps_its_register()
+    val body = "%d, %f = add.flag.u %a, %b\n%r = add.carry.wrap %c, %b, %f\nret %d, %r, %f"
+    val got = code(THREE, "(i64, i64, i1)", body)
+
+    assert_eq(got, "%d = adds.x %a, %b; %f = cset.w hs; %r = adc.x %c, %b; ret x0: %d, x1: %r, w2: %f")
+    agrees(func_text(THREE, "(i64, i64, i1)", body), triples(64))
+
+    // By two links: the first leaves C as it was.
+    val both = "%d, %f = add.flag.u %a, %b\n%r = add.carry.wrap %c, %b, %f\n%s = add.carry.wrap %a, %c, %f\nret %d, %r, %s"
+
+    assert_eq(count(code(THREE, "(i64, i64, i64)", both), "cmp.w"), 0)
+    agrees(func_text(THREE, "(i64, i64, i64)", both), triples(64))
+
+// Another write of the flags between two links: the carry comes back from its register.
+@test
+carry_survives_another_write_of_the_flags()
+    for (one, two, set) in [("add.flag.u", "add.carry.wrap", "cmp.w"), ("sub.flag.u", "sub.borrow.wrap", "negs.w")]
+        val body = s"%d, %f = ${one} %a, %b\n%e = cmp.eq %b, %c\n%r = ${two} %c, %a, %f\nret %d, %r, %e, %e"
+
+        // The optimiser puts the comparison after the link, so only without it is there anything between.
+        assert_eq(count(code_at(THREE, "(i64, i64, i1, i1)", body, O0), set), 1)
+        assert_eq(count(code(THREE, "(i64, i64, i1, i1)", body), set), 0)
+        agrees(func_text(THREE, "(i64, i64, i1, i1)", body), triples(64))
+
+    // A flag the link would read from is overwritten by another carry.
+    val other = "%d, %f = add.flag.u %a, %b\n%e, %g = add.flag.u %b, %c\n%r = add.carry.wrap %c, %a, %f\n%s = add.carry.wrap %a, %a, %g\nret %d, %e, %r, %s"
+
+    agrees(func_text(THREE, "(i64, i64, i64, i64)", other), triples(64))
+
+// An operand that waited to be computed writes the flags before the carry is set, not after.
+@test
+carry_is_set_after_the_operands_are_made()
+    val body = "%d, %f = add.flag.u %a, %b\n%l = cmp.slt %a, %c\n%m = ext.u i64, %l\n%r = add.carry.wrap %c, %m, %f\nret %d, %r"
+
+    agrees(func_text(THREE, "(i64, i64)", body), triples(64))
+
+// A call writes the flags too.
+@test
+carry_survives_a_call()
+    val m = parse_module("emit 1\ndecl @g()\nfunc @main(%a: i64, %b: i64, %c: i64) -> (i64, i64) export {\n    %d, %f = add.flag.u %a, %b\n    call @g()\n" +
+        "    %h = add.carry.wrap %c, %c, %f\n    ret %d, %h\n}\n", 64).unwrap()
+    val got = print_mir(compile_with(m, Checks(true, None, O1)).unwrap())
+
+    assert(got.contains("cset.w hs") && got.contains("cmp.w") && got.contains("adc.x"))
+
+// A carry from another block is in a register.
+@test
+carry_from_another_block()
+    val body = "%d, %f = add.flag.u %a, %b\nbr.if %f, ^t, ^u\n^t:\n%r = add.carry.wrap %c, %b, %f\nret %r\n^u:\n%s = sub.borrow.wrap %c, %b, %f\nret %s"
+
+    agrees(func_text(THREE, "i64", body), triples(64))
+
+// 0 and 0 and a carry is the carry, at either width.
+@test
+carry_alone_is_a_cset()
+    for (ty, s) in [("i32", "w"), ("i64", "x")]
+        val params = s"%a: ${ty}, %b: ${ty}"
+        val body = s"%d, %f = add.flag.u %a, %b\n%r = add.carry.wrap ${ty} 0, ${ty} 0, %f\nret %d, %r"
+
+        assert_eq(code(params, s"(${ty}, ${ty})", body), s"%d = adds.${s} %a, %b; %r = cset.${s} hs; ret ${s}0: %d, ${s}1: %r")
+        agrees(func_text(params, s"(${ty}, ${ty})", body), pairs(if ty == "i32" then 32 else 64))
+
+        // From a register, it is that register, widened to 64 bits by an instruction of its own.
+        val held = s"%f = cmp.ult %a, %b\n%r = add.carry.wrap ${ty} 0, ${ty} 0, %f\nret %r"
+        val got = code(params, ty, held)
+
+        assert_eq(got, if ty == "i32" then "%0 = subs.w %a, %b; %f = cset.w lo; ret w0: %f" else "%0 = subs.x %a, %b; %f = cset.w lo; %r = copy %f; ret x0: %r")
+        agrees(func_text(params, ty, held), pairs(if ty == "i32" then 32 else 64))
+
+        // 0 − 0 − a borrow is not the borrow but its negation.
+        val less = s"%d, %f = sub.flag.u %a, %b\n%r = sub.borrow.wrap ${ty} 0, ${ty} 0, %f\nret %d, %r"
+
+        assert_eq(count(code(params, s"(${ty}, ${ty})", less), "cset"), 0)
+        agrees(func_text(params, s"(${ty}, ${ty})", less), pairs(if ty == "i32" then 32 else 64))
+
+// A 0 is the zero register, on either side of an add and the right of a subtraction.
+@test
+carry_of_a_zero_operand()
+    val at = (one: string, op: string, args: string) -> code(THREE, "(i64, i64)", s"%d, %f = ${one} %a, %b\n%r = ${op} ${args}, %f\nret %d, %r")
+
+    assert(at("add.flag.u", "add.carry.wrap", "%c, i64 0").contains("%r = adc.x %c, zr; "))
+    assert(at("add.flag.u", "add.carry.wrap", "i64 0, %c").contains("%r = adc.x %c, zr; "))
+    assert(at("sub.flag.u", "sub.borrow.wrap", "%c, i64 0").contains("%r = sbc.x %c, zr; "))
+    assert(at("sub.flag.u", "sub.borrow.wrap", "i64 0, %c").contains("%r = ngc.x %c; "))
+    assert(code(THREE, "i1", "%f = cmp.ult %a, %b\n%r = cmp.borrow.ult %c, i64 0, %f\nret %r").contains("cmpc.x %c, zr; "))
+
+// -- running -----------------------------------------------------------------------------------------------
+
+// The bottom, second and top limbs of `%r`, of `n` bits.
+private halves(n: u32) -> string =
+    s"%re = ext.u i512, %r\n%r0 = trunc.wrap i64, %re\n%t1 = shr.u.mod %re, i512 64\n%r1 = trunc.wrap i64, %t1\n" +
+        s"%t2 = shr.u.mod %re, i512 ${(n - 1) / 64 * 64}\n%r2 = trunc.wrap i64, %t2\n"
+
+@test(timeout: 600)
+carry_wide_arithmetic_runs_as_the_ir_does()
+    for n in [u32(65), 128, 256]
+        for op in ["add.wrap %x, %y", "sub.wrap %x, %y", "neg.wrap %x", "add.trap.s %x, %y", "sub.trap.u %x, %y", "neg.trap.s %x"]
+            agrees(limbs(n, "(i64, i64, i64)", s"%r = ${op}  #2:5\n${halves(n)}ret %r0, %r1, %r2"), fours())
+
+@test(timeout: 600)
+carry_wide_overflow_runs_as_the_ir_does()
+    for n in [u32(65), 128, 256]
+        for op in ["add.flag.s", "add.flag.u", "sub.flag.s", "sub.flag.u"]
+            agrees(limbs(n, "(i64, i64, i64, i1)", s"%r, %o = ${op} %x, %y\n${halves(n)}ret %r0, %r1, %r2, %o"), fours())
+
+@test(timeout: 600)
+carry_wide_comparisons_run_as_the_ir_does()
+    for n in [u32(100), 128, 192]
+        for cc in ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+            agrees(limbs(n, "(i1, i64)", s"%r = cmp.${cc} %x, %y\n%q = cmp.${cc} %y, %x\n%s = select %q, %a, %c\nret %r, %s"), fours())
+
+// Equality with a constant, whose limbs are immediates, zeros and neither.
+@test(timeout: 600)
+carry_equality_with_a_constant_runs_as_the_ir_does()
+    for k in ["0", "1", "18446744073709551616", "-1", "18446744073709551615", "590295810358705651712"]
+        for cc in ["eq", "ult", "sge"]
+            agrees(limbs(128, "i1", s"%r = cmp.${cc} %x, i128 ${k}\nret %r"), fours())

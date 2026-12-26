@@ -1,0 +1,530 @@
+module org.emitcode.opt
+@tests
+
+import org.emitcode.ir.*
+
+// Copy forwarding (`split.sysl`, `promote.sysl`, D790): a piece one copy writes from memory that nothing
+// writes before the piece's reads is read from that memory, and the copy goes; when it may not be, why
+// not; and every program run before and after.
+
+// The split of `text`'s last function.
+private pieces_of_text(text: string) -> string
+    val m = parsed(text)
+
+    split_text(m, subject(m))
+
+// `@main` copying slot `$m` (kept in memory: its address is read as an integer) into `$s`, running
+// `between`, copying `$s` into `$d` (kept the same way), and returning `$d`'s first field less its
+// second. `$m` holds `%a` and 9.
+private through(between: string) -> string = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 8 align 4\n    slot $s : 8 align 4\n" +
+    "    slot $d : 8 align 4\n\n    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    %m4 = ptr.add %mp, i64 4\n" +
+    "    store %a, %mp, align 4\n    store i32 9, %m4, align 4\n    %p = addr $s\n    copy %p, %mp, i64 8, align 4\n" + between +
+    "    copy %dp, %p, i64 8, align 4\n    %x = load i32, %dp, align 4\n    %d4 = ptr.add %dp, i64 4\n    %y = load i32, %d4, align 4\n" +
+    "    %r = sub.wrap %x, %y\n    ret %r\n}\n"
+
+// What `through(between)` becomes when `$s` is forwarded: `between` as it was, then one copy from `$m`.
+private forwarded_through(between: string) -> string = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 8 align 4\n    slot $d : 8 align 4\n\n" +
+    "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    %m4 = ptr.add %mp, i64 4\n    store %a, %mp, align 4\n" +
+    "    store i32 9, %m4, align 4\n" + between + "    copy %dp, %mp, i64 8, align 4\n    %x = load i32, %dp, align 4\n    %d4 = ptr.add %dp, i64 4\n" +
+    "    %y = load i32, %d4, align 4\n    %r = sub.wrap %x, %y\n    ret %r\n}\n"
+
+// -- the shape C makes of `v = make(n); use(v)` -------------------------------------------------
+
+private val MAKE_USE = raw"""
+    emit 1
+
+    layout %P = struct { i32 @0, i32 @4, i32 @8 } size 12 align 4
+
+    func @make(%n: i32) -> sret %P into %sret {
+        store %n, %sret, align 4
+        %0 = shl.mod %n, i32 1
+        %1 = ptr.add.inbounds %sret, i64 4
+        store %0, %1, align 4
+        %2 = add.wrap %n, i32 7
+        %3 = ptr.add.inbounds %sret, i64 8
+        store %2, %3, align 4
+        ret
+    }
+
+    func @use(%p: byval %P) -> i32 {
+        %0 = load i32, %p, align 4
+        %1 = ptr.add.inbounds %p, i64 4
+        %2 = load i32, %1, align 4
+        %3 = ptr.add.inbounds %p, i64 8
+        %4 = load i32, %3, align 4
+        %5 = mul.wrap %2, %4
+        %6 = add.wrap %0, %5
+        ret %6
+    }
+
+    func @main(%a: i32) -> i32 {
+        slot $v : 12 align 4
+        slot $t : 12 align 4
+        slot $arg : 12 align 4
+
+        %0 = addr $t
+        call @make(%a) into %0
+        %1 = addr $v
+        copy %1, %0, i64 12, align 4
+        %2 = addr $arg
+        copy %2, %1, i64 12, align 4
+        %3 = call @use(%2)
+        ret %3
+    }
+    """
+
+// A struct returned into a temporary, copied into a local and the local copied into an argument: the
+// local is forwarded, the argument copied from the temporary straight, and the local goes. The
+// temporary and the argument are the calls' memory and stay; the two slots are apart, so the copy is
+// a plain one.
+@test
+forward_the_local_between_a_struct_returned_and_passed()
+    assert_eq(pieces_of_text(MAKE_USE), "$v [0, 12) - forward\n$t whole\n$arg whole\n")
+    assert(promoted(MAKE_USE).ends_with(raw"""
+        func @main(%a: i32) -> i32 {
+            slot $t : 12 align 4
+            slot $arg : 12 align 4
+
+            %0 = addr $t
+            call @make(%a) into %0
+            %1 = addr $arg
+            copy %1, %0, i64 12, align 4
+            %2 = call @use(%1)
+            ret %2
+        }
+        """))
+    assert_eq(both(MAKE_USE, [[3], [-5], [0]]), "ret i32 63\nret i32 -25\nret i32 0")
+
+// The same with something called between the copies: a callee that may write could write the
+// temporary, whose address it may have been given, so the local stays; one whose effects say it writes
+// nothing cannot.
+@test
+forward_past_a_call_only_where_it_writes_nothing()
+    val text = (effects: string) -> s"emit 1\n\nfunc @peek(%q: ptr) -> i32${effects} {\n    %v = load i32, %q, align 4\n    ret %v\n}\n\n" +
+        "func @main(%a: i32) -> i32 {\n    slot $t : 4 align 4\n    slot $v : 4 align 4\n    slot $w : 4 align 4\n\n    %t = addr $t\n    %e = ptr.addr %t\n" +
+        "    store %a, %t, align 4\n    %v = addr $v\n    copy %v, %t, i64 4, align 4\n    %k = call @peek(%t)\n    %w = addr $w\n    %f = ptr.addr %w\n" +
+        "    copy %w, %v, i64 4, align 4\n    %x = load i32, %w, align 4\n    %r = add.wrap %x, %k\n    ret %r\n}\n"
+    val pure = " effects(reads, exposes)"
+
+    assert_eq(pieces_of_text(text("")), "$t whole\n$v whole\n$w whole\n")
+    assert_eq(pieces_of_text(text(pure)), "$t whole\n$v [0, 4) - forward\n$w whole\n")
+    assert(promoted(text(pure)).contains("    %k = call @peek(%t)\n    %w = addr $w\n    %f = ptr.addr %w\n    copy %w, %t, i64 4, align 4\n"))
+    assert_eq(both(text(""), [[4]]), "ret i32 8")
+    assert_eq(both(text(pure), [[4]]), "ret i32 8")
+
+// -- what may run between -----------------------------------------------------------------------
+
+// Nothing between: one copy from the source to the destination.
+@test
+forward_with_nothing_between()
+    assert_eq(pieces_of_text(through("")), "$m whole\n$s [0, 8) - forward\n$d whole\n")
+    assert_eq(promoted(through("")), forwarded_through(""))
+    assert_eq(both(through(""), [[5], [-3]]), "ret i32 -4\nret i32 -12")
+
+// A store to the source after the copy in: the local keeps what the source held then, so it is not
+// forwarded, and with nothing else split it stays whole.
+@test
+forward_not_past_a_store_to_the_source()
+    for st in ["    store i32 1, %mp, align 4\n", "    store i32 1, %m4, align 4\n", "    %m2 = ptr.add %mp, i64 2\n    store i8 1, %m2, align 1\n"]
+        assert_eq(pieces_of_text(through(st)), "$m whole\n$s whole\n$d whole\n")
+        assert(untouched(through(st)))
+
+    assert_eq(both(through("    store i32 1, %mp, align 4\n"), [[5]]), "ret i32 -4")
+
+// A store, copy or fill elsewhere — to the destination, a slot apart from the source — writes none of
+// the source's bytes: the local is still forwarded.
+@test
+forward_past_writes_to_other_memory()
+    for w in ["    store i32 1, %dp, align 4\n", "    fill %dp, i8 0, i64 8, align 4\n", "    copy %dp, %mp, i64 4, align 4\n"]
+        assert_eq(pieces_of_text(through(w)), "$m whole\n$s [0, 8) - forward\n$d whole\n")
+        assert_eq(promoted(through(w)), forwarded_through(w))
+        assert_eq(both(through(w), [[5]]), "ret i32 -4")
+
+// The end of a slot's life (D2554) writes the slot it names, and no other.
+@test
+forward_past_the_end_of_another_slot()
+    val other = "    slot.end $d\n"
+    val source = "    slot.end $m\n"
+
+    assert_eq(pieces_of_text(through(other)), "$m whole\n$s [0, 8) - forward\n$d whole\n")
+    assert_eq(promoted(through(other)), forwarded_through(other))
+    assert_eq(both(through(other), [[5]]), "ret i32 -4")
+    assert_eq(pieces_of_text(through(source)), "$m whole\n$s whole\n$d whole\n")
+    assert(untouched(through(source)))
+
+// A store to the source past the bytes copied is apart from them; one just inside is not.
+@test
+forward_past_a_store_beside_the_bytes_copied()
+    val text = (off: string) -> "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    slot $s : 8 align 4\n\n    %p = addr $s\n    copy %p, %src, i64 8, align 4\n" +
+        s"    %q = ptr.add %src, i64 ${off}\n    store i32 0, %q, align 4\n    copy %dst, %p, i64 8, align 4\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text("8")), "$s [0, 8) - forward\n")
+    assert_eq(pieces_of_text(text("-4")), "$s [0, 8) - forward\n")
+    assert_eq(pieces_of_text(text("7")), "$s whole\n")
+    assert_eq(pieces_of_text(text("-3")), "$s whole\n")
+    assert_eq(promoted(text("8")), "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    %q = ptr.add %src, i64 8\n    store i32 0, %q, align 4\n" +
+        "    copy.overlap %dst, %src, i64 8, align 4\n    ret\n}\n")
+
+// A store through a pointer the function was given may write the source.
+@test
+forward_not_past_a_store_through_any_pointer()
+    val text = "emit 1\n\nfunc @f(%src: ptr, %dst: ptr, %o: ptr) {\n    slot $s : 8 align 4\n\n    %p = addr $s\n    copy %p, %src, i64 8, align 4\n" +
+        "    store i32 0, %o, align 4\n    copy %dst, %p, i64 8, align 4\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s whole\n")
+
+// A store to the local itself between: the field stored has two writes and stays in memory as D733
+// says; the other fields are still forwarded, copied out from the source part by part.
+@test
+forward_the_fields_a_store_to_the_local_leaves()
+    val st = "    %p4 = ptr.add %p, i64 4\n    store i32 7, %p4, align 4\n"
+
+    assert_eq(pieces_of_text(through(st)), "$m whole\n$s [0, 4) - forward, [4, 8) i32 memory\n$d whole\n")
+    assert_eq(promoted(through(st)), "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 8 align 4\n    slot $s.4 : 4 align 4\n    slot $d : 8 align 4\n\n" +
+        "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    %m4 = ptr.add %mp, i64 4\n    store %a, %mp, align 4\n" +
+        "    store i32 9, %m4, align 4\n    %0 = addr $s.4\n    %1 = ptr.add.inbounds %mp, i64 4\n    copy %0, %1, i64 4, align 4\n    %2 = addr $s.4\n" +
+        "    store i32 7, %2, align 4\n    copy %dp, %mp, i64 4, align 4\n    %3 = ptr.add.inbounds %dp, i64 4\n    %4 = addr $s.4\n" +
+        "    copy %3, %4, i64 4, align 4\n    %x = load i32, %dp, align 4\n    %d4 = ptr.add %dp, i64 4\n    %y = load i32, %d4, align 4\n" +
+        "    %r = sub.wrap %x, %y\n    ret %r\n}\n")
+    assert_eq(both(through(st), [[5]]), "ret i32 -2")
+
+// A volatile access or an atomic anywhere between orders other threads' writes: no forwarding.
+@test
+forward_not_past_a_volatile_access_or_an_atomic()
+    for op in ["    %z = load.volatile i32, %dp, align 4\n", "    store.volatile i32 0, %dp, align 4\n", "    %z = load.atomic relaxed i32, %dp, align 4\n",
+            "    %z = rmw.add relaxed %dp, i32 1, align 4\n"]
+        assert_eq(pieces_of_text(through(op)), "$m whole\n$s whole\n$d whole\n")
+
+    assert_eq(both(through("    %z = load.volatile i32, %dp, align 4\n"), [[5]]), "ret i32 -4")
+
+// A volatile access to a field of the local keeps that field in memory (D2651) and orders the other's copy,
+// as any volatile access between does: nothing of the local is forwarded, and it stays whole.
+@test
+forward_never_a_local_accessed_volatile()
+    for op in ["    %z = load.volatile i32, %p, align 4\n", "    store.volatile i32 1, %p, align 4\n"]
+        assert_eq(pieces_of_text(through(op)), "$m whole\n$s whole\n$d whole\n")
+
+// A plain load between, of anything, writes nothing.
+@test
+forward_past_a_load()
+    val ld = "    %z = load i32, %mp, align 4\n"
+
+    assert_eq(promoted(through(ld)), forwarded_through(ld))
+
+// -- copies of copies -----------------------------------------------------------------------------
+
+// `$m` copied through `k` split slots in a row into `$d`, with `gap` before the last link.
+private chain(k: usize, gap: string) -> string
+    var slots = ""
+    var ops = ""
+    var prev = "%mp"
+
+    for j in 0..<k
+        val i = j + 1
+
+        slots = slots + s"    slot $$c${i} : 8 align 4\n"
+        ops = ops + (if i == k then gap else "") + s"    %c${i} = addr $$c${i}\n    copy %c${i}, ${prev}, i64 8, align 4\n"
+        prev = s"%c${i}"
+
+    "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 8 align 4\n" + slots + "    slot $d : 8 align 4\n\n    %mp = addr $m\n    %n = ptr.addr %mp\n" +
+        "    %dp = addr $d\n    %e = ptr.addr %dp\n    %m4 = ptr.add %mp, i64 4\n    store %a, %mp, align 4\n    store i32 9, %m4, align 4\n" + ops +
+        s"    copy %dp, ${prev}, i64 8, align 4\n    %x = load i32, %dp, align 4\n    %d4 = ptr.add %dp, i64 4\n    %y = load i32, %d4, align 4\n" +
+        "    %r = sub.wrap %x, %y\n    ret %r\n}\n"
+
+// A chain of two and of three: every slot on the way is forwarded to the first source, and one copy is
+// left.
+@test
+forward_chains_of_two_and_three_copies()
+    assert_eq(pieces_of_text(chain(2, "")), "$m whole\n$c1 [0, 8) - forward\n$c2 [0, 8) - forward\n$d whole\n")
+    assert_eq(pieces_of_text(chain(3, "")), "$m whole\n$c1 [0, 8) - forward\n$c2 [0, 8) - forward\n$c3 [0, 8) - forward\n$d whole\n")
+    assert_eq(promoted(chain(2, "")), forwarded_through(""))
+    assert_eq(promoted(chain(3, "")), forwarded_through(""))
+    assert_eq(both(chain(3, ""), [[5]]), "ret i32 -4")
+
+// A store to the source between two links of a chain: nothing on it is forwarded past the store.
+@test
+forward_a_chain_not_past_a_store_between_its_links()
+    val text = chain(2, "    store i32 1, %mp, align 4\n")
+
+    assert_eq(pieces_of_text(text), "$m whole\n$c1 whole\n$c2 whole\n$d whole\n")
+    assert_eq(both(text, [[5]]), "ret i32 -4")
+
+// -- part of a slot -------------------------------------------------------------------------------
+
+// The whole slot copied in, part of it copied out: the part nobody reads is dead, the part copied out
+// is copied from the source moved on.
+@test
+forward_part_of_a_slot_copied_out()
+    val text = "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    slot $s : 8 align 4\n\n    %p = addr $s\n    copy %p, %src, i64 8, align 4\n" +
+        "    %p4 = ptr.add %p, i64 4\n    copy %dst, %p4, i64 4, align 4\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s [0, 4) - dead, [4, 8) - forward\n")
+    assert_eq(promoted(text), "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    %0 = ptr.add.inbounds %src, i64 4\n    copy.overlap %dst, %0, i64 4, align 4\n    ret\n}\n")
+
+// Part of a slot copied in, the whole copied out: the part nothing wrote writes nothing.
+@test
+forward_part_of_a_slot_copied_in()
+    val text = "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    slot $s : 8 align 4\n\n    %p = addr $s\n    %p4 = ptr.add %p, i64 4\n" +
+        "    copy %p4, %src, i64 4, align 4\n    copy %dst, %p, i64 8, align 8\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s [0, 4) - poison, [4, 8) - forward\n")
+    assert_eq(promoted(text), "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    %0 = ptr.add.inbounds %dst, i64 4\n    copy.overlap %0, %src, i64 4, align 4\n    ret\n}\n")
+
+// A piece copied in only in part stays in memory: the rest of it would be poison where the source has
+// bytes (a refinement this pass does not make).
+@test
+forward_never_a_piece_written_in_part()
+    val text = "emit 1\n\nfunc @f(%src: ptr) -> i64 {\n    slot $s : 8 align 8\n\n    %p = addr $s\n    copy %p, %src, i64 4, align 8\n" +
+        "    %v = load i64, %p, align 8\n    %h = load ptr, %p, align 8\n    ret %v\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s whole\n")
+
+// -- where the bytes go ---------------------------------------------------------------------------
+
+// `v = *p; *p = v`: the bytes go back where they came from, so nothing is copied at all.
+@test
+forward_drops_a_copy_back_to_the_same_bytes()
+    val text = "emit 1\n\nfunc @f(%p: ptr) {\n    slot $s : 8 align 4\n\n    %s = addr $s\n    copy %s, %p, i64 8, align 4\n    copy %p, %s, i64 8, align 4\n    ret\n}\n"
+
+    assert_eq(promoted(text), "emit 1\n\nfunc @f(%p: ptr) {\n    ret\n}\n")
+
+// The same pointer at offsets far enough apart is a plain copy; overlapping, a `copy.overlap`.
+@test
+forward_copies_plain_where_apart_and_overlapping_where_not()
+    val text = (off: string) -> "emit 1\n\nfunc @f(%p: ptr) {\n    slot $s : 8 align 4\n\n    %s = addr $s\n    copy %s, %p, i64 8, align 4\n" +
+        s"    %q = ptr.add %p, i64 ${off}\n    copy %q, %s, i64 8, align 4\n    ret\n}\n"
+    val out = (off: string, op: string) -> "emit 1\n\nfunc @f(%p: ptr) {\n" + s"    %q = ptr.add %p, i64 ${off}\n    ${op} %q, %p, i64 8, align 4\n    ret\n}\n"
+
+    assert_eq(promoted(text("8")), out("8", "copy"))
+    assert_eq(promoted(text("-8")), out("-8", "copy"))
+    assert_eq(promoted(text("4")), out("4", "copy.overlap"))
+    assert_eq(promoted(text("-7")), out("-7", "copy.overlap"))
+
+// A copy out moving a forwarded piece beside a value, to memory that may overlap the source, would be
+// two copies where the original was one: the piece stays in memory. Into a slot apart from the source,
+// it is forwarded.
+@test
+forward_only_alone_where_the_copy_out_may_overlap()
+    val text = (dst: string) -> s"emit 1\n\nfunc @f(%src: ptr, %o: ptr, %a: i32) {\n    slot $$s : 8 align 4\n    slot $$k : 8 align 4\n\n    %k = addr $$k\n" +
+        "    %n = ptr.addr %k\n    %p = addr $s\n    %p4 = ptr.add %p, i64 4\n    %s4 = ptr.add %src, i64 4\n    copy %p4, %s4, i64 4, align 4\n" +
+        s"    store %a, %p, align 4\n    copy ${dst}, %p, i64 8, align 4\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text("%o")), "$s [0, 4) i32 value, [4, 8) - memory\n$k whole\n")
+    assert_eq(pieces_of_text(text("%k")), "$s [0, 4) i32 value, [4, 8) - forward\n$k whole\n")
+    assert_eq(promoted(text("%k")), "emit 1\n\nfunc @f(%src: ptr, %o: ptr, %a: i32) {\n    slot $k : 8 align 4\n\n    %k = addr $k\n    %n = ptr.addr %k\n" +
+        "    %s4 = ptr.add %src, i64 4\n    store %a, %k, align 4\n    %0 = ptr.add.inbounds %k, i64 4\n    copy %0, %s4, i64 4, align 4\n    ret\n}\n")
+
+// A pointer among the bytes is moved by a copy, so its provenance goes with it, and a load of it as a
+// pointer reads the source: the pointer still reaches what it pointed to.
+@test
+forward_a_pointer_among_the_bytes()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32) -> i32 {
+            slot $x : 4 align 4
+            slot $m : 16 align 8
+            slot $s : 16 align 8
+            slot $d : 16 align 8
+
+            %x = addr $x
+            store %a, %x, align 4
+            %mp = addr $m
+            %n = ptr.addr %mp
+            store %x, %mp, align 8
+            %m8 = ptr.add %mp, i64 8
+            store i64 3, %m8, align 8
+            %p = addr $s
+            copy %p, %mp, i64 16, align 8
+            %h = load ptr, %p, align 8
+            %dp = addr $d
+            %e = ptr.addr %dp
+            copy %dp, %p, i64 16, align 8
+            %q = load ptr, %dp, align 8
+            %v = load i32, %q, align 4
+            %w = load i32, %h, align 4
+            %r = add.wrap %v, %w
+            ret %r
+        }
+        """
+
+    assert_eq(pieces_of_text(text), "$x whole\n$m whole\n$s [0, 8) ptr forward, [8, 16) - forward\n$d whole\n")
+    assert(promoted(text).contains("    %h = load ptr, %mp, align 8\n    %dp = addr $d\n    %e = ptr.addr %dp\n    copy %dp, %mp, i64 8, align 8\n" +
+        "    %0 = ptr.add.inbounds %dp, i64 8\n    %1 = ptr.add.inbounds %mp, i64 8\n    copy %0, %1, i64 8, align 8\n"))
+    assert_eq(both(text, [[21]]), "ret i32 42")
+
+// -- where the reads are --------------------------------------------------------------------------
+
+// `$m` copied into `$s`, then `$s` copied out inside the `if`'s first arm, after `before` there.
+private in_if(before: string) -> string = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n    slot $d : 4 align 4\n\n" +
+    "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    store %a, %mp, align 4\n    store i32 0, %dp, align 4\n" +
+    "    %p = addr $s\n    copy %p, %mp, i64 4, align 4\n    %c = cmp.sgt %a, i32 0\n    if %c {\n" + before +
+    "        copy %dp, %p, i64 4, align 4\n        yield\n    }\n    %x = load i32, %dp, align 4\n    ret %x\n}\n"
+
+// A read inside an `if` after the copy is reached only through the copy: forwarded.
+@test
+forward_into_an_if_arm()
+    assert_eq(pieces_of_text(in_if("")), "$m whole\n$s [0, 4) - forward\n$d whole\n")
+    assert(promoted(in_if("")).contains("    if %c {\n        copy %dp, %mp, i64 4, align 4\n        yield\n    }\n"))
+    assert_eq(both(in_if(""), [[5], [-5]]), "ret i32 5\nret i32 0")
+
+// A store to the source in the arm before the read keeps the slot.
+@test
+forward_not_past_a_store_in_the_arm()
+    val text = in_if("        store i32 1, %mp, align 4\n")
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s whole\n$d whole\n")
+    assert_eq(both(text, [[5]]), "ret i32 5")
+
+// A read in a block of the arm that is not its entry may be reached round a branch that writes: kept.
+@test
+forward_not_into_a_later_block_of_an_arm()
+    val text = in_if("        br ^next\n    ^next:\n")
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s whole\n$d whole\n")
+
+// A read inside a loop runs again after anything later in the loop: never forwarded.
+@test
+forward_not_into_a_loop()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n    slot $d : 4 align 4\n\n" +
+        "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    store %a, %mp, align 4\n    %p = addr $s\n" +
+        "    copy %p, %mp, i64 4, align 4\n    loop 'l {\n        copy %dp, %p, i64 4, align 4\n        store i32 0, %mp, align 4\n        break 'l\n    }\n" +
+        "    %x = load i32, %dp, align 4\n    ret %x\n}\n"
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s whole\n$d whole\n")
+
+// A read before the copy, in the order of the block, reads what the slot held before: no forwarding.
+@test
+forward_not_to_a_read_before_the_copy()
+    val text = "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    slot $s : 4 align 4\n\n    %p = addr $s\n    copy %dst, %p, i64 4, align 4\n" +
+        "    copy %p, %src, i64 4, align 4\n    %v = load i32, %p, align 4\n    copy %dst, %p, i64 4, align 4\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s whole\n")
+
+// Two copies into one piece: not forwarded, whichever is read.
+@test
+forward_not_a_piece_written_twice()
+    val text = "emit 1\n\nfunc @f(%src: ptr, %dst: ptr) {\n    slot $s : 4 align 4\n\n    %p = addr $s\n    copy %p, %src, i64 4, align 4\n" +
+        "    copy %p, %dst, i64 4, align 4\n    copy %dst, %p, i64 4, align 4\n    ret\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s whole\n")
+
+// A load of the local after a store to the source reads what the copy brought, not the source now:
+// kept. (Two load types keep the piece from being a value.)
+@test
+forward_not_to_a_load_past_a_store_to_the_source()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n\n    %mp = addr $m\n    %n = ptr.addr %mp\n" +
+        "    store %a, %mp, align 4\n    %p = addr $s\n    copy %p, %mp, i64 4, align 4\n    store i32 1, %mp, align 4\n    %x = load i32, %p, align 4\n" +
+        "    %y = load f32, %p, align 4\n    ret %x\n}\n"
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s whole\n")
+    assert_eq(both(text, [[5]]), "ret i32 5")
+
+// A copy into a slot nothing reads moves nothing, so it is no read of the local: past a store to the
+// source, the local is still forwarded.
+@test
+forward_past_a_copy_into_memory_nothing_reads()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n    slot $t : 4 align 4\n    slot $d : 4 align 4\n\n" +
+        "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    store %a, %mp, align 4\n    %p = addr $s\n    %tp = addr $t\n" +
+        "    copy %p, %mp, i64 4, align 4\n    copy %dp, %p, i64 4, align 4\n    store i32 1, %mp, align 4\n    copy %tp, %p, i64 4, align 4\n" +
+        "    %x = load i32, %dp, align 4\n    ret %x\n}\n"
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s [0, 4) - forward\n$t [0, 4) - dead\n$d whole\n")
+    assert_eq(both(text, [[5]]), "ret i32 5")
+
+// A store across a piece copied in is a second write of it: the piece is not forwarded, and a copy out
+// after the store moves what was stored.
+@test
+forward_not_a_piece_a_store_across_it_writes()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n    slot $d : 4 align 4\n\n" +
+        "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    store i32 0, %mp, align 4\n    store i32 0, %dp, align 4\n" +
+        "    %p = addr $s\n    copy %p, %mp, i64 2, align 4\n    store %a, %p, align 4\n    copy %dp, %p, i64 2, align 4\n    %v = load i32, %p, align 4\n" +
+        "    %x = load i32, %dp, align 4\n    %r = add.wrap %x, %v\n    ret %r\n}\n"
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s [0, 2) i16 memory, [2, 4) i16 value\n$d whole\n")
+    assert_eq(both(text, [[0x10005]]), "ret i32 65546")
+
+// -- how two byte ranges lie (D793) ---------------------------------------------------------------
+
+private val APART = "emit 1\n\nfunc @f(%o: ptr, %r: ptr) {\n    slot $a : 16 align 4\n    slot $b : 16 align 4\n\n    %x = addr $a\n    %x4 = ptr.add %x, i64 4\n" +
+    "    %y = addr $b\n    %x2 = addr $a\n    %u = load ptr, %o, align 8\n    br ^b(%o)\n^b(%q: ptr):\n    ret\n}\n"
+
+// `apart` of `xn` bytes at `x` past `xo` and `yn` at `y` past `yo`, values named in `APART`.
+private lie(x: string, xo: u64, xn: u64, y: string, yo: u64, yn: u64) -> u8
+    val m = parsed(APART)
+
+    apart(m, subject(m), named(m, x), xo, xn, named(m, y), yo, yn)
+
+// The same base: the same bytes, apart at every boundary on either side, overlapping one byte in.
+@test
+apart_on_one_base_by_its_offsets()
+    assert_eq(lie("x", 4, 4, "x4", 0, 4), 2)
+    assert_eq(lie("x", 0, 4, "x", 0, 8), 0)
+    assert_eq(lie("x", 0, 4, "x", 4, 4), 1)
+    assert_eq(lie("x", 4, 4, "x", 0, 4), 1)
+    assert_eq(lie("x", 0, 5, "x", 4, 4), 0)
+    assert_eq(lie("x", 3, 4, "x", 0, 4), 0)
+    assert_eq(lie("x4", 0, 4, "x", 0, 4), 1)
+    assert_eq(lie("x", 0, 4, "x4", 0, 4), 1)
+
+// Two slots are apart, but two addresses of one slot are not shown apart; a slot and a parameter of
+// the function are apart either way round; a parameter of a later block, a pointer loaded from memory,
+// or two parameters may be the same.
+@test
+apart_by_what_the_bases_are()
+    assert_eq(lie("x", 0, 4, "y", 0, 4), 1)
+    assert_eq(lie("x", 0, 4, "x2", 8, 4), 0)
+    assert_eq(lie("x", 0, 4, "o", 0, 4), 1)
+    assert_eq(lie("o", 0, 4, "x4", 0, 4), 1)
+    assert_eq(lie("x", 0, 4, "q", 0, 4), 0)
+    assert_eq(lie("q", 0, 4, "x", 0, 4), 0)
+    assert_eq(lie("x", 0, 4, "u", 0, 4), 0)
+    assert_eq(lie("o", 0, 4, "r", 0, 4), 0)
+
+// An `if` between the copy and the read that stores to the source keeps the slot; one that stores only
+// to memory apart from it does not.
+@test
+forward_past_an_if_only_where_it_writes_none_of_the_source()
+    val arm = (st: string) -> "    %c = cmp.sgt %a, i32 0\n    if %c {\n        " + st + "\n        yield\n    }\n"
+    val other = arm("store i32 1, %dp, align 4")
+
+    assert_eq(pieces_of_text(through(arm("store i32 1, %mp, align 4"))), "$m whole\n$s whole\n$d whole\n")
+    assert_eq(both(through(arm("store i32 1, %mp, align 4")), [[5], [-3]]), "ret i32 -4\nret i32 -12")
+    assert_eq(pieces_of_text(through(other)), "$m whole\n$s [0, 8) - forward\n$d whole\n")
+    assert_eq(promoted(through(other)), forwarded_through(other))
+    assert_eq(both(through(other), [[5], [-3]]), "ret i32 -4\nret i32 -12")
+
+// A read inside a `block` after the copy is reached only through the copy, as inside an `if`.
+@test
+forward_into_a_block()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n    slot $d : 4 align 4\n\n" +
+        "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    store %a, %mp, align 4\n    %p = addr $s\n" +
+        "    copy %p, %mp, i64 4, align 4\n    block {\n        copy %dp, %p, i64 4, align 4\n        yield\n    }\n    %x = load i32, %dp, align 4\n    ret %x\n}\n"
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s [0, 4) - forward\n$d whole\n")
+    assert(promoted(text).contains("    block {\n        copy %dp, %mp, i64 4, align 4\n        yield\n    }\n"))
+    assert_eq(both(text, [[5], [-5]]), "ret i32 5\nret i32 -5")
+
+// A store to a split slot never writes the source, even a source no rule shows apart from a slot (a
+// pointer loaded from memory): the local is still forwarded.
+@test
+forward_past_a_store_to_another_split_slot()
+    val text = "emit 1\n\nfunc @f(%pp: ptr, %dst: ptr) -> i32 {\n    slot $s : 4 align 4\n    slot $k : 4 align 4\n\n    %src = load ptr, %pp, align 8\n" +
+        "    %p = addr $s\n    %kp = addr $k\n    copy %p, %src, i64 4, align 4\n    store i32 3, %kp, align 4\n    copy %dst, %p, i64 4, align 4\n" +
+        "    %v = load i32, %kp, align 4\n    ret %v\n}\n"
+
+    assert_eq(pieces_of_text(text), "$s [0, 4) - forward\n$k [0, 4) i32 value\n")
+    assert_eq(promoted(text), "emit 1\n\nfunc @f(%pp: ptr, %dst: ptr) -> i32 {\n    %src = load ptr, %pp, align 8\n    copy.overlap %dst, %src, i64 4, align 4\n" +
+        "    ret i32 3\n}\n")
+
+// A parameter of a block other than the entry may be the address of a slot: a store through it is not
+// shown apart from the slot copied from.
+@test
+forward_not_past_a_store_through_a_later_blocks_parameter()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $m : 4 align 4\n    slot $s : 4 align 4\n    slot $d : 4 align 4\n\n" +
+        "    %mp = addr $m\n    %n = ptr.addr %mp\n    %dp = addr $d\n    %e = ptr.addr %dp\n    store %a, %mp, align 4\n    br ^b(%mp)\n^b(%q: ptr):\n" +
+        "    %p = addr $s\n    copy %p, %mp, i64 4, align 4\n    store i32 1, %q, align 4\n    copy %dp, %p, i64 4, align 4\n    %x = load i32, %dp, align 4\n" +
+        "    ret %x\n}\n"
+
+    assert_eq(pieces_of_text(text), "$m whole\n$s whole\n$d whole\n")
+    assert_eq(both(text, [[5]]), "ret i32 5")

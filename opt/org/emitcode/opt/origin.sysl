@@ -1,0 +1,238 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// Which `noalias` parameter each pointer of a function is derived from (`docs/ir.md § The noalias promise`,
+// `docs/optimizer.md § (g)`, D2336). "Derived" is the interpreter's word: through the operations that keep
+// a pointer's provenance, the arguments of blocks and regions, and memory. An origin is one of
+//
+// - `OG_NONE`: nothing reaches the value, or it is no pointer;
+// - `OG_OUT`: derived from no `noalias` parameter: another parameter, whose pointer the caller made before
+//   the promise began, a slot, a global, an `alloca`;
+// - `OG_FAR`: read from memory, given by a call or made of an address, so derived from none but one that
+//   got out (`leaked`);
+// - `OG_ANY`: from one parameter on some paths and from elsewhere on others;
+// - `OG_PARAM + j`: derived from the `j`th `noalias` parameter, whatever path was taken.
+val OG_NONE: u32 = 0
+val OG_OUT: u32 = 1
+val OG_FAR: u32 = 2
+val OG_ANY: u32 = 3
+val OG_PARAM: u32 = 4
+
+struct Origins
+    // By value of the function; empty when it has no `noalias` parameter.
+    of: Buf[u32]
+    // By `noalias` parameter: whether a pointer derived from it is stored, exposed, or given to a call or
+    // to an operation this analysis does not follow, so that a pointer from elsewhere may be derived from it.
+    leaked: Buf[bool]
+    // By `noalias` parameter: whether some pointer is derived from it on some paths only.
+    mixed: Buf[bool]
+
+    // The origin of value `v`.
+    at(self, v: ValueId) -> u32 = if self.of.is_empty() then OG_FAR else self.of[v.ix()]
+
+    // Whether every pointer derived from `noalias` parameter `j` is known to be, and no other can be: then
+    // the bytes they reach are reached by nothing else (`Memory.promised`).
+    confined(self, j: usize) -> bool = !self.leaked[j] && !self.mixed[j]
+end Origins
+
+// The origin of a value that is `a` on one path and `b` on another.
+join_origins(a: u32, b: u32) -> u32 =
+    if a == b || b == OG_NONE then a
+    else if a == OG_NONE then b
+    else if (a == OG_OUT || a == OG_FAR) && (b == OG_OUT || b == OG_FAR) then OG_FAR
+    else OG_ANY
+
+// Whether a pointer of origin `a` is derived from a `noalias` parameter that one of origin `b` is not
+// derived from, so that the promise keeps what they reach apart; `leaked` as `Origins` holds it.
+origins_part(a: u32, b: u32, leaked: Buf[bool]) -> bool
+    if a < OG_PARAM then return b >= OG_PARAM && origins_part(b, a, leaked)
+
+    b == OG_OUT || b >= OG_PARAM && b != a || b == OG_FAR && !leaked[usize(a - OG_PARAM)]
+
+// Whether `t` is a pointer or a vector of them.
+private holds_ptr(m: &Module, f: &Function, v: ValueId) -> bool = m.holds_ptrs(f.type_of(v))
+
+// Every value `f` passes from one place to another: `(to, from)`, `to` a block's or a region's parameter or
+// the result of an operation that owns regions.
+private passes(m: &Module, f: &Function) -> Buf[(ValueId, ValueId)]
+    var out: Buf[(ValueId, ValueId)] = buf()
+
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+        val x = f.inst_at(i)
+        val args = f.args(i)
+
+        for j in 0..<x.succ_len
+            val s = f.succ(i, j)
+            val vs = f.succ_args(s)
+
+            for a in 0..<vs.len
+                out.push((f.block_at(s.block).param(u32(a)), vs[a]))
+
+        // The parameters a region's entry takes, or the operation whose results the values are.
+        val (into, holder): (Option[RegionId], Option[InstId]) = x.op match
+            OpLoop -> (Some(x.region(0)), None)
+            OpContinue(r) -> (Some(r), None)
+            OpBreak(r) -> (None, f.region_at(r).parent)
+            OpYield -> (None, f.region_at(f.block_at(x.block).region).parent)
+            _ -> (None, None)
+
+        into match
+            Some(r) ->
+                for a in 0..<args.len
+                    out.push((f.block_at(f.region_at(r).entry()).param(u32(a)), args[a]))
+            None -> ()
+
+        holder match
+            Some(h) ->
+                for a in 0..<args.len
+                    out.push((f.inst_at(h).result(u32(a)), args[a]))
+            None -> ()
+
+    var kept: Buf[(ValueId, ValueId)] = buf()
+
+    for (to, from) in out
+        if holds_ptr(m, f, to) then kept.push((to, from))
+
+    kept
+end passes
+
+// The origin operation `i` gives its result by itself, given its operands' in `of`; `None` for one whose
+// results are what its regions pass.
+private made_origin(f: &Function, i: InstId, of: Buf[u32]) -> Option[u32] = f.inst_at(i).op match
+    OpPtrAdd(_) -> Some(of[f.arg(i, 0).ix()])
+    OpPtrWithAddr -> Some(of[f.arg(i, 0).ix()])
+    OpFreeze -> Some(of[f.arg(i, 0).ix()])
+    OpSelect -> Some(join_origins(of[f.arg(i, 1).ix()], of[f.arg(i, 2).ix()]))
+    OpAddr(_) -> Some(OG_OUT)
+    OpAlloca(_) -> Some(OG_OUT)
+    OpIf -> None
+    OpLoop -> None
+    OpBlock -> None
+    _ -> Some(OG_FAR)
+
+// Whether operand `j` of operation `i` of `f` leaves a pointer inside what the analysis follows. Beside
+// what `kept_use` allows, a pointer may be moved on, or returned: the promise ends with the activation, so
+// what a caller or the target of a tail call does with it is not held to it.
+private followed(f: &Function, i: InstId, j: u32) -> bool = f.inst_at(i).op match
+    OpPtrWithAddr -> true
+    OpFreeze -> true
+    OpSelect -> true
+    OpLoop -> true
+    OpContinue(_) -> true
+    OpBreak(_) -> true
+    OpYield -> true
+    OpRet -> true
+    OpTailCall(_) -> true
+    _ -> kept_use(f, i, j)
+
+// The origins of the pointers of `f`: the least that agree with every operation and every value passed.
+origins_of(m: &Module, f: &Function) -> Origins
+    if f.noalias.is_empty() then return Origins(buf(), buf(), buf())
+
+    val of: Buf[u32] = buf_filled(f.values.len(), OG_NONE)
+    val ps = passes(m, f)
+
+    for v in 0..<f.values.len()
+        f.values[v].def match
+            DConst(_) -> of[v] = OG_OUT
+            DParam(b, k) ->
+                if b == f.entry() then of[v] = own_origin(f, k)
+            _ -> ()
+
+    // An origin only grows, by at most three steps.
+    var moved = true
+
+    while moved
+        moved = false
+
+        for k in 0..<f.insts.len()
+            val i = InstId(u32(k))
+            val x = f.inst_at(i)
+
+            made_origin(f, i, of) match
+                Some(o) ->
+                    for r in 0..<x.nresults
+                        val v = x.result(r).ix()
+
+                        if of[v] != o && holds_ptr(m, f, x.result(r))
+                            of[v] = o
+                            moved = true
+                None -> ()
+
+        for (to, from) in ps
+            val o = join_origins(of[to.ix()], of[from.ix()])
+
+            if o != of[to.ix()]
+                of[to.ix()] = o
+                moved = true
+
+    val out = Origins(of, buf_filled(f.noalias.len(), false), buf_filled(f.noalias.len(), false))
+
+    escaped_origins(m, f, ps, out)
+    out
+end origins_of
+
+// The origin of parameter `k` of `f`'s own.
+private own_origin(f: &Function, k: u32) -> u32
+    for j in 0..<f.noalias.len()
+        if f.noalias[j] == k then return OG_PARAM + u32(j)
+
+    OG_OUT
+
+// Marks in `o` the `noalias` parameters some use or some path lets out.
+private escaped_origins(m: &Module, f: &Function, ps: Buf[(ValueId, ValueId)], o: Origins)
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+        val x = f.inst_at(i)
+
+        for j in 0..<x.args_len
+            val a = o.of[f.arg(i, j).ix()]
+
+            if a >= OG_PARAM
+                if !followed(f, i, j) then o.leaked[usize(a - OG_PARAM)] = true
+
+                if x.op == OpSelect && o.of[x.result(0).ix()] != a then o.mixed[usize(a - OG_PARAM)] = true
+            // From one of several: any of them may be let out here.
+            else if a == OG_ANY && !followed(f, i, j)
+                for q in 0..<o.leaked.len()
+                    o.leaked[q] = true
+
+    for (to, from) in ps
+        val a = o.of[from.ix()]
+
+        if a >= OG_PARAM && o.of[to.ix()] != a then o.mixed[usize(a - OG_PARAM)] = true
+end escaped_origins
+
+// Why origins `o` are not what `f` gives its pointers, or "": every operation's result and every value
+// passed is held to the table as it stands, and what the table says got out is found again from it.
+origins_audit(m: &Module, f: &Function, o: Origins) -> string
+    if f.noalias.is_empty() then return if o.of.is_empty() then "" else "a function with no noalias parameter has origins"
+
+    val ps = passes(m, f)
+
+    for v in 0..<f.values.len()
+        f.values[v].def match
+            DConst(_) -> if o.of[v] != OG_OUT then return s"value ${v} is a constant, and its origin is ${o.of[v]}"
+            DParam(b, k) ->
+                if b == f.entry() && join_origins(o.of[v], own_origin(f, k)) != o.of[v] then return s"parameter ${k} has origin ${o.of[v]}"
+            DResult(i, _) ->
+                made_origin(f, i, o.of) match
+                    Some(want) -> if holds_ptr(m, f, ValueId(u32(v))) && o.of[v] != want then return s"value ${v} has origin ${o.of[v]}, and its operation gives ${want}"
+                    None -> ()
+
+    for (to, from) in ps
+        if join_origins(o.of[to.ix()], o.of[from.ix()]) != o.of[to.ix()]
+            return s"value ${u32(to)} has origin ${o.of[to.ix()]}, and is passed one of origin ${o.of[from.ix()]}"
+
+    val again = Origins(o.of, buf_filled(f.noalias.len(), false), buf_filled(f.noalias.len(), false))
+
+    escaped_origins(m, f, ps, again)
+
+    for j in 0..<f.noalias.len()
+        if again.leaked[j] && !o.leaked[j] || again.mixed[j] && !o.mixed[j] then return s"noalias parameter ${f.noalias[j]} gets out, and was taken not to"
+
+    ""
+end origins_audit

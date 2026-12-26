@@ -1,0 +1,262 @@
+module org.emitcode.interp
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+
+// The effects promise (`docs/ir.md § Effects`, D2626). A function's `effects` say what a call of it may do,
+// and the optimiser merges, moves and deletes calls on their word, so a call that does more is undefined
+// behaviour (item 7). While a call of a function with fewer than all effects is in progress, what the run does
+// is held against them:
+//
+// - a read of memory that was there before the call, and is not `constant`, needs `reads`;
+// - such memory holding something else when the call returns than when it began needs `writes`, and so do
+//   heap memory the call made and left, and heap memory from before it that it freed;
+// - exposing an allocation from before the call needs `exposes`;
+// - an atomic, a fence, a volatile access, `ptr.from_exposed`, another thread's making or joining, and output
+//   need `sync`;
+// - a floating-point environment changed by the return needs `fpenv`, and so does an operation that reads one
+//   that is not the default, unless the function has `reads`;
+// - a trap needs `traps`, and ending the program or the thread `control`.
+//
+// A write is judged at the return because the caller can see no sooner: a function that puts back what it
+// changed has kept its word. The struct a function returns through memory is its caller's doing
+// (`Sig.passing`), so reaching it needs nothing. That a call never returns is seen by no finite run.
+//
+// Nothing here exists until a run calls a function with fewer than all effects.
+
+// What a byte of memory held before a call first wrote it: byte `off` of allocation `k`.
+private struct Saved
+    k: u32
+    off: u64
+    data: u8
+    poisoned: bool
+    frag: u64
+    fresh: bool
+
+// A call in progress of `f`, which has fewer than all effects.
+private struct Held
+    f: &Function
+    // The activation it is: its frame's, or 0 for a function outside the module.
+    serial: u64
+    // How many allocations there were before it.
+    first: usize
+    // The environment it began in, and the bytes of output written before it.
+    fround: u32
+    fflags: u32
+    said: usize
+    // Where it returns a struct: a provenance, or 0, and the bytes from offset `into` up to `past`.
+    ret: u32
+    into: u64
+    past: u64
+    // For each effect, the innermost call that lacks it, from this one outwards: its place and 1, or 0. So what
+    // a run does is held against the calls that may not do it and no others.
+    lacks: [7]u32
+    // What it overwrote, in order.
+    log: Buf[Saved] = buf()
+
+struct Promises
+    // The calls held to their effects, innermost last: the running thread's, by reference, and every
+    // thread's, by its number.
+    private now: Buf[Held]
+    private of: Buf[Buf[Held]]
+    // The first promise broken by the operation running, or "".
+    broken: string = ""
+
+    // The innermost call in progress without the effect `1 << b`: its place and 1, or 0.
+    private innermost(self, b: usize) -> usize = if self.now.is_empty() then 0 else usize(self.now[self.now.len() - 1].lacks[b])
+
+    // The innermost call in progress without effect `e`, by its place; `None` when there is none.
+    private lacking(self, e: Effects) -> Option[usize]
+        for b in 0..<EFFECT_NAMES.len
+            if (e >> u8(b)) & 1 != 0
+                val at = self.innermost(b)
+
+                return if at == 0 then None else Some(at - 1)
+
+        None
+
+    // Whether a call in progress lacks effect `e`.
+    lacks(self, e: Effects) -> bool = self.lacking(e).is_some()
+
+    private say(*self, f: &Function, e: Effects, what: string)
+        if self.broken != "" then return
+
+        for b in 0..<EFFECT_NAMES.len
+            if e == Effects(1) << u8(b) then self.broken = s"@${f.name} is called without the effect `${EFFECT_NAMES[b]}`, and ${what}"
+
+    // Says that `what` happened, which needs effect `e`.
+    needs(*self, e: Effects, what: string)
+        self.lacking(e) match
+            Some(x) -> self.say(self.now[x].f, e, what)
+            None -> ()
+
+    // An operation reads the environment, whose rounding mode is `fround`; its flags too if `flags`. That is
+    // memory the caller may have changed, unless it is the default, or the call set the mode itself.
+    reads_env(*self, fround: u32, flags: bool)
+        var at = self.innermost(4)
+
+        while at > 0
+            val h = self.now[at - 1]
+
+            at = if at == 1 then 0 else usize(self.now[at - 2].lacks[4])
+
+            if h.f.effects & EFF_READS == 0 && (h.fround != FENV_RNE && h.fround == fround || flags && h.fflags != 0)
+                self.say(h.f, EFF_FPENV, "reads the floating-point environment it was called in")
+
+    // A routine of the host raised `flags`. It may stand for an operation that ignores them (`frem` is `fmod` once it is
+    // legal), whose effect on them is unspecified (D545), so no call around it breaks a promise by them (D2750).
+    raised(*self, flags: u32)
+        for x in 0..<self.now.len()
+            if self.now[x].f.effects & EFF_FPENV != 0 then continue
+
+            var h = self.now[x]
+
+            h.fflags |= flags
+            self.now[x] = h
+
+    // Begins a call of `f`, whose activation is `serial`, with `first` allocations made, in the environment
+    // `fround` and `fflags` with `said` bytes of output written. `ret` is what it returns a struct through, of
+    // `size` bytes, and `base` the address of the allocation that reaches.
+    begin(*self, f: &Function, serial: u64, first: usize, fround: u32, fflags: u32, said: usize, ret: Option[(u32, u64, u64)])
+        val (k, into, size) = ret match
+            Some(r) -> r
+            None -> (0u32, 0u64, 0u64)
+
+        var lacks: [7]u32 = [0, 0, 0, 0, 0, 0, 0]
+
+        if !self.now.is_empty() then lacks = self.now[self.now.len() - 1].lacks
+
+        for b in 0..<EFFECT_NAMES.len
+            if (f.effects >> u8(b)) & 1 == 0 then lacks[b] = u32(self.now.len() + 1)
+
+        self.now.push(Held(f, serial, first, fround, fflags, said, k, into, into + size, lacks))
+
+    // Activation `from`, the innermost, goes on as activation `to`, which its tail call makes.
+    becomes(*self, from: u64, to: u64)
+        var x = self.now.len()
+
+        while x > 0
+            x -= 1
+
+            var h = self.now[x]
+
+            if h.serial != from then return
+
+            h.serial = to
+            self.now[x] = h
+
+    // Thread `from` stops running and thread `to` goes on, by number.
+    switch(*self, from: u32, to: u32)
+        while self.of.len() <= usize(from) || self.of.len() <= usize(to)
+            self.of.push(buf())
+
+        self.of[usize(from)] = self.now
+        self.now = self.of[usize(to)]
+
+    // The running thread's calls are over, however they ended.
+    forget(*self)
+        self.now = buf()
+
+    // An access of `n` bytes from byte `off` of allocation `k`, which is `a`; a write if `write`.
+    access(*self, k: u32, a: Alloc, off: u64, n: u64, write: bool)
+        if !write && a.constant then return
+
+        val e = if write then EFF_WRITES else EFF_READS
+        val b: usize = if write then 2 else 1
+        var at = self.innermost(b)
+
+        while at > 0
+            val h = self.now[at - 1]
+
+            at = if at == 1 then 0 else usize(self.now[at - 2].lacks[b])
+
+            // What a call made, every call around it made too.
+            if usize(k) >= h.first then return
+
+            // Where the call returns its struct, the calls around it may have been told nothing.
+            if h.ret == k + 1 && off >= h.into && off + n <= h.past then continue
+
+            if !write
+                self.say(h.f, e, s"reads ${bytes_text(n)} at offset ${off} of ${a.name}")
+                return
+
+            for j in usize(off)..<usize(off + n)
+                h.log.push(Saved(k, u64(j), a.data[j], a.poisoned[j], a.frag[j], a.fresh[j]))
+
+            // The calls around see what this one leaves, which is what they left before it.
+            return
+    end access
+
+    // Allocation `k`, which is `a`, is exposed for the first time.
+    exposes(*self, k: u32, a: Alloc)
+        self.lacking(EFF_EXPOSES) match
+            Some(x) if usize(k) < self.now[x].first -> self.say(self.now[x].f, EFF_EXPOSES, s"exposes ${a.name}")
+            _ -> ()
+
+    // Allocation `k`, which is `a`, is freed.
+    frees(*self, k: u32, a: Alloc)
+        self.lacking(EFF_WRITES) match
+            Some(x) if usize(k) < self.now[x].first -> self.say(self.now[x].f, EFF_WRITES, s"frees ${a.name}")
+            _ -> ()
+
+    // Ends the calls of activation `serial`, which returns with the allocations `allocs`, the environment
+    // `fround` and `fflags`, and `said` bytes of output written, each checked against what it leaves behind.
+    end_of(*self, serial: u64, allocs: Buf[Alloc], fround: u32, fflags: u32, said: usize)
+        while !self.now.is_empty()
+            val h = self.now[self.now.len() - 1]
+
+            if h.serial != serial then return
+
+            self.now.pop()
+
+            if h.f.effects & EFF_SYNC == 0 && said != h.said then self.say(h.f, EFF_SYNC, s"writes ${bytes_text(u64(said - h.said))} of output")
+
+            if h.f.effects & EFF_FPENV == 0 && (fround != h.fround || fflags != h.fflags)
+                self.say(h.f, EFF_FPENV, "changes the floating-point environment")
+
+            if h.f.effects & EFF_WRITES == 0
+                self.unwritten(h, allocs)
+                self.left(h, allocs)
+            else if h.f.effects & EFF_EXPOSES == 0
+                for k in h.first..<allocs.len()
+                    if allocs[k].live && allocs[k].kind == AkHeap && allocs[k].exposed then self.say(h.f, EFF_EXPOSES, s"exposes ${allocs[k].name}")
+    end end_of
+
+    // Checks that every byte call `h` wrote holds what it held before.
+    private unwritten(*self, h: Held, allocs: Buf[Alloc])
+        if h.log.is_empty() then return
+
+        var seen: Map[(u32, u64), bool] = map()
+
+        for s in h.log
+            if seen.get((s.k, s.off)).is_some() then continue
+
+            seen.put((s.k, s.off), true)
+
+            val a = allocs[usize(s.k)]
+
+            // Dead memory was freed, which was told then, or was a slot whose call is over.
+            if !a.live then continue
+
+            val j = usize(s.off)
+            val same = if s.poisoned then a.poisoned[j] && a.fresh[j] == s.fresh else !a.poisoned[j] && a.data[j] == s.data && a.frag[j] == s.frag
+
+            if !same
+                self.say(h.f, EFF_WRITES, s"leaves byte ${s.off} of ${a.name} changed")
+                return
+    end unwritten
+
+    // Checks that call `h` leaves no heap memory it made.
+    private left(*self, h: Held, allocs: Buf[Alloc])
+        for k in h.first..<allocs.len()
+            if allocs[k].live && allocs[k].kind == AkHeap
+                self.say(h.f, EFF_WRITES, s"leaves ${allocs[k].name} allocated")
+                return
+end Promises
+
+// What a run holds its calls against, with none in progress.
+no_promises() -> &Promises
+    val p: &Promises = Promises(buf(), buf())
+
+    p

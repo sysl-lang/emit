@@ -1,0 +1,215 @@
+module org.emitcode.ir
+
+// Every operation's descriptor (`docs/ir.md § Operations`): the properties passes, the verifier and
+// the rule engine ask about, as data. A property that depends on an operation's modes (an overflow
+// mode, `observe`, `volatile`) is computed from the `Op` value, so `desc` folds wherever its argument
+// is a constant.
+
+// The kind of the regions an operation owns, which says what a `break` or `continue` may name.
+enum RegionKind derives Hash
+    // Owns no regions.
+    RkNone
+    // An `if`'s arms: left only by `yield`.
+    RkArm
+    // A `loop`'s body: `break` leaves it and `continue` re-enters it.
+    RkLoop
+    // A `block`'s body: `break` leaves it.
+    RkBlock
+
+// Whether a `break` may name a region of kind `k`.
+breaks_out(k: RegionKind) -> bool = k == RkLoop || k == RkBlock
+
+// Whether a `continue` may name a region of kind `k`.
+continues(k: RegionKind) -> bool = k == RkLoop
+
+// How an operation's result types follow from its operands' types and its own name.
+enum ResultRule derives Eq, Hash
+    // No results.
+    RrNone
+    // The first operand's type.
+    RrFirst
+    // The first operand's type, then an `i1` in its shape: a `flag` mode's value and overflow bit.
+    RrFlagged
+    // An `i1` in the first operand's shape: a comparison.
+    RrPredicate
+    // The second operand's type: a `select`.
+    RrSecond
+    // The second operand's type, then an `i1`: a `cmpxchg`'s old value and whether it stored.
+    RrExchanged
+    // The second operand's type twice, then an `i1`: a `cmpxchg.pair`'s old halves and whether it stored.
+    RrExchangedPair
+    // The type the operation names.
+    RrTo(to: TypeId)
+    // The type the operation names, twice: a `load.atomic.pair`'s halves.
+    RrPair(to: TypeId)
+    // An integer as wide as the target's pointers, in the first operand's shape.
+    RrAddress
+    // A `ptr`.
+    RrPtr
+    // An `i32`: a reading of the floating-point environment.
+    RrI32
+    // The type of the first operand's lanes: a `vec.extract`.
+    RrLane
+    // A vector of the first operand's lanes, as many as the constant `mask` has: a `vec.shuffle`.
+    RrShuffled(mask: ConstId)
+    // The callee's results, in order.
+    RrCallee(callee: FuncId)
+    // The signature's results, in order.
+    RrSig(sig: SigId)
+    // The operation's own, written with it: a structured operation's.
+    RrOwn
+
+// What an operation is, apart from its operands. Every field but `results` means the same at every
+// level, and the skeleton's verifier reads them; `results` is the level's own typing rule (`R` is
+// `Level.Rule`): the IR's `ResultRule`, a target's operand kinds and register classes.
+struct OpDesc[R] derives Eq
+    // Its effects; a call's are its callee's, which only the module knows (`Module.inst_effects`).
+    effects: Effects
+    // Whether its first two operands may be swapped without changing any result or effect.
+    commutative: bool
+    // Whether it ends a block.
+    terminator: bool
+    // Whether it names blocks to go to (a branch's successors).
+    targets: bool
+    // The kind of its regions, and how many it may own.
+    regions: RegionKind
+    min_regions: u32
+    max_regions: u32
+    // Whether its regions may not use values defined outside them.
+    isolated: bool
+    // How many operands it takes, or -1 where the count is the operation's own.
+    operands: i32
+    // How its result types follow.
+    results: R
+
+    // Whether it has no effects: it may be moved, merged, speculated or deleted when unused.
+    pure(self) -> bool = self.effects == 0
+
+    // Whether it owns regions.
+    structured(self) -> bool = self.regions != RkNone
+end OpDesc
+
+private ovf_effects(m: Ovf) -> Effects = if m is OvTrap(_) then EFF_TRAPS else 0
+
+private ovf_results(m: Ovf) -> ResultRule = if m is OvFlag(_) then RrFlagged else RrFirst
+
+// `dyn` reads the environment and `observe` writes it, so either is the `fpenv` effect (D540).
+private fp_effects(env: FpEnv) -> Effects = if fp_touches(env) then EFF_FPENV else 0
+
+// An operation that owns no regions and does not end a block.
+private plain(effects: Effects, commutative: bool, operands: i32, results: ResultRule) -> OpDesc[ResultRule] =
+    OpDesc(effects, commutative, false, false, RkNone, 0, 0, false, operands, results)
+
+// A terminator, with targets or without.
+private ender(effects: Effects, targets: bool, operands: i32) -> OpDesc[ResultRule] =
+    OpDesc(effects, false, true, targets, RkNone, 0, 0, false, operands, RrNone)
+
+// A structured operation owning `min` to `max` regions of kind `k`.
+private holder(k: RegionKind, min: u32, max: u32, operands: i32) -> OpDesc[ResultRule] =
+    OpDesc(EFF_CONTROL, false, false, false, k, min, max, false, operands, RrOwn)
+
+// The descriptor of `op`.
+desc(op: Op) -> OpDesc[ResultRule] = op match
+    OpArith(k, m) -> plain(ovf_effects(m), k != ArSub, 2, ovf_results(m))
+    OpCarry(k, m) -> plain(ovf_effects(m), k == CyAdd, 3, ovf_results(m))
+    OpNeg(m) -> plain(ovf_effects(m), false, 1, ovf_results(m))
+    OpAbs(m) -> plain(ovf_effects(m), false, 1, ovf_results(m))
+    OpDiv(_, m) -> plain(if m == DmTrap then EFF_TRAPS else 0, false, 2, RrFirst)
+    OpBit(_) -> plain(0, true, 2, RrFirst)
+    OpNot -> plain(0, false, 1, RrFirst)
+    OpShift(_, _) -> plain(0, false, 2, RrFirst)
+    OpCount(k) -> plain(0, false, if k == CtRotl || k == CtRotr then 2 else 1, RrFirst)
+    OpMinMax(_) -> plain(0, true, 2, RrFirst)
+    OpMulHigh(_) -> plain(0, true, 2, RrFirst)
+    OpCmp(cc) -> plain(0, cc == CcEq || cc == CcNe, 2, RrPredicate)
+    OpCmpBorrow(_) -> plain(0, false, 3, RrPredicate)
+    OpSelect -> plain(0, false, 3, RrSecond)
+    OpExt(_, to) -> plain(0, false, 1, RrTo(to))
+    OpTrunc(_, to) -> plain(0, false, 1, RrTo(to))
+    OpFreeze -> plain(0, false, 1, RrFirst)
+    // No effect: it is never merged or moved because it has no result, and passes keep what they do not
+    // rewrite.
+    OpAssume -> plain(0, false, 1, RrNone)
+    OpFBin(k, env) -> plain(fp_effects(env), !(k == FbSub || k == FbDiv || k == FbRem), 2, RrFirst)
+    OpFUn(_, env) -> plain(fp_effects(env), false, 1, RrFirst)
+    OpFma(env) -> plain(fp_effects(env), true, 3, RrFirst)
+    OpFCmp(p, _, env) -> plain(fp_effects(env), fpred_symmetric(p), 2, RrPredicate)
+    OpFExt(to, env) -> plain(fp_effects(env), false, 1, RrTo(to))
+    OpFTrunc(to, env) -> plain(fp_effects(env), false, 1, RrTo(to))
+    OpFToI(_, m, to, env) -> plain(fp_effects(env) | (if m == FiTrap then EFF_TRAPS else 0), false, 1, RrTo(to))
+    OpIToF(_, to, env) -> plain(fp_effects(env), false, 1, RrTo(to))
+    OpBitcast(to) -> plain(0, false, 1, RrTo(to))
+    OpVecSplat(to) -> plain(0, false, 1, RrTo(to))
+    OpVecExtract -> plain(0, false, 2, RrLane)
+    OpVecInsert -> plain(0, false, 3, RrFirst)
+    OpVecShuffle(mask) -> plain(0, false, 2, RrShuffled(mask))
+    OpFenvRound -> plain(EFF_FPENV, false, 0, RrI32)
+    OpFenvSetRound -> plain(EFF_FPENV, false, 1, RrNone)
+    OpFenvFlags -> plain(EFF_FPENV, false, 0, RrI32)
+    OpFenvSetFlags -> plain(EFF_FPENV, false, 1, RrNone)
+    OpPtrAdd(_) -> plain(0, false, 2, RrFirst)
+    OpPtrAddr -> plain(0, false, 1, RrAddress)
+    OpPtrExpose -> plain(EFF_EXPOSES, false, 1, RrAddress)
+    OpPtrFromExposed(to) -> plain(EFF_EXPOSES, false, 1, RrTo(to))
+    OpPtrWithAddr -> plain(0, false, 2, RrFirst)
+    // A load read as anything but pointers exposes the allocations of the pointer fragments among its
+    // bytes (`docs/ir.md § Pointers and provenance`). The descriptor cannot see what `t` is, so it
+    // says `exposes` for every load; `Module.inst_effects` drops it for a load of pointers.
+    // `indet` changes no effect: the values it chooses are not written back.
+    OpLoad(t, _, volatile, _) -> plain(EFF_READS | EFF_EXPOSES | (if volatile then EFF_SYNC else 0), false, 1, RrTo(t))
+    OpStore(_, volatile) -> plain(EFF_WRITES | (if volatile then EFF_SYNC else 0), false, 2, RrNone)
+    // Every atomic operation and fence synchronises; one that reads exposes as a load does, which
+    // `Module.inst_effects` drops where it reads pointers.
+    OpLoadAtomic(t, _, _, _) -> plain(EFF_READS | EFF_EXPOSES | EFF_SYNC, false, 1, RrTo(t))
+    OpStoreAtomic(_, _, _) -> plain(EFF_WRITES | EFF_SYNC, false, 2, RrNone)
+    OpRmw(_, _, _, _) -> plain(EFF_READS | EFF_WRITES | EFF_EXPOSES | EFF_SYNC, false, 2, RrSecond)
+    OpCmpxchg(_, _, _, _, _) -> plain(EFF_READS | EFF_WRITES | EFF_EXPOSES | EFF_SYNC, false, 3, RrExchanged)
+    OpFence(_, _) -> plain(EFF_SYNC, false, 0, RrNone)
+    OpLoadAtomicPair(t, _, _, _) -> plain(EFF_READS | EFF_EXPOSES | EFF_SYNC, false, 1, RrPair(t))
+    OpStoreAtomicPair(_, _, _) -> plain(EFF_WRITES | EFF_SYNC, false, 3, RrNone)
+    OpCmpxchgPair(_, _, _, _, _) -> plain(EFF_READS | EFF_WRITES | EFF_EXPOSES | EFF_SYNC, false, 5, RrExchangedPair)
+    OpAddr(_) -> plain(0, false, 0, RrPtr)
+    OpAlloca(_) -> plain(EFF_WRITES, false, 1, RrPtr)
+    OpCopy(_, _) -> plain(EFF_READS | EFF_WRITES, false, 3, RrNone)
+    OpFill(_) -> plain(EFF_WRITES, false, 3, RrNone)
+    // Both read and write memory, so no access moves across either (`docs/ir.md § Memory`).
+    OpStackSave -> plain(EFF_READS | EFF_WRITES, false, 0, RrPtr)
+    OpStackRestore -> plain(EFF_READS | EFF_WRITES, false, 1, RrNone)
+    // A write of every byte of its slot, and of nothing else.
+    OpSlotEnd(_) -> plain(EFF_WRITES, false, 0, RrNone)
+    // `va.start` writes its `va_list`; `va.arg` reads the argument and moves the list past it; `va.copy`
+    // reads one list and writes the other; `va.end` ends its list's life, a write.
+    OpVaStart -> plain(EFF_WRITES, false, 1, RrNone)
+    OpVaArg(t) -> plain(EFF_READS | EFF_WRITES, false, 1, RrTo(t))
+    // It reads the argument and writes both the destination and the list.
+    OpVaArgInto(_) -> plain(EFF_READS | EFF_WRITES, false, 2, RrNone)
+    OpVaCopy -> plain(EFF_READS | EFF_WRITES, false, 2, RrNone)
+    OpVaEnd -> plain(EFF_WRITES, false, 1, RrNone)
+    OpCall(callee) -> plain(EFF_ALL, false, -1, RrCallee(callee))
+    OpCallIndirect(s) -> plain(EFF_ALL, false, -1, RrSig(s))
+    OpIf -> holder(RkArm, 1, 2, 1)
+    OpLoop -> holder(RkLoop, 1, 1, -1)
+    OpBlock -> holder(RkBlock, 1, 1, 0)
+    OpBr -> ender(EFF_CONTROL, true, 0)
+    OpBrIf -> ender(EFF_CONTROL, true, 1)
+    OpSwitch -> ender(EFF_CONTROL, true, -1)
+    OpBrLabel -> ender(EFF_CONTROL, true, 1)
+    OpRet -> ender(EFF_CONTROL, false, -1)
+    OpTailCall(_) -> ender(EFF_ALL, false, -1)
+    OpTrap -> ender(EFF_TRAPS | EFF_CONTROL, false, 0)
+    OpUnreachable -> ender(EFF_CONTROL, false, 0)
+    OpYield -> ender(EFF_CONTROL, false, -1)
+    OpBreak(_) -> ender(EFF_CONTROL, false, -1)
+    OpContinue(_) -> ender(EFF_CONTROL, false, -1)
+end desc
+
+// Whether float predicate `p` gives the same answer with its operands swapped: equality, inequality
+// and (un)orderedness do; the ordering predicates do not.
+fpred_symmetric(p: FPred) -> bool = p match
+    FpOeq -> true
+    FpOne -> true
+    FpOrd -> true
+    FpUeq -> true
+    FpUne -> true
+    FpUno -> true
+    _ -> false

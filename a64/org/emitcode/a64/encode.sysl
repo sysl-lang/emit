@@ -1,0 +1,1390 @@
+module org.emitcode.a64
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.encoding.push_u32_le
+import sysl.math.max
+import sysl.slices.align_up
+import org.emitcode.ir.{Module, Sym, SymGlobal, SymFunc, SymLabel, BlockId}
+import org.emitcode.backend.{NOREG, Field, fl, encode_pattern, signed_field}
+
+// AArch64's machine-code encoder (`docs/aarch64.md § Encoding`, D171–D178): final MIR in, a text
+// section out — little-endian 32-bit words, the fixups the encoder cannot resolve, and where each
+// function starts. Every instruction is drawn as the Arm ARM draws it, a bit pattern with lettered
+// fields (D155), so the encoder states each form once. Branches inside a function are resolved here,
+// relaxed to a fixed point when a short one cannot reach; every reference out of the function is a
+// fixup, which the object writer maps to its format's relocation without knowing an instruction.
+
+// -- the forms ----------------------------------------------------------------------------------------
+
+// Add, subtract and their flag-setting forms, shifted register: `x` subtracts, `y` sets the flags.
+val P_ADDS: string = "sxy01011hh0mmmmmiiiiiinnnnnddddd"
+// The 64-bit ones, second register a `w` one extended as `e` says (P_LDSTR) and shifted by `i`: registers
+// `n` and `d` are `sp` at 31, but `d` where the flags are set.
+val P_ADDX: string = "1xy01011001mmmmmeeeiiinnnnnddddd"
+// The logical ones, shifted register: `x` is the operation (and, orr, eor, ands), `N` inverts `m`.
+val P_LOGS: string = "sxx01010hhNmmmmmiiiiiinnnnnddddd"
+// Add and subtract of a 12-bit immediate, shifted left by 12 when `h` is set.
+val P_ADDI: string = "sxy100010hiiiiiiiiiiiinnnnnddddd"
+// The logical ones of a bitmask immediate.
+val P_LOGI: string = "sxx100100Nrrrrrrttttttnnnnnddddd"
+// `sbfm` (`x` 00) and `ubfm` (`x` 10).
+val P_BFM: string = "sxx100110Nrrrrrrttttttnnnnnddddd"
+val P_EXTR: string = "s00100111N0mmmmmttttttnnnnnddddd"
+// `madd` and `msub` (`o`).
+val P_MADD: string = "s0011011000mmmmmoaaaaannnnnddddd"
+// `smulh`, `umulh` (`u`).
+val P_MULH: string = "10011011u10mmmmm011111nnnnnddddd"
+// `smull`, `umull`: `smaddl` and `umaddl` adding `xzr`; `o` makes them `smnegl` and `umnegl`.
+val P_MULL: string = "10011011u01mmmmmo11111nnnnnddddd"
+// `ngc` and `ngcs` (`f`): `sbc` and `sbcs` from `xzr`.
+val P_NGC: string = "s1f11010000mmmmm00000011111ddddd"
+// `adc` and `sbc` (`x` 1), setting the flags with `f`.
+val P_ADC: string = "sxf11010000mmmmm000000nnnnnddddd"
+// `ccmp` of a register and of a five-bit immediate; `v` is the flags where the condition fails.
+val P_CCMP: string = "s1111010010mmmmmcccc00nnnnn0vvvv"
+val P_CCMPI: string = "s1111010010iiiiicccc10nnnnn0vvvv"
+val P_CCMNI: string = "s0111010010iiiiicccc10nnnnn0vvvv"
+// The two-source data operations: `udiv` 000010, `sdiv` 000011, `lslv` 001000 …
+val P_DP2: string = "s0011010110mmmmmkkkkkknnnnnddddd"
+// The one-source ones: `rbit` 000000, `rev` 000010 (w) or 000011 (x), `clz` 000100.
+val P_DP1: string = "s101101011000000kkkkkknnnnnddddd"
+// `csel` (`x` 0, `z` 00), `csinc` (0, 01), `csneg` (1, 01).
+val P_CSEL: string = "sx011010100mmmmmcccczznnnnnddddd"
+// `movn` (`x` 00), `movz` (10), `movk` (11); `h` is the shift over 16.
+val P_MOVW: string = "sxx100101hhiiiiiiiiiiiiiiiiddddd"
+// A load or store of `z` (the log₂ of its bytes) with an unsigned offset scaled by its size; `v` says
+// the register is a floating-point one.
+val P_LDSTU: string = "zz111v01ooiiiiiiiiiiiinnnnnttttt"
+// The same with a signed 9-bit byte offset: unscaled (`p` 00), after (01) or before (11) moving the base.
+val P_LDSTI: string = "zz111v00oo0iiiiiiiiippnnnnnttttt"
+// The same with a register offset, shifted left by the access's size when `S` is set: `e` says an `x` register
+// (011), or a `w` one zero-extended (010) or sign-extended (110).
+val P_LDSTR: string = "zz111v00oo1mmmmmeeeS10nnnnnttttt"
+// A pair of registers, x (`z` 10, `v` 0), w (00, 0), s (00, 1), d (01, 1) or q (10, 1): `w` 010 at an offset, 011 before moving
+// the base, 001 after; `L` loads.
+val P_LDSTP: string = "zz101vwwwLiiiiiiiuuuuunnnnnttttt"
+// Floating point; `t` is the format, 00 for `s` and 01 for `d`. Two sources: `fmul` 0000, `fdiv` 0001,
+// `fadd` 0010, `fsub` 0011, `fmax` 0100, `fmin` 0101, `fmaxnm` 0110, `fminnm` 0111.
+val P_FP2: string = "00011110tt1mmmmmkkkk10nnnnnddddd"
+// One source: `fmov` 000000, `fabs` 000001, `fneg` 000010, `fsqrt` 000011, `fcvt` to `s` 000100 and to
+// `d` 000101 (`t` is then the source's format).
+val P_FP1: string = "00011110tt1kkkkkk10000nnnnnddddd"
+// `fmadd`: `a` + `n` × `m`.
+val P_FMADD: string = "00011111tt0mmmmm0aaaaannnnnddddd"
+val P_FCMP: string = "00011110tt1mmmmm001000nnnnn00000"
+// `fcmpe`: `fcmp` with bit 4 set.
+val P_FCMPE: string = "00011110tt1mmmmm001000nnnnn10000"
+// `mrs xt, fpcr` / `msr fpcr, xt`: `L` is 1 to read; `r` is 0 for `fpcr` (op2 0), 1 for `fpsr` (op2 1).
+val P_SYSFP: string = "1101010100L110110100010000rttttt"
+// `fccmp`: the flags of comparing `n` with `m` where condition `c` holds, else `v`.
+val P_FCCMP: string = "00011110tt1mmmmmcccc01nnnnn0vvvv"
+val P_FCSEL: string = "00011110tt1mmmmmcccc11nnnnnddddd"
+// Between the two register files, the general one `w` or `x` by `s`: `scvtf` (`r` 00, `k` 010),
+// `ucvtf` (00, 011), `fcvtzs` (11, 000), `fcvtzu` (11, 001), `fmov` to general (00, 110) and from it
+// (00, 111).
+val P_FPINT: string = "s0011110tt1rrkkk000000nnnnnddddd"
+// `cnt v.8b` and `addv b, v.8b`.
+val P_CNT: string = "0000111000100000010110nnnnnddddd"
+val P_ADDV: string = "0000111000110001101110nnnnnddddd"
+// The vector ones, all on 128 bits (D2506). Three registers: `z` is the log₂ of a lane's bytes, `u` and `k`
+// the operation; for floating point `z` is an operation bit and the format; for the bitwise ones, whose
+// `k` is 00011, `u` and `z` are the operation.
+val P_V3: string = "01u01110zz1mmmmmkkkkk1nnnnnddddd"
+// Two registers, `z` the same way.
+val P_V2: string = "01u01110zz10000kkkkk10nnnnnddddd"
+// A shift by an immediate: `i` is a lane's bits plus the amount left, or twice them less the amount right.
+val P_VSHI: string = "01u011110iiiiiiikkkkk1nnnnnddddd"
+// The permutes of two registers: `z` is the log₂ of a lane's bytes, `k` which.
+val P_VPERM: string = "01001110zz0mmmmm0kkk10nnnnnddddd"
+// The moves of one lane: `i` is the lane's number above a one at the place its size gives. `dup` from a
+// general register (`k` 0001) and into a vector (0000), `ins` from a general register (0011).
+val P_VDUP: string = "01001110000iiiii0kkkk1nnnnnddddd"
+// `ins` from lane 0 of a vector.
+val P_VINS: string = "01101110000iiiii000001nnnnnddddd"
+// `umov` (`k` 0111), into `x` where `q`, and `smov` (0101) into `w`.
+val P_VOUT: string = "0q001110000iiiii0kkkk1nnnnnddddd"
+// `dup` of a lane into a floating-point register.
+val P_VDUPS: string = "01011110000iiiii000001nnnnnddddd"
+// A constant in every lane, `o` and `k` (`op` and `cmode`) saying how the byte `a`:`b` is spread over one.
+val P_VIMM: string = "01o0111100000aaakkkk01bbbbbddddd"
+// A multiplication by an element of `m`, whose number is `h`:`l`.
+val P_VELT: string = "01u011111zlmmmmmkkkkh0nnnnnddddd"
+// `fmov` of an 8-bit immediate.
+val P_FMOVI: string = "00011110tt1iiiiiiii10000000ddddd"
+val P_B: string = "000101iiiiiiiiiiiiiiiiiiiiiiiiii"
+val P_BL: string = "100101iiiiiiiiiiiiiiiiiiiiiiiiii"
+val P_BCOND: string = "01010100iiiiiiiiiiiiiiiiiii0cccc"
+// `cbz` and `cbnz` (`x`).
+val P_CB: string = "s011010xiiiiiiiiiiiiiiiiiiittttt"
+// `tbz` and `tbnz` (`x`) of bit `b`:`j`.
+val P_TB: string = "b011011xjjjjjiiiiiiiiiiiiiittttt"
+val P_RET: string = "1101011001011111000000nnnnn00000"
+val P_BLR: string = "1101011000111111000000nnnnn00000"
+val P_BR: string = "1101011000011111000000nnnnn00000"
+val P_BRK: string = "11010100001iiiiiiiiiiiiiiii00000"
+// `adrp`, its page left for a fixup.
+val P_ADRP: string = "1ll10000hhhhhhhhhhhhhhhhhhhddddd"
+// The atomics, `z` the log₂ of their bytes. `ldar`, LRCPC's `ldapr`, and `stlr`.
+val P_LDAR: string = "zz00100011011111111111nnnnnttttt"
+val P_LDAPR: string = "zz11100010111111110000nnnnnttttt"
+val P_STLR: string = "zz00100010011111111111nnnnnttttt"
+// LSE's read-modify-writes: `a` acquires, `r` releases; `o` with `k` 000 is `swp`, and without it `k`
+// is `ldadd` 000, `ldclr` 001, `ldeor` 010, `ldset` 011, `ldsmax` 100, `ldsmin` 101, `ldumax` 110,
+// `ldumin` 111.
+val P_LDOP: string = "zz111000ar1sssssokkk00nnnnnttttt"
+// `cas` and `casp` (`z` 1 for `x` pairs): `L` acquires, `R` releases.
+val P_CAS: string = "zz0010001L1sssssR11111nnnnnttttt"
+val P_CASP: string = "0z0010000L1sssssR11111nnnnnttttt"
+// `dmb ish` and `dmb ishld`.
+val W_DMB_ISH: u32 = 0xd5033bbf
+val W_DMB_ISHLD: u32 = 0xd50339bf
+
+// -- fixups ---------------------------------------------------------------------------------------------
+
+// What a fixup asks the object writer to fill in (D172). Each names a field and what goes in it; the
+// writer has one relocation per kind and format.
+enum FixKind derives Hash
+    // `bl`: the distance to the target in words, 26 bits.
+    FkCall26
+    // `adrp`: the distance to the 4 KiB page of target + addend, in pages, 21 bits.
+    FkPage21
+    // `add`: the low 12 bits of target + addend.
+    FkPageOff12
+    // `adrp`: the page of the target's GOT entry.
+    FkGotPage21
+    // `ldr x`: the low 12 bits of the GOT entry's address, scaled by 8.
+    FkGotPageOff12
+    // `adrp`: the page of the slot holding a thread-local's descriptor address (D617).
+    FkTlvPage21
+    // `ldr x`: the low 12 bits of that slot's address, scaled by 8.
+    FkTlvPageOff12
+
+fix_kind_name(k: FixKind) -> string = k match
+    FkCall26 -> "call26"
+    FkPage21 -> "page21"
+    FkPageOff12 -> "pageoff12"
+    FkGotPage21 -> "got.page21"
+    FkGotPageOff12 -> "got.pageoff12"
+    FkTlvPage21 -> "tlv.page21"
+    FkTlvPageOff12 -> "tlv.pageoff12"
+
+// What a fixup points at: a global or a function of the module, or a routine of the platform's runtime
+// by its C name (`memcpy`, `__chkstk_darwin`).
+enum FixTarget derives Eq, Hash
+    FtSym(s: Sym)
+    FtName(name: string)
+
+// One reference the encoder leaves to the linker: the instruction at byte `at` of the section.
+struct Fixup derives Eq
+    at: u32
+    kind: FixKind
+    target: FixTarget
+    addend: i64
+
+// Where a function's code is in the section.
+struct FuncCode derives Eq
+    name: string
+    at: u32
+    size: u32
+    // Where each of its labels is, in bytes from its start.
+    labels: Buf[u32] = buf()
+
+// A module's code: its bytes, the fixups in them by ascending offset, each defined function's place, and the alignment the
+// section needs for its functions to have theirs.
+struct TextSection
+    bytes: Buf[u8]
+    fixups: Buf[Fixup]
+    funcs: Buf[FuncCode]
+    align: u32 = 4
+
+// -- a function before its branches are resolved -----------------------------------------------------------
+
+// The branches a function's blocks end in, each with its reach (D176).
+enum BrKind derives Hash
+    // `b`: 26 bits of words, ±128 MiB. It never relaxes.
+    BkB
+    // `b.cond`: 19 bits, ±1 MiB; inverted by bit 0, its condition's low bit.
+    BkBcond
+    // `cbz`, `cbnz`: 19 bits; inverted by bit 24.
+    BkCb
+    // `tbz`, `tbnz`: 14 bits, ±32 KiB; inverted by bit 24.
+    BkTb
+
+// The bits of a branch's offset field.
+br_bits(k: BrKind) -> u32 = k match
+    BkB -> 26
+    BkBcond -> 19
+    BkCb -> 19
+    BkTb -> 14
+
+br_name(k: BrKind) -> string = k match
+    BkB -> "b"
+    BkBcond -> "b.cond"
+    BkCb -> "cbz"
+    BkTb -> "tbz"
+
+// Whether a branch of kind `k` reaches `d` bytes from itself.
+br_reaches(k: BrKind, d: i64) -> bool
+    val half = i64(1) << i64(br_bits(k) + 1)
+
+    d % 4 == 0 && d >= -half && d <= half - 4
+
+// Branch word `w` of kind `k` with its condition inverted.
+br_invert(k: BrKind, w: u32) -> u32 = k match
+    BkB -> w
+    BkBcond -> w ^ 1
+    BkCb -> w ^ (u32(1) << 24)
+    BkTb -> w ^ (u32(1) << 24)
+
+// Branch word `w` of kind `k` reaching `d` bytes, which it reaches.
+br_place(k: BrKind, w: u32, d: i64) -> u32
+    val field = u32(u64.wrap(d >> 2) & ((u64(1) << u64(br_bits(k))) - 1))
+
+    if k == BkB then w | field else w | (field << 5)
+
+// A piece of a function's code: a word, a word with a fixup, or a branch to a block by its place in the
+// layout, its offset field still zero.
+enum Piece
+    PcWord(w: u32)
+    PcFix(w: u32, kind: FixKind, target: FixTarget, addend: i64)
+    PcBranch(k: BrKind, w: u32, to: u32)
+    // The `nop`s up to the next multiple of `to` bytes from the function's start, or none where that is more than
+    // `skip` bytes away (D2620, D2621).
+    PcAlign(to: u32, skip: u32)
+
+// How many bytes of padding a `PcAlign(to, skip)` at `at` bytes from the function's start is.
+align_bytes(at: i64, to: u32, skip: u32) -> i64
+    val n = i64(align_up(u64(at), u64(to))) - at
+
+    if n > i64(skip) then 0 else n
+
+// A function's code in pieces: `starts[b]` is the first piece of the `b`th block of the layout.
+struct Body
+    name: string
+    pieces: Buf[Piece]
+    starts: Buf[u32]
+    names: Buf[string]
+    // The piece each of the function's labels is at, by number.
+    labels: Buf[u32] = buf()
+    // What the function's start is a multiple of in the section: 4, or the largest alignment one of its blocks asks for, so
+    // that a multiple of it from the function's start is one in memory.
+    align: u32 = 4
+
+// A function's resolved code, its fixups at section offsets, and its labels in bytes from its start.
+struct Resolved
+    words: Buf[u32]
+    fixups: Buf[Fixup]
+    labels: Buf[u32] = buf()
+
+// The offset of every piece and, last, the end, with the branches `long` marks taking two words and each alignment
+// the padding it needs there.
+private offsets(b: Body, long: Buf[bool]) -> Buf[i64]
+    var out: Buf[i64] = buf()
+    var at: i64 = 0
+
+    for p in 0..<b.pieces.len()
+        out.push(at)
+        at += b.pieces[p] match
+            PcAlign(to, skip) -> align_bytes(at, to, skip)
+            _ -> if long[p] then 8 else 4
+
+    out.push(at)
+    out
+
+// Where block `t` starts.
+private block_at(b: Body, offs: Buf[i64], t: u32) -> i64 = offs[usize(b.starts[usize(t)])]
+
+// Resolves `b`'s branches at section offset `at`: a short conditional branch that cannot reach becomes the
+// inverted branch over a `b`, until no branch changes; a `b` that cannot reach is refused. Padding is measured anew each
+// round and may shrink, but a branch once long stays long, so this ends, and it ends only when every short branch reaches with
+// the padding as it is written.
+resolve(b: Body, at: u32) -> Result[Resolved, string]
+    var long: Buf[bool] = buf()
+
+    for _ in b.pieces
+        long.push(false)
+
+    var offs = offsets(b, long)
+
+    loop
+        var changed = false
+
+        for p in 0..<b.pieces.len()
+            b.pieces[p] match
+                PcBranch(k, _, t) ->
+                    if k != BkB && !long[p] && !br_reaches(k, block_at(b, offs, t) - offs[p])
+                        long[p] = true
+                        changed = true
+                _ -> ()
+
+        if !changed then break
+
+        offs = offsets(b, long)
+
+    var words: Buf[u32] = buf()
+    var fixups: Buf[Fixup] = buf()
+
+    for p in 0..<b.pieces.len()
+        b.pieces[p] match
+            PcWord(w) -> words.push(w)
+            PcAlign(_, _) ->
+                for _ in 0..<(offs[p + 1] - offs[p]) / 4
+                    words.push(W_NOP)
+            PcFix(w, kind, target, addend) ->
+                fixups.push(Fixup(at + u32(offs[p]), kind, target, addend))
+                words.push(w)
+            PcBranch(k, w, t) ->
+                var from = offs[p]
+                var word = w
+                var kind = k
+
+                if long[p]
+                    words.push(br_place(k, br_invert(k, w), 8))
+                    from += 4
+                    word = 0x14000000
+                    kind = BkB
+
+                words.push(if kind == BkB then place_branch(b.name, b.names[usize(t)], block_at(b, offs, t) - from, word)? else br_place(kind, word, block_at(b, offs, t) - from))
+
+    var labels: Buf[u32] = buf()
+
+    for p in b.labels
+        labels.push(u32(offs[usize(p)]))
+
+    Ok(Resolved(words, fixups, labels))
+end resolve
+
+// `b` word `w` reaching `d` bytes to block `to` of function `f`, or the refusal: a function of more than
+// 128 MiB has no veneer to reach further.
+place_branch(f: string, to: string, d: i64, w: u32) -> Result[u32, string]
+    if !br_reaches(BkB, d) then return Err(s"@${f}: the branch to ^${to} is ${d} bytes away, beyond the reach of b")
+
+    Ok(br_place(BkB, w, d))
+
+// -- registers and immediates ------------------------------------------------------------------------------
+
+// A register field where 31 is the zero register.
+private rz(r: PReg, what: string) -> Result[u64, string]
+    if r <= 30 then return Ok(u64(r))
+
+    if r == XZR then return Ok(31)
+
+    if r == SP then return Err(what + " cannot be sp")
+
+    Err(what + s" is not a register (${r})")
+
+// A register field where 31 is the stack pointer.
+private rs(r: PReg, what: string) -> Result[u64, string]
+    if r <= 30 then return Ok(u64(r))
+
+    if r == SP then return Ok(31)
+
+    if r == XZR then return Err(what + " cannot be xzr")
+
+    Err(what + s" is not a register (${r})")
+
+// Register `k` of `xs`, named `what`.
+private reg(xs: []const PReg, k: usize, what: string) -> Result[PReg, string]
+    if k >= xs.len then return Err(what + " is missing")
+
+    Ok(xs[k])
+
+// A floating-point register field: `v0`–`v31`.
+private rv(r: PReg, what: string) -> Result[u64, string]
+    if is_vreg(r) then return Ok(u64(r - V0))
+
+    Err(what + s" is not a floating-point register (${preg_name(r, RcGpr64)})")
+
+private d0v(d: []const PReg) -> Result[u64, string] = rv(reg(d, 0, "the result")?, "the result")
+private uv(u: []const PReg, k: usize) -> Result[u64, string] = rv(reg(u, k, s"operand ${k}")?, s"operand ${k}")
+
+// The format field of a floating-point instruction.
+private ft(z: Fz) -> u64 = if z == FzD then 1 else 0
+
+private d0z(d: []const PReg) -> Result[u64, string] = rz(reg(d, 0, "the result")?, "the result")
+private d0s(d: []const PReg) -> Result[u64, string] = rs(reg(d, 0, "the result")?, "the result")
+private uz(u: []const PReg, k: usize) -> Result[u64, string] = rz(reg(u, k, s"operand ${k}")?, s"operand ${k}")
+private us(u: []const PReg, k: usize) -> Result[u64, string] = rs(reg(u, k, s"operand ${k}")?, s"operand ${k}")
+
+private sf(sz: Sz) -> u64 = if sz == SzX then 1 else 0
+
+private bit_of(b: bool) -> u64 = if b then 1 else 0
+
+// An atomic's size field: the log₂ of its bytes.
+private atomic_size(a: Access) -> u64 = u64(log2(u64(access_bytes(a))))
+
+// The `opc` field of an LSE read-modify-write; `swp` is told apart by `o3`.
+private ldop_code(k: LdOpK) -> u64 = k match
+    LkAdd -> 0
+    LkClr -> 1
+    LkEor -> 2
+    LkSet -> 3
+    LkSmax -> 4
+    LkSmin -> 5
+    LkUmax -> 6
+    LkUmin -> 7
+    LkSwp -> 0
+
+// An add or subtract immediate as its shift flag and its 12 bits.
+private arith_fields(v: u64) -> Result[(u64, u64), string]
+    if v <= 4095 then return Ok((0, v))
+
+    if (v & 0xfff) == 0 && (v >> 12) <= 4095 then return Ok((1, v >> 12))
+
+    Err(s"immediate ${v} is not 12 bits, shifted by 0 or 12")
+
+private rot_left(p: u64, r: u32, e: u32) -> u64
+    if r == 0 then return p
+
+    val mask = if e == 64 then ~u64(0) else (u64(1) << u64(e)) - 1
+
+    ((p << u64(r)) | (p >> u64(e - r))) & mask
+
+// A bitmask immediate of `bits` bits as `N`, `immr` and `imms`: the element size, the run of ones, and
+// the rotation that places it.
+logical_fields(v: u64, bits: u32) -> Result[(u64, u64, u64), string]
+    if !is_logical_imm(v, bits) then return Err(s"immediate ${hex(v)} is not a logical immediate of ${bits} bits")
+
+    var x = low(v, bits)
+
+    if bits == 32 then x = x | (x << 32)
+
+    var e: u32 = 64
+
+    while e > 2
+        val half = e / 2
+        val m = (u64(1) << u64(half)) - 1
+
+        if (x & m) != ((x >> u64(half)) & m) then break
+
+        e = half
+
+    val mask = if e == 64 then ~u64(0) else (u64(1) << u64(e)) - 1
+    val p = x & mask
+    var ones: u32 = 0
+
+    for i in 0..<e
+        if ((p >> u64(i)) & 1) != 0 then ones += 1
+
+    val run = if ones == 64 then ~u64(0) else (u64(1) << u64(ones)) - 1
+    var r: u32 = 0
+
+    while rot_left(p, r, e) != run
+        r += 1
+
+    val imms = ((~u64(e * 2 - 1)) & 0x3f) | u64(ones - 1)
+
+    Ok((if e == 64 then 1 else 0, u64(r), imms))
+end logical_fields
+
+// -- one operation --------------------------------------------------------------------------------------
+
+private word(out: Buf[Piece], pat: string, fields: []const Field) -> Result[unit, string]
+    out.push(PcWord(encode_pattern(pat, fields)?))
+    Ok(())
+
+private alu_x(k: Alu) -> u64 = if k == AlSub || k == AlSubs then 1 else 0
+private alu_y(k: Alu) -> u64 = if k == AlAdds || k == AlSubs then 1 else 0
+
+// The `opc` of a logical operation.
+private logic_opc(k: Alu) -> u64 = k match
+    AlAnd -> 0
+    AlOrr -> 1
+    AlEor -> 2
+    _ -> 3
+
+private shift_code(k: ShiftK) -> u64 = k match
+    SkLsl -> 0
+    SkLsr -> 1
+    SkAsr -> 2
+    SkRor -> 3
+
+private falu_code(k: FAlu) -> u64 = k match
+    FaMul -> 0
+    FaDiv -> 1
+    FaAdd -> 2
+    FaSub -> 3
+    FaMax -> 4
+    FaMin -> 5
+    FaMaxNm -> 6
+    FaMinNm -> 7
+
+private fun_code(k: FUnK) -> u64 = k match
+    FnAbs -> 1
+    FnNeg -> 2
+    FnSqrt -> 3
+
+cond_code(c: Cond) -> u64 = c match
+    CoEq -> 0
+    CoNe -> 1
+    CoHs -> 2
+    CoLo -> 3
+    CoMi -> 4
+    CoPl -> 5
+    CoVs -> 6
+    CoVc -> 7
+    CoHi -> 8
+    CoLs -> 9
+    CoGe -> 10
+    CoLt -> 11
+    CoGt -> 12
+    CoLe -> 13
+
+// The `U`, size and opcode fields of a lane operation, and of a floating-point one at format `z`.
+private valu_code(k: VAlu, l: Lane) -> Result[(u64, u64, u64), string]
+    val z = u64(log2(u64(lane_bits(l) / 8)))
+
+    k match
+        VkAdd -> Ok((0, z, 16))
+        VkSub -> Ok((1, z, 16))
+        VkMul -> if l == LnD then Err(NO_MUL64) else Ok((0, z, 19))
+        VkCmeq -> Ok((1, z, 17))
+        VkCmgt -> Ok((0, z, 6))
+        VkCmge -> Ok((0, z, 7))
+        VkCmhi -> Ok((1, z, 6))
+        VkCmhs -> Ok((1, z, 7))
+        VkSshl -> Ok((0, z, 8))
+        VkUshl -> Ok((1, z, 8))
+
+private vfalu_code(k: VFAlu, z: Fz) -> (u64, u64, u64) = k match
+    VfAdd -> (0, ft(z), 26)
+    VfSub -> (0, 2 + ft(z), 26)
+    VfMul -> (1, ft(z), 27)
+    VfDiv -> (1, ft(z), 31)
+    VfCmeq -> (0, ft(z), 28)
+    VfCmge -> (1, ft(z), 28)
+    VfCmgt -> (1, 2 + ft(z), 28)
+
+// The bitwise operations, by `U` and size: `mov` is `orr` of a register with itself.
+private v3(out: Buf[Piece], c: (u64, u64, u64), n: u64, m: u64, d: u64) -> Result[unit, string] =
+    word(out, P_V3, [fl("u", c.0), fl("z", c.1), fl("m", m), fl("k", c.2), fl("n", n), fl("d", d)])
+
+private v2(out: Buf[Piece], u: u64, z: u64, k: u64, n: u64, d: u64) -> Result[unit, string] =
+    word(out, P_V2, [fl("u", u), fl("z", z), fl("k", k), fl("n", n), fl("d", d)])
+
+// Lane `lane` of `l` as the moves write it.
+private lane_field(l: Lane, lane: u8) -> Result[u64, string]
+    if u32(lane) >= 128 / lane_bits(l) then return Err(s"there is no lane ${lane} of ${128 / lane_bits(l)}")
+
+    val s = u64(log2(u64(lane_bits(l) / 8)))
+
+    Ok((u64(lane) << (s + 1)) | (u64(1) << s))
+
+// A constant in every lane: `op` and `cmode` say how the byte `imm` is spread over one.
+private modified(out: Buf[Piece], op: bool, cmode: u64, imm: u8, d: u64) -> Result[unit, string] =
+    word(out, P_VIMM, [fl("o", if op then 1 else 0), fl("a", u64(imm >> 5)), fl("k", cmode), fl("b", u64(imm & 31)), fl("d", d)])
+
+// The `U` and opcode fields of a comparison with zero; a float's opcode is 4 more.
+private zero_code(k: VZero) -> (u64, u64) = k match
+    VzGt -> (0, 8)
+    VzGe -> (1, 8)
+    VzEq -> (0, 9)
+    VzLe -> (1, 9)
+    VzLt -> (0, 10)
+
+private val NOT_ACCUMULATED = "the vector it adds to is not in its result's register"
+
+// A multiplication by lane `lane` of `m`, whose `U` and opcode fields are `u` and `k`: the lane's number is `H:L` for
+// lanes of 32 bits and `H` for ones of 64.
+private by_element(out: Buf[Piece], l: Lane, lane: u8, u: u64, k: u64, n: u64, m: u64, d: u64) -> Result[unit, string]
+    lane_field(l, lane)?
+
+    val (z, lo, hi) = if l == LnD then (u64(1), u64(0), u64(lane)) else (0, u64(lane & 1), u64(lane >> 1))
+
+    word(out, P_VELT, [fl("u", u), fl("z", z), fl("l", lo), fl("m", m), fl("k", k), fl("h", hi), fl("n", n), fl("d", d)])
+
+// The words of a vector operation.
+private encode_vector(op: MOp, d: []const PReg, u: []const PReg, out: Buf[Piece]) -> Result[unit, string]
+    op match
+        MVMov ->
+            val n = uv(u, 0)?
+
+            if n == d0v(d)? then return Ok(())
+
+            v3(out, (0, 2, 3), n, n, d0v(d)?)
+        MVAlu(k, l) -> v3(out, valu_code(k, l)?, uv(u, 0)?, uv(u, 1)?, d0v(d)?)
+        MVLogic(k) -> v3(out, if k == VlAnd then (u64(0), u64(0), u64(3)) else if k == VlOrr then (0, 2, 3) else (1, 0, 3), uv(u, 0)?, uv(u, 1)?, d0v(d)?)
+        MVNot -> v2(out, 1, 0, 5, uv(u, 0)?, d0v(d)?)
+        MVNeg(l) -> v2(out, 1, u64(log2(u64(lane_bits(l) / 8))), 11, uv(u, 0)?, d0v(d)?)
+        MVBsl ->
+            if uv(u, 0)? != d0v(d)? then return Err("its mask is not in its result's register")
+
+            v3(out, (1, 1, 3), uv(u, 1)?, uv(u, 2)?, d0v(d)?)
+        MVShI(k, l, amount) ->
+            val w = u64(lane_bits(l))
+            val a = u64(amount)
+
+            if (k == VsShl && a >= w) || (k != VsShl && (a == 0 || a > w)) then return Err(s"cannot shift a lane of ${w} bits by ${a}")
+
+            val i = if k == VsShl then w + a else 2 * w - a
+
+            word(out, P_VSHI, [fl("u", if k == VsUshr then 1 else 0), fl("i", i), fl("k", if k == VsShl then 10 else 0), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MVPerm(k, l) ->
+            val which: u64 = if k == PkUzp1 then 1 else if k == PkZip1 then 3 else 7
+
+            word(out, P_VPERM, [fl("z", u64(log2(u64(lane_bits(l) / 8)))), fl("m", uv(u, 1)?), fl("k", which), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MVFAlu(k, z) -> v3(out, vfalu_code(k, z), uv(u, 0)?, uv(u, 1)?, d0v(d)?)
+        MVFUn(k, z) -> v2(out, if k == FnAbs then 0 else 1, 2 + ft(z), if k == FnSqrt then 31 else 15, uv(u, 0)?, d0v(d)?)
+        MVDup(l) -> word(out, P_VDUP, [fl("i", lane_field(l, 0)?), fl("k", 1), fl("n", uz(u, 0)?), fl("d", d0v(d)?)])
+        MVDupF(z) -> word(out, P_VDUP, [fl("i", lane_field(flane(z), 0)?), fl("k", 0), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MVIns(l, lane) ->
+            if uv(u, 0)? != d0v(d)? then return Err("the vector it changes is not in its result's register")
+
+            word(out, P_VDUP, [fl("i", lane_field(l, lane)?), fl("k", 3), fl("n", uz(u, 1)?), fl("d", d0v(d)?)])
+        MVInsF(z, lane) ->
+            if uv(u, 0)? != d0v(d)? then return Err("the vector it changes is not in its result's register")
+
+            word(out, P_VINS, [fl("i", lane_field(flane(z), lane)?), fl("n", uv(u, 1)?), fl("d", d0v(d)?)])
+        MVLane(signed, l, lane) ->
+            if signed && lane_bits(l) >= 32 then return Err(NO_SMOV)
+
+            word(out, P_VOUT, [fl("q", if l == LnD then 1 else 0), fl("i", lane_field(l, lane)?), fl("k", if signed then 5 else 7), fl("n", uv(u, 0)?), fl("d", d0z(d)?)])
+        MVLaneF(z, lane) -> word(out, P_VDUPS, [fl("i", lane_field(flane(z), lane)?), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MVMovI(imm) -> modified(out, false, 14, imm, d0v(d)?)
+        MVFromX -> word(out, P_FPINT, [fl("s", 1), fl("t", 1), fl("r", 0), fl("k", 7), fl("n", uz(u, 0)?), fl("d", d0v(d)?)])
+        MVMovH(inv, imm, shift) ->
+            val e = byte_shift(shift, 8)
+
+            if e != "" then return Err(e)
+
+            modified(out, inv, 8 | (u64(shift / 8) << 1), imm, d0v(d)?)
+        MVMovS(inv, imm, shift) ->
+            val e = byte_shift(shift, 24)
+
+            if e != "" then return Err(e)
+
+            modified(out, inv, u64(shift / 8) << 1, imm, d0v(d)?)
+        MVMovD(imm) -> modified(out, true, 14, imm, d0v(d)?)
+        MVFMovI(z, imm) -> modified(out, z == FzD, 15, imm, d0v(d)?)
+        MVCmpZ(k, l) ->
+            val (u1, op2) = zero_code(k)
+
+            v2(out, u1, u64(log2(u64(lane_bits(l) / 8))), op2, uv(u, 0)?, d0v(d)?)
+        MVFCmpZ(k, z) ->
+            val (u1, op2) = zero_code(k)
+
+            v2(out, u1, 2 + ft(z), op2 + 4, uv(u, 0)?, d0v(d)?)
+        MVMulLane(lane) -> by_element(out, LnS, lane, 0, 8, uv(u, 0)?, uv(u, 1)?, d0v(d)?)
+        MVFMulLane(z, lane) -> by_element(out, flane(z), lane, 0, 9, uv(u, 0)?, uv(u, 1)?, d0v(d)?)
+        MVMla(sub, l) ->
+            if uv(u, 0)? != d0v(d)? then return Err(NOT_ACCUMULATED)
+
+            if l == LnD then return Err(NO_MUL64)
+
+            v3(out, (if sub then 1 else 0, u64(log2(u64(lane_bits(l) / 8))), 18), uv(u, 1)?, uv(u, 2)?, d0v(d)?)
+        MVMlaLane(sub, lane) ->
+            if uv(u, 0)? != d0v(d)? then return Err(NOT_ACCUMULATED)
+
+            by_element(out, LnS, lane, 1, if sub then 4 else 0, uv(u, 1)?, uv(u, 2)?, d0v(d)?)
+        MVMovMsl(inv, imm, shift) ->
+            val e = ones_shift(shift)
+
+            if e != "" then return Err(e)
+
+            modified(out, inv, if shift == 8 then 12 else 13, imm, d0v(d)?)
+        MVDupLane(l, lane) -> word(out, P_VDUP, [fl("i", lane_field(l, lane)?), fl("k", 0), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MVBit(inv) ->
+            if uv(u, 0)? != d0v(d)? then return Err("the vector it changes is not in its result's register")
+
+            v3(out, (1, if inv then 3 else 2, 3), uv(u, 1)?, uv(u, 2)?, d0v(d)?)
+        _ -> Err("is not a vector operation")
+end encode_vector
+
+// `size` and `opc` of a load of `a` into a register of width `sz`; a `q` register's size is 4, whose field
+// is 0 with the top bit of `opc` set.
+private load_kind(a: Access, sz: Sz) -> Result[(u64, u64), string] = a match
+    AcB -> Ok((0, 1))
+    AcH -> Ok((1, 1))
+    AcW -> Ok((2, 1))
+    AcX -> if sz == SzX then Ok((3, 1)) else Err("a doubleword cannot be loaded into a w register")
+    AcSB -> Ok((0, if sz == SzX then 2 else 3))
+    AcSH -> Ok((1, if sz == SzX then 2 else 3))
+    AcSW -> if sz == SzX then Ok((2, 2)) else Err("a sign-extended word cannot be loaded into a w register")
+    AcFS -> Ok((2, 1))
+    AcFD -> Ok((3, 1))
+    AcFQ -> Ok((4, 3))
+
+// A load or a store of `size` (log₂ bytes) and `opc`, of register field `t` — a floating-point register's
+// when `v` is 1 — at the address `mode` says, its operands from `u[first]` on.
+private mem(out: Buf[Piece], size: u64, opc: u64, v: u64, t: u64, mode: AMode, u: []const PReg, first: usize) -> Result[unit, string]
+    val bytes = i64(1) << i64(size)
+
+    mode match
+        AmIdx(shift) -> indexed(out, size, opc, v, t, shift, 3, u, first)
+        AmExt(signed, shift) -> indexed(out, size, opc, v, t, shift, extend_code(signed), u, first)
+        AmOff(off) -> offset(out, size, opc, v, t, us(u, first)?, off, bytes)
+        AmFrame(f, off) -> f match
+            FrSp -> offset(out, size, opc, v, t, 31, off, bytes)
+            FrFp -> offset(out, size, opc, v, t, 29, off, bytes)
+            _ -> Err("the frame object has no distance from sp")
+
+// The option field of a `w` register extended to 64 bits: `sxtw` 110, `uxtw` 010 (011 is an `x` register's).
+private extend_code(signed: bool) -> u64 = if signed then 6 else 2
+
+// The register-offset form of `mem`: the index as option `e` reads it, shifted by 0 or the access's own size.
+private indexed(out: Buf[Piece], size: u64, opc: u64, v: u64, t: u64, shift: u8, e: u64, u: []const PReg, first: usize) -> Result[unit, string]
+    if shift != 0 && u64(shift) != size then return Err(s"index shift ${shift} is neither 0 nor ${size}")
+
+    word(out, P_LDSTR, [fl("z", size % 4), fl("v", v), fl("o", opc), fl("m", uz(u, first + 1)?), fl("e", e), fl("S", if shift != 0 then 1 else 0), fl("n", us(u, first)?), fl("t", t)])
+
+private offset(out: Buf[Piece], size: u64, opc: u64, v: u64, t: u64, n: u64, off: i64, bytes: i64) -> Result[unit, string]
+    if off >= 0 && off % bytes == 0 && off / bytes <= 4095 then return word(out, P_LDSTU, [fl("z", size % 4), fl("v", v), fl("o", opc), fl("i", u64(off / bytes)), fl("n", n), fl("t", t)])
+
+    if off >= -256 && off <= 255 then return word(out, P_LDSTI, [fl("z", size % 4), fl("v", v), fl("o", opc), fl("i", signed_field(off, 9)?), fl("p", 0), fl("n", n), fl("t", t)])
+
+    Err(s"offset ${off} is out of range for ${bytes} bytes")
+
+// A load or a store of registers `t` and `t2`, two of kind `k`, at the address `at` says, its base in
+// `u[first]` where it is a register.
+private pair(out: Buf[Piece], k: Pair, load: bool, t: u64, t2: u64, at: PairAt, u: []const PReg, first: usize) -> Result[unit, string]
+    val bytes = i64(pair_bytes(k))
+    val (n, off) = at match
+        PaOff(off) -> (us(u, first)?, off)
+        PaFrame(FrSp, off) -> (u64(31), off)
+        PaFrame(FrFp, off) -> (u64(29), off)
+        _ -> return Err("the frame object has no distance from sp")
+
+    if !is_pair_offset(off, u32(bytes)) then return Err(s"offset ${off} is out of range for two of ${bytes} bytes")
+
+    // The size: 00 for `w` and `s`, 01 for `d`, 10 for `x` and `q`.
+    val z: u64 = k match
+        PkW -> 0
+        PkS -> 0
+        PkD -> 1
+        PkX -> 2
+        PkQ -> 2
+
+    word(out, P_LDSTP, [fl("z", z), fl("v", bit_of(is_fpr(pair_class(k)))), fl("w", 2), fl("L", bit_of(load)), fl("i", signed_field(off / bytes, 7)?), fl("u", t2), fl("n", n), fl("t", t)])
+end pair
+
+// A register save or restore: `a` and `b` at `sp + off`, or `a` alone when `b` is `NOREG`. Two `x`
+// registers or two `d` registers make a pair, never one of each.
+private save_regs(out: Buf[Piece], a: PReg, b: PReg, off: i64, wb: Wb, load: bool) -> Result[unit, string]
+    val v: u64 = if is_vreg(a) then 1 else 0
+    val t = if v == 1 then rv(a, "the first register")? else rz(a, "the first register")?
+
+    if b == NOREG
+        val opc: u64 = if load then 1 else 0
+
+        return wb match
+            WbNone -> offset(out, 3, opc, v, t, 31, off, 8)
+            WbPre -> word(out, P_LDSTI, [fl("z", 3), fl("v", v), fl("o", opc), fl("i", signed_field(off, 9)?), fl("p", 3), fl("n", 31), fl("t", t)])
+            WbPost -> word(out, P_LDSTI, [fl("z", 3), fl("v", v), fl("o", opc), fl("i", signed_field(off, 9)?), fl("p", 1), fl("n", 31), fl("t", t)])
+
+    if off % 8 != 0 then return Err(s"offset ${off} is not a multiple of 8")
+
+    if is_vreg(b) != is_vreg(a) then return Err("the two registers are of two files")
+
+    val mode: u64 = wb match
+        WbNone -> 2
+        WbPre -> 3
+        WbPost -> 1
+    val t2 = if v == 1 then rv(b, "the second register")? else rz(b, "the second register")?
+
+    word(out, P_LDSTP, [fl("z", 2 - v), fl("v", v), fl("w", mode), fl("L", if load then 1 else 0), fl("i", signed_field(off / 8, 7)?), fl("u", t2), fl("n", 31), fl("t", t)])
+
+// `add` or `sub` (`neg`) of `d` = `n` ± `v`, both fields reading 31 as `sp`.
+private add_imm(out: Buf[Piece], sz: Sz, neg: bool, d: u64, n: u64, v: u64) -> Result[unit, string]
+    val (h, i) = arith_fields(v)?
+
+    word(out, P_ADDI, [fl("s", sf(sz)), fl("x", if neg then 1 else 0), fl("y", 0), fl("h", h), fl("i", i), fl("n", n), fl("d", d)])
+
+// The words of `op`, which is not a branch, whose results are in `d` and operands in `u`. `wide` says a
+// copy's result is 64 bits; `ext` that an address's symbol is defined in another module.
+encode_op(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, out: Buf[Piece]) -> Result[unit, string]
+    op match
+        MCopy ->
+            val dr = reg(d, 0, "the result")?
+            val ur = reg(u, 0, "operand 0")?
+
+            if dr == ur then return Ok(())
+
+            val s: u64 = if wide then 1 else 0
+
+            // `fmov` between two floating-point registers, at the result's format.
+            if is_vreg(dr) || is_vreg(ur) then return word(out, P_FP1, [fl("t", s), fl("k", 0), fl("n", rv(ur, "operand 0")?), fl("d", rv(dr, "the result")?)])
+
+            if dr == SP || ur == SP then return word(out, P_ADDI, [fl("s", s), fl("x", 0), fl("y", 0), fl("h", 0), fl("i", 0), fl("n", rs(ur, "operand 0")?), fl("d", rs(dr, "the result")?)])
+
+            word(out, P_LOGS, [fl("s", s), fl("x", 1), fl("h", 0), fl("N", 0), fl("m", rz(ur, "operand 0")?), fl("i", 0), fl("n", 31), fl("d", rz(dr, "the result")?)])
+        MArg(_) -> Ok(())
+        MRet(_) -> word(out, P_RET, [fl("n", 30)])
+        MCall(callee, _, _, _) -> callee match
+            CeFunc(f) ->
+                out.push(PcFix(0x94000000, FkCall26, FtSym(SymFunc(f)), 0))
+                Ok(())
+            CeSym(name) ->
+                out.push(PcFix(0x94000000, FkCall26, FtName(name), 0))
+                Ok(())
+            CeReg ->
+                val r = reg(u, 0, "operand 0")?
+
+                if r == XZR then return Err("operand 0 cannot be xzr")
+
+                word(out, P_BLR, [fl("n", rz(r, "operand 0")?)])
+        MBrk(k) -> word(out, P_BRK, [fl("i", u64(k))])
+        MSubSp(bytes) -> add_imm(out, SzX, true, 31, 31, u64(bytes))
+        MAddSp(bytes) -> add_imm(out, SzX, false, 31, 31, u64(bytes))
+        MSaveRegs(a, b, off, wb) -> save_regs(out, a, b, off, wb, false)
+        MLoadRegs(a, b, off, wb) -> save_regs(out, a, b, off, wb, true)
+        MSetFp(off) -> add_imm(out, SzX, false, 29, 31, u64(off))
+        MProbe(bytes) ->
+            word(out, P_MOVW, [fl("s", 0), fl("x", 2), fl("h", 0), fl("i", u64(bytes & 0xffff)), fl("d", 9)])?
+
+            if bytes > 0xffff then word(out, P_MOVW, [fl("s", 0), fl("x", 3), fl("h", 1), fl("i", u64(bytes >> 16)), fl("d", 9)])?
+
+            out.push(PcFix(0x94000000, FkCall26, FtName("__chkstk_darwin"), 0))
+            Ok(())
+        MSpFromFp(off) -> add_imm(out, SzX, true, 31, 29, u64(off))
+        MAlloca(above) ->
+            // The bytes rounded up to 16 in x16, the new `sp` in x17, then `sp` stepped down a page at a
+            // time, each page touched before the next, and the last one touched where `sp` lands (D242).
+            add_imm(out, SzX, false, 16, us(u, 0)?, 15)?
+
+            val (nn, r, t) = logical_fields(0xfffffffffffffff0, 64)?
+
+            word(out, P_LOGI, [fl("s", 1), fl("x", 0), fl("N", nn), fl("r", r), fl("t", t), fl("n", 16), fl("d", 16)])?
+            out.push(PcWord(0xcb3063f1))
+            add_imm(out, SzX, true, 31, 31, 4096)?
+
+            // cmp sp, x17; b.ls +3; str xzr, [sp]; b -4; mov sp, x17; ldr xzr, [sp]
+            out.push(PcWord(0xeb3163ff))
+            out.push(PcWord(0x54000069))
+            out.push(PcWord(0xf90003ff))
+            out.push(PcWord(0x17fffffc))
+            out.push(PcWord(0x9100023f))
+            out.push(PcWord(0xf94003ff))
+
+            add_imm(out, SzX, false, d0s(d)?, 31, u64(above))
+        MSpSave -> add_imm(out, SzX, false, d0s(d)?, 31, 0)
+        MSpRestore -> add_imm(out, SzX, false, 31, us(u, 0)?, 0)
+        MMovz(sz, imm, shift) -> move_wide(out, sz, 2, imm, shift, d)
+        MMovn(sz, imm, shift) -> move_wide(out, sz, 0, imm, shift, d)
+        MMovk(sz, imm, shift) ->
+            if reg(u, 0, "operand 0")? != reg(d, 0, "the result")? then return Err("operand 0 is tied to the result but is in another register")
+
+            move_wide(out, sz, 3, imm, shift, d)
+        MMovI(sz, imm) ->
+            val (nn, r, t) = logical_fields(imm, sz_bits(sz))?
+
+            word(out, P_LOGI, [fl("s", sf(sz)), fl("x", 1), fl("N", nn), fl("r", r), fl("t", t), fl("n", 31), fl("d", d0s(d)?)])
+        MAlu(k, sz, shift, amount) ->
+            if u32(amount) >= sz_bits(sz) then return Err(s"shift amount ${amount} is not below ${sz_bits(sz)}")
+
+            if alu_logical(k) then return word(out, P_LOGS, [fl("s", sf(sz)), fl("x", logic_opc(k)), fl("h", shift_code(shift)), fl("N", 0), fl("m", uz(u, 1)?), fl("i", u64(amount)), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+
+            if shift == SkRor then return Err("an arithmetic operation cannot shift by ror")
+
+            word(out, P_ADDS, [fl("s", sf(sz)), fl("x", alu_x(k)), fl("y", alu_y(k)), fl("h", shift_code(shift)), fl("m", uz(u, 1)?), fl("i", u64(amount)), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MAluX(sub, signed, amount) ->
+            if amount > 4 then return Err(s"shift amount ${amount} is not below 5")
+
+            // Fields `n` and `d` reading 31 are `sp` in this form, so neither register may be the zero one.
+            word(out, P_ADDX, [fl("x", bit_of(sub)), fl("y", 0), fl("m", uz(u, 1)?), fl("e", extend_code(signed)), fl("i", u64(amount)), fl("n", us(u, 0)?), fl("d", d0s(d)?)])
+        MAluI(k, sz, imm) ->
+            if alu_logical(k)
+                val (nn, r, t) = logical_fields(imm, sz_bits(sz))?
+
+                return word(out, P_LOGI, [fl("s", sf(sz)), fl("x", logic_opc(k)), fl("N", nn), fl("r", r), fl("t", t), fl("n", uz(u, 0)?), fl("d", d0s(d)?)])
+
+            val (h, i) = arith_fields(imm)?
+            val dd = if alu_y(k) == 1 then d0z(d)? else d0s(d)?
+
+            word(out, P_ADDI, [fl("s", sf(sz)), fl("x", alu_x(k)), fl("y", alu_y(k)), fl("h", h), fl("i", i), fl("n", us(u, 0)?), fl("d", dd)])
+        MNeg(sz, shift, flags, amount) ->
+            if u32(amount) >= sz_bits(sz) then return Err(s"shift amount ${amount} is not below ${sz_bits(sz)}")
+
+            if shift == SkRor then return Err("an arithmetic operation cannot shift by ror")
+
+            word(out, P_ADDS, [fl("s", sf(sz)), fl("x", 1), fl("y", if flags then 1 else 0), fl("h", shift_code(shift)), fl("m", uz(u, 0)?), fl("i", u64(amount)), fl("n", 31), fl("d", d0z(d)?)])
+        MNgc(sz, flags) -> word(out, P_NGC, [fl("s", sf(sz)), fl("f", if flags then 1 else 0), fl("m", uz(u, 0)?), fl("d", d0z(d)?)])
+        MAdc(sub, sz, flags, zero) ->
+            val m = if zero then 31 else uz(u, 1)?
+
+            word(out, P_ADC, [fl("s", sf(sz)), fl("x", bit_of(sub)), fl("f", bit_of(flags)), fl("m", m), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MCmpC(sz, zero) ->
+            val m = if zero then 31 else uz(u, 1)?
+
+            word(out, P_ADC, [fl("s", sf(sz)), fl("x", 1), fl("f", 1), fl("m", m), fl("n", uz(u, 0)?), fl("d", 31)])
+        MCcmp(c, nzcv, sz) ->
+            if nzcv > 15 then return Err(s"flags ${nzcv} are not four bits")
+
+            word(out, P_CCMP, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("c", cond_code(c)), fl("n", uz(u, 0)?), fl("v", u64(nzcv))])
+        MCcmpI(c, nzcv, sz, imm) ->
+            if nzcv > 15 then return Err(s"flags ${nzcv} are not four bits")
+
+            if imm > 31 then return Err(s"immediate ${imm} is not five bits")
+
+            word(out, P_CCMPI, [fl("s", sf(sz)), fl("i", u64(imm)), fl("c", cond_code(c)), fl("n", uz(u, 0)?), fl("v", u64(nzcv))])
+        MCcmnI(c, nzcv, sz, imm) ->
+            if nzcv > 15 then return Err(s"flags ${nzcv} are not four bits")
+
+            if imm > 31 then return Err(s"immediate ${imm} is not five bits")
+
+            word(out, P_CCMNI, [fl("s", sf(sz)), fl("i", u64(imm)), fl("c", cond_code(c)), fl("n", uz(u, 0)?), fl("v", u64(nzcv))])
+        MMvn(sz) -> word(out, P_LOGS, [fl("s", sf(sz)), fl("x", 1), fl("h", 0), fl("N", 1), fl("m", uz(u, 0)?), fl("i", 0), fl("n", 31), fl("d", d0z(d)?)])
+        MCmp(sz, shift, amount) ->
+            if u32(amount) >= sz_bits(sz) then return Err(s"shift amount ${amount} is not below ${sz_bits(sz)}")
+
+            if shift == SkRor then return Err("an arithmetic operation cannot shift by ror")
+
+            word(out, P_ADDS, [fl("s", sf(sz)), fl("x", 1), fl("y", 1), fl("h", shift_code(shift)), fl("m", uz(u, 1)?), fl("i", u64(amount)), fl("n", uz(u, 0)?), fl("d", 31)])
+        MCmpX(signed, amount) ->
+            if amount > 4 then return Err(s"shift amount ${amount} is not below 5")
+
+            word(out, P_ADDX, [fl("x", 1), fl("y", 1), fl("m", uz(u, 1)?), fl("e", extend_code(signed)), fl("i", u64(amount)), fl("n", us(u, 0)?), fl("d", 31)])
+        MCmpI(sz, imm) ->
+            val (h, i) = arith_fields(imm)?
+
+            word(out, P_ADDI, [fl("s", sf(sz)), fl("x", 1), fl("y", 1), fl("h", h), fl("i", i), fl("n", us(u, 0)?), fl("d", 31)])
+        MCmnI(sz, imm) ->
+            val (h, i) = arith_fields(imm)?
+
+            word(out, P_ADDI, [fl("s", sf(sz)), fl("x", 0), fl("y", 1), fl("h", h), fl("i", i), fl("n", us(u, 0)?), fl("d", 31)])
+        MTstI(sz, imm) ->
+            val (nn, r, t) = logical_fields(imm, sz_bits(sz))?
+
+            word(out, P_LOGI, [fl("s", sf(sz)), fl("x", 3), fl("N", nn), fl("r", r), fl("t", t), fl("n", uz(u, 0)?), fl("d", 31)])
+        MTst(sz) -> word(out, P_LOGS, [fl("s", sf(sz)), fl("x", 3), fl("h", 0), fl("N", 0), fl("m", uz(u, 1)?), fl("i", 0), fl("n", uz(u, 0)?), fl("d", 31)])
+        MMul(sz) -> word(out, P_MADD, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("o", 0), fl("a", 31), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MMadd(sz) -> word(out, P_MADD, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("o", 0), fl("a", uz(u, 2)?), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MMsub(sz) -> word(out, P_MADD, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("o", 1), fl("a", uz(u, 2)?), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MMulh(signed) -> word(out, P_MULH, [fl("u", if signed then 0 else 1), fl("m", uz(u, 1)?), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MMneg(sz) -> word(out, P_MADD, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("o", 1), fl("a", 31), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MMull(signed) -> word(out, P_MULL, [fl("u", if signed then 0 else 1), fl("m", uz(u, 1)?), fl("o", 0), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MMnegl(signed) -> word(out, P_MULL, [fl("u", if signed then 0 else 1), fl("m", uz(u, 1)?), fl("o", 1), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MDiv(signed, sz) -> word(out, P_DP2, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("k", if signed then 3 else 2), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MShiftV(k, sz) -> word(out, P_DP2, [fl("s", sf(sz)), fl("m", uz(u, 1)?), fl("k", 8 + shift_code(k)), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MShiftI(k, sz, amount) ->
+            val bits = u64(sz_bits(sz))
+            val a = u64(amount)
+
+            if a >= bits then return Err(s"shift amount ${amount} is not below ${bits}")
+
+            val n = uz(u, 0)?
+            val dd = d0z(d)?
+
+            k match
+                SkLsl -> word(out, P_BFM, [fl("s", sf(sz)), fl("x", 2), fl("N", sf(sz)), fl("r", (bits - a) % bits), fl("t", bits - 1 - a), fl("n", n), fl("d", dd)])
+                SkLsr -> word(out, P_BFM, [fl("s", sf(sz)), fl("x", 2), fl("N", sf(sz)), fl("r", a), fl("t", bits - 1), fl("n", n), fl("d", dd)])
+                SkAsr -> word(out, P_BFM, [fl("s", sf(sz)), fl("x", 0), fl("N", sf(sz)), fl("r", a), fl("t", bits - 1), fl("n", n), fl("d", dd)])
+                SkRor -> word(out, P_EXTR, [fl("s", sf(sz)), fl("N", sf(sz)), fl("m", n), fl("t", a), fl("n", n), fl("d", dd)])
+        MBfx(signed, sz, lsb, width) ->
+            val bits = u32(sz_bits(sz))
+
+            if width == 0 then return Err("a field of 0 bits")
+
+            if u32(lsb) + u32(width) > bits then return Err(s"bits ${lsb} to ${u32(lsb) + u32(width) - 1} are not within ${bits}")
+
+            word(out, P_BFM, [fl("s", sf(sz)), fl("x", if signed then 0 else 2), fl("N", sf(sz)), fl("r", u64(lsb)), fl("t", u64(lsb) + u64(width) - 1), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MClz(sz) -> word(out, P_DP1, [fl("s", sf(sz)), fl("k", 4), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MRbit(sz) -> word(out, P_DP1, [fl("s", sf(sz)), fl("k", 0), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MRev(sz) -> word(out, P_DP1, [fl("s", sf(sz)), fl("k", 2 + sf(sz)), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MCset(c, sz) -> word(out, P_CSEL, [fl("s", sf(sz)), fl("x", 0), fl("m", 31), fl("c", cond_code(invert(c))), fl("z", 1), fl("n", 31), fl("d", d0z(d)?)])
+        MCsel(c, sz) -> word(out, P_CSEL, [fl("s", sf(sz)), fl("x", 0), fl("m", uz(u, 1)?), fl("c", cond_code(c)), fl("z", 0), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MCneg(c, sz) -> word(out, P_CSEL, [fl("s", sf(sz)), fl("x", 1), fl("m", uz(u, 0)?), fl("c", cond_code(invert(c))), fl("z", 1), fl("n", uz(u, 0)?), fl("d", d0z(d)?)])
+        MFAlu(k, z) -> word(out, P_FP2, [fl("t", ft(z)), fl("m", uv(u, 1)?), fl("k", falu_code(k)), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MFUn(k, z) -> word(out, P_FP1, [fl("t", ft(z)), fl("k", fun_code(k)), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MFMadd(z) -> word(out, P_FMADD, [fl("t", ft(z)), fl("m", uv(u, 1)?), fl("a", uv(u, 2)?), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MFCmp(z) -> word(out, P_FCMP, [fl("t", ft(z)), fl("m", uv(u, 1)?), fl("n", uv(u, 0)?)])
+        MFCmpE(z) -> word(out, P_FCMPE, [fl("t", ft(z)), fl("m", uv(u, 1)?), fl("n", uv(u, 0)?)])
+        MMrs(r) -> word(out, P_SYSFP, [fl("L", 1), fl("r", if r == SrFpcr then 0 else 1), fl("t", d0z(d)?)])
+        MMsr(r) -> word(out, P_SYSFP, [fl("L", 0), fl("r", if r == SrFpcr then 0 else 1), fl("t", uz(u, 0)?)])
+        MFCcmp(c, nzcv, z) ->
+            if nzcv > 15 then return Err(s"flags ${nzcv} are not four bits")
+
+            word(out, P_FCCMP, [fl("t", ft(z)), fl("m", uv(u, 1)?), fl("c", cond_code(c)), fl("n", uv(u, 0)?), fl("v", u64(nzcv))])
+        MFCsel(c, z) -> word(out, P_FCSEL, [fl("t", ft(z)), fl("m", uv(u, 1)?), fl("c", cond_code(c)), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        // `fcvt`'s format field is its source's.
+        MFCvt(to) -> word(out, P_FP1, [fl("t", 1 - ft(to)), fl("k", 4 + ft(to)), fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MIToF(signed, sz, z) -> word(out, P_FPINT, [fl("s", sf(sz)), fl("t", ft(z)), fl("r", 0), fl("k", if signed then 2 else 3), fl("n", uz(u, 0)?), fl("d", d0v(d)?)])
+        MFToI(signed, z, sz) -> word(out, P_FPINT, [fl("s", sf(sz)), fl("t", ft(z)), fl("r", 3), fl("k", if signed then 0 else 1), fl("n", uv(u, 0)?), fl("d", d0z(d)?)])
+        MFMovI(z, imm) -> word(out, P_FMOVI, [fl("t", ft(z)), fl("i", u64(imm)), fl("d", d0v(d)?)])
+        MFZero(z) -> word(out, P_FPINT, [fl("s", ft(z)), fl("t", ft(z)), fl("r", 0), fl("k", 7), fl("n", 31), fl("d", d0v(d)?)])
+        MFFromG(z) -> word(out, P_FPINT, [fl("s", ft(z)), fl("t", ft(z)), fl("r", 0), fl("k", 7), fl("n", uz(u, 0)?), fl("d", d0v(d)?)])
+        MGFromF(z) -> word(out, P_FPINT, [fl("s", ft(z)), fl("t", ft(z)), fl("r", 0), fl("k", 6), fl("n", uv(u, 0)?), fl("d", d0z(d)?)])
+        MCnt(_) -> word(out, P_CNT, [fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MAddv(_) -> word(out, P_ADDV, [fl("n", uv(u, 0)?), fl("d", d0v(d)?)])
+        MLdr(a, sz, mode) ->
+            val (size, opc) = load_kind(a, sz)?
+
+            if access_float(a) then mem(out, size, opc, 1, d0v(d)?, mode, u, 0) else mem(out, size, opc, 0, d0z(d)?, mode, u, 0)
+        MStr(a, mode) ->
+            val size = u64(log2(u64(access_bytes(a))))
+
+            if access_float(a) then mem(out, size, if a == AcFQ then 2 else 0, 1, uv(u, 0)?, mode, u, 1) else mem(out, size, 0, 0, uz(u, 0)?, mode, u, 1)
+        MLdPair(k, at) ->
+            val fp = is_fpr(pair_class(k))
+            val r1 = reg(d, 1, "result 1")?
+            val t = if fp then d0v(d)? else d0z(d)?
+            val t2 = if fp then rv(r1, "result 1")? else rz(r1, "result 1")?
+
+            if t == t2 then return Err("both results are in one register")
+
+            pair(out, k, true, t, t2, at, u, 0)
+        MStPair(k, at) ->
+            if is_fpr(pair_class(k)) then pair(out, k, false, uv(u, 0)?, uv(u, 1)?, at, u, 2) else pair(out, k, false, uz(u, 0)?, uz(u, 1)?, at, u, 2)
+        MStrZ(a, mode) -> if access_float(a) then Err("the zero register is no float") else mem(out, u64(log2(u64(access_bytes(a)))), 0, 0, 31, mode, u, 0)
+        MStPairZ(k, z, at) ->
+            if is_fpr(pair_class(k)) then return Err("the zero register is no float")
+
+            pair(out, k, false, if z == ZhHigh then uz(u, 0)? else 31, if z == ZhLow then uz(u, 0)? else 31, at, u, if z == ZhBoth then 0 else 1)
+        MFrameAddr(f, off) -> f match
+            FrSp -> add_imm(out, SzX, off < 0, d0s(d)?, 31, u64(if off < 0 then -off else off))
+            FrFp -> add_imm(out, SzX, off < 0, d0s(d)?, 29, u64(if off < 0 then -off else off))
+            _ -> Err("the frame object has no distance from sp")
+        MAdr(sym, off) -> address(out, sym, off, ext, d)
+        MAdrLabel(f, k, off) -> address(out, SymLabel(f, k), off, false, d)
+        MBrLabel -> word(out, P_BR, [fl("n", uz(u, 0)?)])
+        MTlv(sym, off) -> tlv_address(out, sym, off, d)
+        MLdar(a, rcpc) -> word(out, if rcpc then P_LDAPR else P_LDAR, [fl("z", atomic_size(a)), fl("n", us(u, 0)?), fl("t", d0z(d)?)])
+        MStlr(a) -> word(out, P_STLR, [fl("z", atomic_size(a)), fl("n", us(u, 1)?), fl("t", uz(u, 0)?)])
+        MLdOp(k, a, acq, rel) ->
+            word(out, P_LDOP, [fl("z", atomic_size(a)), fl("a", bit_of(acq)), fl("r", bit_of(rel)), fl("s", uz(u, 0)?), fl("o", bit_of(k == LkSwp)),
+                fl("k", ldop_code(k)), fl("n", us(u, 1)?), fl("t", d0z(d)?)])
+        MCas(a, acq, rel) ->
+            if reg(u, 0, "operand 0")? != reg(d, 0, "the result")? then return Err("operand 0 is tied to the result but is in another register")
+
+            word(out, P_CAS, [fl("z", atomic_size(a)), fl("L", bit_of(acq)), fl("R", bit_of(rel)), fl("s", uz(u, 0)?), fl("n", us(u, 2)?), fl("t", uz(u, 1)?)])
+        MCasp(acq, rel) ->
+            val s = uz(u, 0)?
+            val t = uz(u, 2)?
+
+            if s % 2 != 0 || uz(u, 1)? != s + 1 then return Err("operands 0 and 1 are not an even register and the next")
+
+            if t % 2 != 0 || uz(u, 3)? != t + 1 then return Err("operands 2 and 3 are not an even register and the next")
+
+            if d0z(d)? != s || rz(reg(d, 1, "result 1")?, "result 1")? != s + 1 then return Err("the results are not in operands 0 and 1's registers")
+
+            word(out, P_CASP, [fl("z", 1), fl("L", bit_of(acq)), fl("R", bit_of(rel)), fl("s", s), fl("n", us(u, 4)?), fl("t", t)])
+        MLdp ->
+            val t = d0z(d)?
+            val t2 = rz(reg(d, 1, "result 1")?, "result 1")?
+
+            if t == t2 then return Err("both results are in one register")
+
+            word(out, P_LDSTP, [fl("z", 2), fl("v", 0), fl("w", 2), fl("L", 1), fl("i", 0), fl("u", t2), fl("n", us(u, 0)?), fl("t", t)])
+        MStp -> word(out, P_LDSTP, [fl("z", 2), fl("v", 0), fl("w", 2), fl("L", 0), fl("i", 0), fl("u", uz(u, 1)?), fl("n", us(u, 2)?), fl("t", uz(u, 0)?)])
+        MDmb(ld) ->
+            out.push(PcWord(if ld then W_DMB_ISHLD else W_DMB_ISH))
+            Ok(())
+        MB -> Err("a branch is encoded with its block")
+        MBcond(_) -> Err("a branch is encoded with its block")
+        MCb(_, _) -> Err("a branch is encoded with its block")
+        MTb(_, _, _) -> Err("a branch is encoded with its block")
+        _ -> encode_vector(op, d, u, out)
+end encode_op
+
+private move_wide(out: Buf[Piece], sz: Sz, opc: u64, imm: u16, shift: u8, d: []const PReg) -> Result[unit, string]
+    if shift % 16 != 0 || u32(shift) >= sz_bits(sz) then return Err(s"shift ${shift} is not a multiple of 16 below ${sz_bits(sz)}")
+
+    word(out, P_MOVW, [fl("s", sf(sz)), fl("x", opc), fl("h", u64(shift / 16)), fl("i", u64(imm)), fl("d", d0z(d)?)])
+
+// The address of `sym` + `off` (D173): `adrp` and `add` for a symbol of this module, the offset an addend of
+// both fixups; through the GOT for one defined elsewhere, the offset added after the load.
+private address(out: Buf[Piece], sym: Sym, off: i64, ext: bool, d: []const PReg) -> Result[unit, string]
+    val r = d0z(d)?
+
+    if r == 31 then return Err("the result cannot be xzr")
+
+    val adrp = encode_pattern(P_ADRP, [fl("l", 0), fl("h", 0), fl("d", r)])?
+
+    if !ext
+        out.push(PcFix(adrp, FkPage21, FtSym(sym), off))
+        out.push(PcFix(encode_pattern(P_ADDI, [fl("s", 1), fl("x", 0), fl("y", 0), fl("h", 0), fl("i", 0), fl("n", r), fl("d", r)])?, FkPageOff12, FtSym(sym), off))
+        return Ok(())
+
+    // The offset is checked first, so a refusal leaves nothing behind.
+    val mag = u64(if off < 0 then -off else off)
+
+    if off != 0 && !is_arith_imm(mag) then return Err(s"offset ${off} from a symbol of another module is not 12 bits, shifted by 0 or 12")
+
+    out.push(PcFix(adrp, FkGotPage21, FtSym(sym), 0))
+    out.push(PcFix(encode_pattern(P_LDSTU, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", 0), fl("n", r), fl("t", r)])?, FkGotPageOff12, FtSym(sym), 0))
+
+    if off == 0 then Ok(()) else add_imm(out, SzX, off < 0, r, r, mag)
+
+// The running thread's copy of thread-local `sym`, plus `off`, in the result (D615, D617): Darwin's access
+// through the variable's descriptor, whose slot `adrp`/`ldr` read into `x0`; a call through its first word
+// answers the address in `x0` and keeps every register but `x0`, `x16`, `x17` and `x30`. With the result
+// elsewhere, `x0` is pushed before and popped after, so the operation destroys nothing the allocator
+// hands out. The offset is added from `x0` into the result: an immediate when it encodes as one, else
+// through `x16`, which the call has already destroyed.
+private tlv_address(out: Buf[Piece], sym: Sym, off: i64, d: []const PReg) -> Result[unit, string]
+    val r = d0z(d)?
+
+    if r == 31 then return Err("the result cannot be xzr")
+
+    if r == 16 || r == 17 || r == 30 then return Err(s"the result cannot be x${r}, which the call destroys")
+
+    val keep = r != 0
+    // `str x0, [sp, #-16]!`.
+    if keep then word(out, P_LDSTI, [fl("z", 3), fl("v", 0), fl("o", 0), fl("i", signed_field(-16, 9)?), fl("p", 3), fl("n", 31), fl("t", 0)])?
+
+    out.push(PcFix(encode_pattern(P_ADRP, [fl("l", 0), fl("h", 0), fl("d", 0)])?, FkTlvPage21, FtSym(sym), 0))
+    out.push(PcFix(encode_pattern(P_LDSTU, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", 0), fl("n", 0), fl("t", 0)])?, FkTlvPageOff12, FtSym(sym), 0))
+    // `ldr x16, [x0]`; `blr x16`.
+    word(out, P_LDSTU, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", 0), fl("n", 0), fl("t", 16)])?
+    word(out, P_BLR, [fl("n", 16)])?
+
+    val w = u64.wrap(off)
+    val mag = if off < 0 then ~w + 1 else w
+
+    if off == 0
+        // `mov r, x0`.
+        if keep then word(out, P_LOGS, [fl("s", 1), fl("x", 1), fl("h", 0), fl("N", 0), fl("m", 0), fl("i", 0), fl("n", 31), fl("d", r)])?
+    else if is_arith_imm(mag)
+        add_imm(out, SzX, off < 0, r, 0, mag)?
+    else
+        // `movz`/`movk x16` of the offset's bits, then `add r, x0, x16`.
+        var first = true
+
+        for k in 0..<4
+            val chunk = (w >> u64(16 * k)) & 0xffff
+
+            if chunk == 0 then continue
+
+            word(out, P_MOVW, [fl("s", 1), fl("x", if first then 2 else 3), fl("h", u64(k)), fl("i", chunk), fl("d", 16)])?
+            first = false
+
+        word(out, P_ADDS, [fl("s", 1), fl("x", 0), fl("y", 0), fl("h", 0), fl("m", 16), fl("i", 0), fl("n", 0), fl("d", r)])?
+
+    // `ldr x0, [sp], #16`.
+    if keep then word(out, P_LDSTI, [fl("z", 3), fl("v", 0), fl("o", 1), fl("i", signed_field(16, 9)?), fl("p", 1), fl("n", 31), fl("t", 0)])?
+
+    Ok(())
+end tlv_address
+
+// -- a function -----------------------------------------------------------------------------------------
+
+// A conditional branch `w` of kind `k` from layout place `p` to `taken`, falling to `fall` (D175).
+cond_branch(out: Buf[Piece], k: BrKind, w: u32, p: u32, taken: u32, fall: u32)
+    if fall == p + 1
+        out.push(PcBranch(k, w, taken))
+    else if taken == p + 1
+        out.push(PcBranch(k, br_invert(k, w), fall))
+    else
+        out.push(PcBranch(k, w, taken))
+        out.push(PcBranch(BkB, 0x14000000, fall))
+
+// Whether `sym` is defined in another module.
+private is_ext(m: &Module, sym: Sym) -> bool = sym match
+    SymGlobal(g) -> g.ix() < m.globals.len() && m.globals[g.ix()].is_extern()
+    SymFunc(f) -> f.ix() < m.funcs.len() && !m.funcs[f.ix()].is_defined()
+    SymLabel(_, _) -> false
+
+private val W_NOP: u32 = 0xd503201f
+
+// The longest dispatch a jump is given a copy of, in pieces. A dispatch is the `br` and whatever the
+// allocator had to reload before it; a program that computes more there than this is not threading.
+val DISPATCH_PIECES: usize = 32
+
+// Block `b` of `f` when it is a dispatch: it ends in the function's `br.label`.
+private is_dispatch(f: &MFunc, b: BlockId) -> bool = f.last(b) match
+    Some(i) -> f.inst_at(i).op == MBrLabel
+    None -> false
+
+// Function `f`'s code in pieces, its blocks in the order of its body, `reg` the register of each value.
+body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
+    val order = f.regions[0].blocks
+    var place: Buf[u32] = buf()
+
+    for _ in f.blocks
+        place.push(0)
+
+    for p in 0..<order.len()
+        place[order[p].ix()] = u32(p)
+
+    var body = Body(f.name, buf(), buf(), buf())
+    val dispatch = dispatch_of(m, f, reg, place)?
+    // The piece the last label written is at.
+    var last: Option[u32] = None
+
+    if dispatch.is_some() then body.labels = buf_filled(dispatch.unwrap().labels.len(), 0)
+
+    for p in 0..<order.len()
+        val blk = f.block_at(order[p])
+
+        // The padding stands before the block's labels and its start, so that whatever goes to the block passes it by. It may
+        // be nothing, so a label just before it has its `nop` first (D2458).
+        if blk.align > 4
+            if last == Some(u32(body.pieces.len())) then body.pieces.push(PcWord(W_NOP))
+
+            body.pieces.push(PcAlign(blk.align, blk.skip))
+            body.align = max(body.align, blk.align)
+
+        // Each label is an address of its own (D2458), so where two would be one place, a `nop` parts them:
+        // before a block that is several labels, and after one that has no code.
+        if dispatch.is_some()
+            for k in 0..<dispatch.unwrap().labels.len()
+                if dispatch.unwrap().labels[k] != u32(p) then continue
+
+                if last == Some(u32(body.pieces.len())) then body.pieces.push(PcWord(W_NOP))
+
+                last = Some(u32(body.pieces.len()))
+                body.labels[k] = u32(body.pieces.len())
+
+        body.starts.push(u32(body.pieces.len()))
+        body.names.push(if blk.name == "" then s"${p}" else blk.name)
+
+        // Every jump to it has its copy.
+        if dispatch.is_some() && dispatch.unwrap().at == u32(p) && dispatch.unwrap().dropped then continue
+
+        block_pieces(m, f, reg, order[p], place, u32(p), dispatch, body.pieces)?
+
+    Ok(body)
+end body_of
+
+// The block of a function that goes to its labels: its place in the layout, its code, the place of each
+// label, and whether each jump to it is given the code itself, and then whether it has none left of its own.
+private struct Dispatch
+    at: u32
+    pieces: Buf[Piece]
+    labels: Buf[u32]
+    copied: bool
+    dropped: bool
+
+// `f`'s dispatch, or none. A front end writes one, which every computed jump of the program goes to, so
+// that the graph has an edge a jump and one a label and not their product; and here each jump gets its
+// `br` back (D2456), at every level, because a processor predicts each from what followed it before.
+private dispatch_of(m: &Module, f: &MFunc, reg: Buf[PReg], place: Buf[u32]) -> Result[Option[Dispatch], string]
+    val order = f.regions[0].blocks
+
+    for p in 0..<order.len()
+        if !is_dispatch(f, order[p]) then continue
+
+        val i = f.last(order[p]).unwrap()
+        var d = Dispatch(u32(p), buf(), buf(), false, false)
+
+        for k in 0..<f.inst_at(i).succ_len
+            d.labels.push(place[f.succ(i, k).block.ix()])
+
+        block_pieces(m, f, reg, order[p], place, u32(p), None, d.pieces)?
+        d.copied = d.pieces.len() <= DISPATCH_PIECES
+        // The entry is where the function starts, and a label that is the dispatch itself is a place.
+        d.dropped = d.copied && p > 0 && !d.labels.contains(u32(p))
+
+        return Ok(Some(d))
+
+    Ok(None)
+end dispatch_of
+
+// The pieces of block `b` of `f`, at layout place `p`, a jump to `dispatch` given its code.
+private block_pieces(m: &Module, f: &MFunc, reg: Buf[PReg], b: BlockId, place: Buf[u32], p: u32, dispatch: Option[Dispatch], out: Buf[Piece]) -> Result[unit, string]
+    for i in f.block_at(b).insts
+        val n = f.inst_at(i)
+        var d: Buf[PReg] = buf()
+        var u: Buf[PReg] = buf()
+
+        for k in 0..<n.nresults
+            d.push(reg[n.result(k).ix()])
+
+        for v in f.args(i)
+            u.push(reg[v.ix()])
+
+        var succs: Buf[u32] = buf()
+
+        for s in 0..<n.succ_len
+            succs.push(place[f.succ(i, s).block.ix()])
+
+        val wide = d.len() > 0 && class_wide(f.type_of(n.result(0)))
+        val ext = n.op match
+            MAdr(sym, _) -> is_ext(m, sym)
+            _ -> false
+
+        inst_pieces(n.op, d.view(), u.view(), wide, ext, p, succs, dispatch, out) match
+            Err(e) -> return Err("@" + f.name + ": " + mword(n.op) + ": " + e)
+            Ok(_) -> ()
+    end for
+
+    Ok(())
+end block_pieces
+
+// `tbnz` (`nz`) or `tbz` of bit `bit` of register `t`, its offset still zero. The instruction has no width of its
+// own: the bit's number is all it reads.
+bit_word(nz: bool, sz: Sz, bit: u8, t: u64) -> Result[u32, string]
+    if u32(bit) >= sz_bits(sz) then return Err(s"bit ${bit} is not below ${sz_bits(sz)}")
+
+    encode_pattern(P_TB, [fl("b", u64(bit >> 5)), fl("x", if nz then 1 else 0), fl("j", u64(bit & 31)), fl("i", 0), fl("t", t)])
+
+// The pieces of operation `op` at layout place `p`, its successors at the places `succs` holds.
+private inst_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, p: u32, succs: Buf[u32], dispatch: Option[Dispatch], out: Buf[Piece]) -> Result[unit, string]
+    op match
+        MB ->
+            jump_pieces(out, p, succs[0], dispatch)
+            Ok(())
+        MBcond(c) ->
+            cond_pieces(out, BkBcond, encode_pattern(P_BCOND, [fl("i", 0), fl("c", cond_code(c))])?, p, succs[0], succs[1], dispatch)
+            Ok(())
+        MCb(nz, sz) ->
+            cond_pieces(out, BkCb, encode_pattern(P_CB, [fl("s", sf(sz)), fl("x", if nz then 1 else 0), fl("i", 0), fl("t", uz(u, 0)?)])?, p, succs[0], succs[1], dispatch)
+            Ok(())
+        MTb(nz, sz, bit) ->
+            cond_pieces(out, BkTb, bit_word(nz, sz, bit, uz(u, 0)?)?, p, succs[0], succs[1], dispatch)
+            Ok(())
+        _ -> encode_op(op, d, u, wide, ext, out)
+
+// The place code falling out of the block at place `p` reaches: the next, or the one after a dispatch that
+// has no code of its own.
+private falls_to(p: u32, dispatch: Option[Dispatch]) -> u32 = dispatch match
+    Some(x) -> if x.dropped && x.at == p + 1 then p + 2 else p + 1
+    None -> p + 1
+
+// Whether a jump to place `t` is a copy of the code of `dispatch`.
+private copies(dispatch: Option[Dispatch], t: u32) -> bool = dispatch match
+    Some(x) -> x.copied && x.at == t
+    None -> false
+
+// A jump from the block at place `p` to place `t`: nothing when it falls there, the dispatch's own code when
+// that is where it goes, else a `b`.
+private jump_pieces(out: Buf[Piece], p: u32, t: u32, dispatch: Option[Dispatch])
+    if copies(dispatch, t) then out.extend(dispatch.unwrap().pieces.view())
+    else if t != falls_to(p, dispatch) then out.push(PcBranch(BkB, 0x14000000, t))
+
+// A conditional branch as `cond_branch` writes it, a side that goes to the dispatch having the dispatch's
+// code after the branch to the other.
+private cond_pieces(out: Buf[Piece], k: BrKind, w: u32, p: u32, taken: u32, fall: u32, dispatch: Option[Dispatch])
+    if copies(dispatch, fall)
+        if !copies(dispatch, taken) then out.push(PcBranch(k, w, taken))
+
+        jump_pieces(out, p, fall, dispatch)
+    elif copies(dispatch, taken)
+        out.push(PcBranch(k, br_invert(k, w), fall))
+        jump_pieces(out, p, taken, dispatch)
+    else
+        cond_branch(out, k, w, falls_to(p, dispatch) - 1, taken, fall)
+end cond_pieces
+
+// The module's text section: each defined function's code, one after the other, each at the alignment its body has and
+// `nop`s of no function between them.
+encode_module(fm: FinalModule) -> Result[TextSection, string]
+    var bytes: Buf[u8] = buf()
+    var fixups: Buf[Fixup] = buf()
+    var funcs: Buf[FuncCode] = buf()
+    var align: u32 = 4
+
+    for k in 0..<fm.mm.funcs.len()
+        val f = fm.mm.funcs[k]
+
+        if !f.is_defined() then continue
+
+        val body = body_of(fm.mm.m, f, fm.regs[k])?
+
+        while u32(bytes.len()) % body.align != 0
+            push_u32_le(bytes, W_NOP)
+
+        align = max(align, body.align)
+
+        val at = u32(bytes.len())
+        val r = resolve(body, at)?
+
+        for w in r.words
+            bytes.push(u8(w & 0xff))
+            bytes.push(u8((w >> 8) & 0xff))
+            bytes.push(u8((w >> 16) & 0xff))
+            bytes.push(u8(w >> 24))
+
+        fixups.extend(r.fixups.view())
+        funcs.push(FuncCode(f.name, at, u32(bytes.len()) - at, r.labels))
+
+    Ok(TextSection(bytes, fixups, funcs, align))

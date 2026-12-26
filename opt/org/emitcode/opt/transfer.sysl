@@ -1,0 +1,607 @@
+module org.emitcode.opt
+
+import org.emitcode.ir.*
+
+// The fact transfer functions (`facts.sysl`, `docs/optimizer.md § Facts`, D1100), written once over
+// `Word`, a bit-vector of a given width. The compiler runs them over `Cw`, a number; the solver tier
+// runs the same code over `smt.sysl`'s `Sw`, a solver term, so what z3 proves is this code and not a
+// second statement of it. Every choice a transfer function makes on what it is given is a `pick`, not
+// an `if`: a term has no value to branch on. Widths, operations and modes are known when the code runs
+// and are branched on as usual.
+//
+// A word's arithmetic is SMT-LIB's: it wraps; `udiv` by 0 gives every bit set and `urem` by 0 gives
+// the dividend; a shift by the width or more gives 0. A condition is a 1-bit word.
+
+trait Word
+    // The `w`-bit word `v`, taken modulo 2ʷ.
+    lit(v: u128, w: u32) -> Self
+    width(self) -> u32
+    band(self, o: Self) -> Self
+    bor(self, o: Self) -> Self
+    bxor(self, o: Self) -> Self
+    bnot(self) -> Self
+    add(self, o: Self) -> Self
+    sub(self, o: Self) -> Self
+    mul(self, o: Self) -> Self
+    udiv(self, o: Self) -> Self
+    urem(self, o: Self) -> Self
+    shl(self, o: Self) -> Self
+    lshr(self, o: Self) -> Self
+    eq(self, o: Self) -> Self
+    ult(self, o: Self) -> Self
+    ule(self, o: Self) -> Self
+    slt(self, o: Self) -> Self
+    sle(self, o: Self) -> Self
+    // `a` where this 1-bit word is 1, else `b`.
+    pick(self, a: Self, b: Self) -> Self
+    // To a width no narrower (`zext`, `sext`) or no wider (`trunc`).
+    zext(self, to: u32) -> Self
+    sext(self, to: u32) -> Self
+    trunc(self, to: u32) -> Self
+    // Bit `k`, as a 1-bit word.
+    bit(self, k: u32) -> Self
+
+// Every bit of `w` bits set, for `w` up to 128.
+mask_of(w: u32) -> u128 = if w >= 128 then ~u128(0) else (u128(1) << u128(w)) - 1
+
+// A word that is a number of up to 128 bits: what the compiler runs the transfer functions over.
+struct Cw
+    v: u128
+    w: u32
+
+private flag(b: bool) -> Cw = Cw(if b then 1 else 0, 1)
+
+// `x` of `w` bits read as a signed number.
+private signed_cw(x: Cw) -> i128 = if x.w >= 128 || (x.v >> u128(x.w - 1)) & 1 == 0 then i128.wrap(x.v) else i128.wrap(x.v | ~mask_of(x.w))
+
+impl Word for Cw
+    lit(v: u128, w: u32) -> Cw = Cw(v & mask_of(w), w)
+    width(self) -> u32 = self.w
+    band(self, o: Cw) -> Cw = Cw(self.v & o.v, self.w)
+    bor(self, o: Cw) -> Cw = Cw(self.v | o.v, self.w)
+    bxor(self, o: Cw) -> Cw = Cw(self.v ^ o.v, self.w)
+    bnot(self) -> Cw = Cw(~self.v & mask_of(self.w), self.w)
+    add(self, o: Cw) -> Cw = Cw((self.v +% o.v) & mask_of(self.w), self.w)
+    sub(self, o: Cw) -> Cw = Cw((self.v -% o.v) & mask_of(self.w), self.w)
+    mul(self, o: Cw) -> Cw = Cw((self.v *% o.v) & mask_of(self.w), self.w)
+    udiv(self, o: Cw) -> Cw = if o.v == 0 then Cw(mask_of(self.w), self.w) else Cw(self.v / o.v, self.w)
+    urem(self, o: Cw) -> Cw = if o.v == 0 then self else Cw(self.v % o.v, self.w)
+    shl(self, o: Cw) -> Cw = if o.v >= u128(self.w) then Cw(0, self.w) else Cw((self.v << o.v) & mask_of(self.w), self.w)
+    lshr(self, o: Cw) -> Cw = if o.v >= u128(self.w) then Cw(0, self.w) else Cw(self.v >> o.v, self.w)
+    eq(self, o: Cw) -> Cw = flag(self.v == o.v)
+    ult(self, o: Cw) -> Cw = flag(self.v < o.v)
+    ule(self, o: Cw) -> Cw = flag(self.v <= o.v)
+    slt(self, o: Cw) -> Cw = flag(signed_cw(self) < signed_cw(o))
+    sle(self, o: Cw) -> Cw = flag(signed_cw(self) <= signed_cw(o))
+    pick(self, a: Cw, b: Cw) -> Cw = if self.v != 0 then a else b
+    zext(self, to: u32) -> Cw = Cw(self.v, to)
+    sext(self, to: u32) -> Cw = Cw(u128.wrap(signed_cw(self)) & mask_of(to), to)
+    trunc(self, to: u32) -> Cw = Cw(self.v & mask_of(to), to)
+    bit(self, k: u32) -> Cw = Cw((self.v >> u128(k)) & 1, 1)
+
+// -- words -----------------------------------------------------------------------------------------
+
+private ones[W: Word](w: u32) -> W = W.lit(mask_of(w), w)
+
+private zero[W: Word](w: u32) -> W = W.lit(0, w)
+
+private yes[W: Word]() -> W = W.lit(1, 1)
+
+private no[W: Word]() -> W = W.lit(0, 1)
+
+private truth[W: Word](b: bool) -> W = W.lit(if b then 1 else 0, 1)
+
+private nonzero[W: Word](x: W) -> W = x.eq(zero(x.width())).bnot()
+
+// The least and the most signed values of `w` bits, as words.
+private smin_w[W: Word](w: u32) -> W = W.lit(u128(1) << u128(w - 1), w)
+
+private smax_w[W: Word](w: u32) -> W = W.lit(mask_of(w) >> 1, w)
+
+// `x` made `to` bits wide: extended as `signed` says, or cut.
+private resize[W: Word](x: W, to: u32, signed: bool) -> W =
+    if to > x.width() then (if signed then x.sext(to) else x.zext(to)) else if to < x.width() then x.trunc(to) else x
+
+private umin[W: Word](a: W, b: W) -> W = a.ult(b).pick(a, b)
+
+private umax[W: Word](a: W, b: W) -> W = a.ult(b).pick(b, a)
+
+private smin[W: Word](a: W, b: W) -> W = a.slt(b).pick(a, b)
+
+private smax[W: Word](a: W, b: W) -> W = a.slt(b).pick(b, a)
+
+// The width a count of `w` bits is kept at: room for twice `w`, and never under 8 bits.
+private count_width(w: u32) -> u32 = if w < 8 then 8 else w
+
+// How many bits of `m`, of `w` bits, are set in a row from bit 0, and from bit `w` − 1 down.
+t_low_run[W: Word](m: W, w: u32) -> W
+    var alive: W = yes()
+    var n: W = zero(count_width(w))
+
+    for k in 0..<w
+        alive = alive.band(m.bit(k))
+        n = n.add(alive.zext(count_width(w)))
+
+    n
+
+t_high_run[W: Word](m: W, w: u32) -> W
+    var alive: W = yes()
+    var n: W = zero(count_width(w))
+
+    for j in 0..<w
+        alive = alive.band(m.bit(w - 1 - j))
+        n = n.add(alive.zext(count_width(w)))
+
+    n
+
+// How many bits of `m`, of `w` bits, are set.
+private popcount[W: Word](m: W, w: u32) -> W
+    var n: W = zero(count_width(w))
+
+    for k in 0..<w
+        n = n.add(m.bit(k).zext(count_width(w)))
+
+    n
+
+// The low `k` of `w` bits, all of them where `k` is `w` or more; `k` is a count of any width that can
+// hold `w`.
+t_low_mask[W: Word](k: W, w: u32) -> W = W.lit(u128(w), k.width()).ule(k).pick(ones(w), W.lit(1, w).shl(resize(k, w, false)).sub(W.lit(1, w)))
+
+// The top `n` of `w` bits.
+t_high_mask[W: Word](n: W, w: u32) -> W
+    val full: W = W.lit(u128(w), n.width())
+
+    ones[W](w).band(t_low_mask(full.sub(umin(n, full)), w).bnot())
+
+// -- known bits ------------------------------------------------------------------------------------
+
+// The bits of a value of `w` bits known to be 0 and known to be 1.
+struct KBits[W]
+    zero: W
+    one: W
+
+t_no_bits[W: Word](w: u32) -> KBits[W] = KBits(zero(w), zero(w))
+
+private pick_bits[W: Word](c: W, a: KBits[W], b: KBits[W]) -> KBits[W] = KBits(c.pick(a.zero, b.zero), c.pick(a.one, b.one))
+
+t_bits_and[W: Word](a: KBits[W], b: KBits[W]) -> KBits[W] = KBits(a.zero.bor(b.zero), a.one.band(b.one))
+
+t_bits_or[W: Word](a: KBits[W], b: KBits[W]) -> KBits[W] = KBits(a.zero.band(b.zero), a.one.bor(b.one))
+
+t_bits_xor[W: Word](a: KBits[W], b: KBits[W]) -> KBits[W] =
+    KBits(a.zero.band(b.zero).bor(a.one.band(b.one)), a.zero.band(b.one).bor(a.one.band(b.zero)))
+
+t_bits_not[W: Word](a: KBits[W]) -> KBits[W] = KBits(a.one, a.zero)
+
+// What both say: a value that is one or the other of two.
+t_bits_meet[W: Word](a: KBits[W], b: KBits[W]) -> KBits[W] = KBits(a.zero.band(b.zero), a.one.band(b.one))
+
+// What either says: one value two ways.
+t_bits_join[W: Word](a: KBits[W], b: KBits[W]) -> KBits[W] = KBits(a.zero.bor(b.zero), a.one.bor(b.one))
+
+// `a + b + carry`, where the carry in is known 0, known 1, or neither. A bit of the sum is known where
+// both operands' bits and the carry into it are: the carry into each bit is read off the largest and
+// the smallest sums the known bits allow.
+private bits_carry[W: Word](a: KBits[W], b: KBits[W], carry_zero: bool, carry_one: bool, w: u32) -> KBits[W]
+    val most = a.zero.bnot().add(b.zero.bnot()).add(W.lit(if carry_zero then 0 else 1, w))
+    val least = a.one.add(b.one).add(W.lit(if carry_one then 1 else 0, w))
+    val carry_known_zero = most.bxor(a.zero).bxor(b.zero).bnot()
+    val carry_known_one = least.bxor(a.one).bxor(b.one)
+    val known = a.zero.bor(a.one).band(b.zero.bor(b.one)).band(carry_known_zero.bor(carry_known_one))
+
+    KBits(most.bnot().band(known), least.band(known))
+
+t_bits_add[W: Word](a: KBits[W], b: KBits[W], w: u32) -> KBits[W] = bits_carry(a, b, true, false, w)
+
+// `a − b` is `a + ~b + 1`.
+t_bits_sub[W: Word](a: KBits[W], b: KBits[W], w: u32) -> KBits[W] = bits_carry(a, t_bits_not(b), false, true, w)
+
+// The low bits of a product are the product of the operands' low bits, so where both operands' low
+// `k` bits are known so are the product's; and its low zeros are at least both operands' together.
+t_bits_mul[W: Word](a: KBits[W], b: KBits[W], w: u32) -> KBits[W]
+    val low = t_low_mask(umin(t_low_run(a.zero.bor(a.one), w), t_low_run(b.zero.bor(b.one), w)), w)
+    val prod = a.one.mul(b.one).band(low)
+    val zeros = t_low_mask(t_low_run(a.zero, w).add(t_low_run(b.zero, w)), w)
+
+    KBits(prod.bnot().band(low).bor(zeros), prod.band(zeros.bnot()))
+
+t_bits_shift[W: Word](k: ShiftKind, m: Amount, a: KBits[W], b: KBits[W], w: u32) -> KBits[W]
+    // The amount, where it is a known constant below `w` once the mode has had its say: `mod` takes it
+    // modulo `w`; `poison` gives poison for `w` or more, and then nothing need be known.
+    val whole = b.zero.bor(b.one).eq(ones(w))
+    val width: W = W.lit(u128(w), w)
+    val c = if m == AmMod then b.one.urem(width) else b.one
+    val known = if m == AmMod then whole else whole.band(b.one.ult(width))
+    val sign: W = smin_w(w)
+    val exact = k match
+        ShShl -> KBits(a.zero.shl(c).bor(t_low_mask(c, w)), a.one.shl(c))
+        ShShrU -> KBits(a.zero.lshr(c).bor(t_high_mask(c, w)), a.one.lshr(c))
+        ShShrS ->
+            val fill = t_high_mask(c, w)
+            val none: W = zero(w)
+
+            KBits(a.zero.lshr(c).bor(nonzero(a.zero.band(sign)).pick(fill, none)), a.one.lshr(c).bor(nonzero(a.one.band(sign)).pick(fill, none)))
+    // Any amount below the width: a left shift keeps the low zeros, a right one the high bits that
+    // equal what fills in.
+    val any = k match
+        ShShl -> KBits(t_low_mask(t_low_run(a.zero, w), w), zero(w))
+        ShShrU -> KBits(t_high_mask(t_high_run(a.zero, w), w), zero(w))
+        ShShrS -> KBits(t_high_mask(t_high_run(a.zero, w), w), t_high_mask(t_high_run(a.one, w), w))
+
+    pick_bits(known, exact, any)
+end t_bits_shift
+
+// `a` of `from` bits extended to `to`.
+t_bits_ext[W: Word](signed: bool, a: KBits[W], from: u32, to: u32) -> KBits[W]
+    val high: W = W.lit(mask_of(to) & ~mask_of(from), to)
+    val z = a.zero.zext(to)
+    val o = a.one.zext(to)
+    val filled = KBits(z.bor(high), o)
+
+    if !signed then return filled
+
+    pick_bits(a.zero.bit(from - 1), filled, pick_bits(a.one.bit(from - 1), KBits(z, o.bor(high)), KBits(z, o)))
+
+t_bits_trunc[W: Word](a: KBits[W], to: u32) -> KBits[W] = KBits(a.zero.trunc(to), a.one.trunc(to))
+
+// How many bits it takes to write `n`.
+private bit_length(n: u32) -> u32
+    var k: u32 = 0
+
+    while k < 32 && (n >> k) != 0
+        k += 1
+
+    k
+
+// `clz`, `ctz` and `popcnt` count to at most `w`; nothing is known of the rest.
+t_bits_count[W: Word](k: Count, w: u32) -> KBits[W] = k match
+    CtClz | CtCtz | CtPopcnt -> KBits(W.lit(mask_of(w) & ~mask_of(bit_length(w)), w), zero(w))
+    _ -> t_no_bits(w)
+
+// An unsigned quotient is at most its dividend; a remainder is at most its dividend and below its
+// divisor.
+t_bits_div[W: Word](k: DivKind, a: KBits[W], b: KBits[W], w: u32) -> KBits[W] = k match
+    DvDivU -> KBits(t_high_mask(t_high_run(a.zero, w), w), zero(w))
+    DvRemU -> KBits(t_high_mask(umax(t_high_run(a.zero, w), t_high_run(b.zero, w)), w), zero(w))
+    _ -> t_no_bits(w)
+
+// -- ranges ----------------------------------------------------------------------------------------
+
+// What a value of `w` bits lies in where it is not poison, as an unsigned and as a signed number, the
+// signed bounds as `w`-bit words; nothing where `known` is 0.
+struct KRange[W]
+    known: W
+    ulo: W
+    uhi: W
+    slo: W
+    shi: W
+
+// Everything `w` bits hold, and nothing known at all.
+t_full[W: Word](w: u32) -> KRange[W] = KRange(yes(), zero(w), ones(w), smin_w(w), smax_w(w))
+
+t_unknown[W: Word](w: u32) -> KRange[W] = KRange(no(), zero(w), zero(w), zero(w), zero(w))
+
+private pick_range[W: Word](c: W, a: KRange[W], b: KRange[W]) -> KRange[W] =
+    KRange(c.pick(a.known, b.known), c.pick(a.ulo, b.ulo), c.pick(a.uhi, b.uhi), c.pick(a.slo, b.slo), c.pick(a.shi, b.shi))
+
+// What known bits say of the range of a value of `w` bits.
+t_range_of_bits[W: Word](b: KBits[W], w: u32) -> KRange[W]
+    val sign: W = smin_w(w)
+    val lo = nonzero(b.zero.band(sign)).pick(b.one, b.one.bor(sign))
+    val hi = nonzero(b.one.band(sign)).pick(b.zero.bnot(), b.zero.bnot().band(sign.bnot()))
+
+    KRange(yes(), b.one, b.zero.bnot(), lo, hi)
+
+// What an unsigned range says of the bits: the high bits its two ends share.
+t_bits_of_range[W: Word](r: KRange[W], w: u32) -> KBits[W]
+    val top = t_high_mask(t_high_run(r.ulo.bxor(r.uhi).bnot(), w), w)
+
+    pick_bits(r.known, KBits(r.ulo.bnot().band(top), r.ulo.band(top)), t_no_bits(w))
+
+// The range `[lo, hi]` read as unsigned numbers of any width no narrower than `w`, with what it says of
+// the signed range; everything where it is empty or does not fit.
+t_range_u[W: Word](lo: W, hi: W, w: u32) -> KRange[W]
+    val fits = lo.ule(hi).band(hi.ule(resize(ones[W](w), lo.width(), false)))
+    val l = resize(lo, w, false)
+    val h = resize(hi, w, false)
+    val big: W = smax_w(w)
+    val same = h.ule(big).bor(big.ult(l))
+
+    pick_range(fits, KRange(yes(), l, h, same.pick(l, smin_w(w)), same.pick(h, big)), t_full(w))
+
+// The range `[lo, hi]` read as signed numbers of any width no narrower than `w`, with what it says of
+// the unsigned range.
+t_range_s[W: Word](lo: W, hi: W, w: u32) -> KRange[W]
+    val ww = lo.width()
+    val fits = lo.sle(hi).band(resize(smin_w[W](w), ww, true).sle(lo)).band(hi.sle(resize(smax_w[W](w), ww, true)))
+    val l = resize(lo, w, true)
+    val h = resize(hi, w, true)
+    val none: W = zero(ww)
+    val same = none.sle(lo).bor(hi.slt(none))
+
+    pick_range(fits, KRange(yes(), same.pick(l, zero(w)), same.pick(h, ones(w)), l, h), t_full(w))
+
+// What both `a` and `b` say.
+t_both_ranges[W: Word](a: KRange[W], b: KRange[W]) -> KRange[W] =
+    pick_range(a.known.bnot(), b, pick_range(b.known.bnot(), a, KRange(yes(), umax(a.ulo, b.ulo), umin(a.uhi, b.uhi), smax(a.slo, b.slo), smin(a.shi, b.shi))))
+
+// What holds of a value that is one of two.
+t_hull[W: Word](a: KRange[W], b: KRange[W], w: u32) -> KRange[W] =
+    pick_range(a.known.band(b.known), KRange(yes(), umin(a.ulo, b.ulo), umax(a.uhi, b.uhi), smin(a.slo, b.slo), smax(a.shi, b.shi)), t_unknown(w))
+
+// Whether overflow mode `m` makes an overflow judged as unsigned (or as signed) poison.
+private poisons(m: Ovf, signed: bool) -> bool = m match
+    OvPoison(sg) -> sg match
+        SgS -> signed
+        SgU -> !signed
+        SgSU -> true
+    _ -> false
+
+// The least and the most of `k` over the signed ranges of `a` and `b`, at twice their width.
+private signed_ends[W: Word](k: Arith, a: KRange[W], b: KRange[W], w: u32) -> (W, W)
+    val ww = 2 * w
+    val al = a.slo.sext(ww)
+    val ah = a.shi.sext(ww)
+    val bl = b.slo.sext(ww)
+    val bh = b.shi.sext(ww)
+
+    k match
+        ArAdd -> (al.add(bl), ah.add(bh))
+        ArSub -> (al.sub(bh), ah.sub(bl))
+        ArMul ->
+            val p1 = al.mul(bl)
+            val p2 = al.mul(bh)
+            val p3 = ah.mul(bl)
+            val p4 = ah.mul(bh)
+
+            (smin(smin(p1, p2), smin(p3, p4)), smax(smax(p1, p2), smax(p3, p4)))
+
+// The range of `k` over `a` and `b` in mode `m`: the exact interval where it cannot wrap, and where it
+// can but wrapping is poison, the part of the interval the type holds. The ends are worked out at twice
+// the width, where no sum or product of two can wrap.
+t_range_arith[W: Word](k: Arith, m: Ovf, a: KRange[W], b: KRange[W], w: u32) -> KRange[W]
+    val ww = 2 * w
+    val top = resize(ones[W](w), ww, false)
+    val nothing: W = zero(ww)
+    var ok: W = yes()
+    var ulo = nothing
+    var uhi = nothing
+
+    k match
+        ArAdd ->
+            ulo = a.ulo.zext(ww).add(b.ulo.zext(ww))
+            uhi = a.uhi.zext(ww).add(b.uhi.zext(ww))
+        ArSub ->
+            val apart = b.uhi.ule(a.ulo)
+            val reach = a.uhi.sub(b.ulo).zext(ww)
+
+            ulo = apart.pick(a.ulo.sub(b.uhi).zext(ww), nothing)
+            uhi = reach
+            ok = if poisons(m, false) then apart.bor(b.ulo.ule(a.uhi)) else apart
+        ArMul ->
+            ulo = a.ulo.zext(ww).mul(b.ulo.zext(ww))
+            uhi = a.uhi.zext(ww).mul(b.uhi.zext(ww))
+
+    val clipped = if poisons(m, false) then pick_range(ulo.ule(top), t_range_u(ulo, top, w), t_full(w)) else t_full[W](w)
+    val un = pick_range(ok.band(uhi.ule(top)), t_range_u(ulo, uhi, w), pick_range(ok, clipped, t_full(w)))
+    val (slo, shi) = signed_ends(k, a, b, w)
+    val least = resize(smin_w[W](w), ww, true)
+    val most = resize(smax_w[W](w), ww, true)
+    val sclipped = if poisons(m, true) then pick_range(slo.sle(most).band(least.sle(shi)), t_range_s(smax(slo, least), smin(shi, most), w), t_full(w)) else t_full[W](w)
+    val sn = pick_range(least.sle(slo).band(shi.sle(most)), t_range_s(slo, shi, w), sclipped)
+
+    pick_range(a.known.band(b.known), t_both_ranges(un, sn), t_full(w))
+end t_range_arith
+
+// Whether `k` over `a` and `b` cannot overflow as `signed` says, by their ranges.
+t_no_overflow[W: Word](k: Arith, signed: bool, a: KRange[W], b: KRange[W], w: u32) -> W
+    val ww = 2 * w
+    val known = a.known.band(b.known)
+
+    if signed
+        val (lo, hi) = signed_ends(k, a, b, w)
+
+        return known.band(resize(smin_w[W](w), ww, true).sle(lo)).band(hi.sle(resize(smax_w[W](w), ww, true)))
+
+    val top = resize(ones[W](w), ww, false)
+
+    known.band(k match
+        ArAdd -> a.uhi.zext(ww).add(b.uhi.zext(ww)).ule(top)
+        ArSub -> b.uhi.ule(a.ulo)
+        ArMul -> a.uhi.zext(ww).mul(b.uhi.zext(ww)).ule(top))
+
+// Whether an overflow mode's operation over `a` and `b` adds no poison of its own.
+t_exact_arith[W: Word](k: Arith, m: Ovf, a: KRange[W], b: KRange[W], w: u32) -> W = m match
+    OvWrap -> yes()
+    OvPoison(sg) -> sg match
+        SgS -> t_no_overflow(k, true, a, b, w)
+        SgU -> t_no_overflow(k, false, a, b, w)
+        SgSU -> t_no_overflow(k, true, a, b, w).band(t_no_overflow(k, false, a, b, w))
+    _ -> no()
+
+// `ext` of a value in range `a`, of `from` bits, to `to` bits.
+t_range_ext[W: Word](signed: bool, a: KRange[W], to: u32) -> KRange[W] =
+    pick_range(a.known, if signed then t_range_s(a.slo.sext(to), a.shi.sext(to), to) else t_range_u(a.ulo.zext(to), a.uhi.zext(to), to), t_full(to))
+
+// `trunc` of a value in range `a`, of `from` bits, to `to` bits: what the range says where it fits the
+// narrower type.
+t_range_trunc[W: Word](a: KRange[W], from: u32, to: u32) -> KRange[W]
+    val un = pick_range(a.uhi.ule(resize(ones[W](to), from, false)), t_range_u(a.ulo, a.uhi, to), t_full(to))
+    val fits = resize(smin_w[W](to), from, true).sle(a.slo).band(a.shi.sle(resize(smax_w[W](to), from, true)))
+    val sn = pick_range(fits, t_range_s(a.slo, a.shi, to), t_full(to))
+
+    pick_range(a.known, t_both_ranges(un, sn), t_full(to))
+
+// `min` or `max` of values in `a` and `b`: one of the two, and the bound the operation sets.
+t_range_min_max[W: Word](k: MinMax, a: KRange[W], b: KRange[W], w: u32) -> KRange[W]
+    val r = k match
+        MmMinU -> t_range_u(umin(a.ulo, b.ulo), umin(a.uhi, b.uhi), w)
+        MmMaxU -> t_range_u(umax(a.ulo, b.ulo), umax(a.uhi, b.uhi), w)
+        MmMinS -> t_range_s(smin(a.slo, b.slo), smin(a.shi, b.shi), w)
+        MmMaxS -> t_range_s(smax(a.slo, b.slo), smax(a.shi, b.shi), w)
+
+    pick_range(a.known.band(b.known), t_both_ranges(t_hull(a, b, w), r), t_full(w))
+
+// An unsigned quotient or remainder of values in `a` and `b`. A zero divisor is poison, so where the
+// result is not, the divisor is at least 1.
+t_range_div[W: Word](k: DivKind, a: KRange[W], b: KRange[W], w: u32) -> KRange[W]
+    val one: W = W.lit(1, w)
+    val r = k match
+        DvDivU -> t_range_u(a.ulo.udiv(b.uhi), a.uhi.udiv(nonzero(b.ulo).pick(b.ulo, one)), w)
+        DvRemU -> t_range_u(zero(w), umin(a.uhi, b.uhi.sub(one)), w)
+        _ -> t_full(w)
+
+    pick_range(a.known.band(b.known).band(nonzero(b.uhi)), r, t_full(w))
+
+// `shr.u` of a value in `a` by an amount in `b`, where the amount is below the width: always with
+// `mod`, wherever the result is not poison with `poison`.
+t_range_shr_u[W: Word](m: Amount, a: KRange[W], b: KRange[W], w: u32) -> KRange[W]
+    val width: W = W.lit(u128(w), w)
+    val over = b.uhi.ult(width).bnot()
+    val usable = a.known.band(b.known).band(b.ulo.ult(width)).band(if m == AmMod then over.bnot() else yes())
+
+    pick_range(usable, t_range_u(a.ulo.lshr(over.pick(W.lit(u128(w - 1), w), b.uhi)), a.uhi.lshr(b.ulo), w), t_full(w))
+
+// Whether a shift in mode `m` by an amount in `b` adds no poison.
+t_exact_shift[W: Word](m: Amount, b: KRange[W], w: u32) -> W = if m == AmMod then yes() else b.known.band(b.uhi.ult(W.lit(u128(w), w)))
+
+// Whether a division of a value in `a` (of `w` bits) by one in `b` adds no poison: the divisor is
+// never 0, and a signed one does not divide MIN by −1.
+t_exact_div[W: Word](k: DivKind, a: KRange[W], b: KRange[W], w: u32) -> W
+    val nonzero_divisor = b.known.band(nonzero(b.ulo))
+
+    if k == DvDivU || k == DvRemU then return nonzero_divisor
+
+    val minus_one: W = ones(w)
+    val no_min = a.known.band(smin_w[W](w).slt(a.slo))
+    val no_minus_one = b.known.band(b.shi.slt(minus_one).bor(minus_one.slt(b.slo)))
+
+    nonzero_divisor.band(no_min.bor(no_minus_one))
+
+// Whether `trunc` in mode `m` of a value in `a`, of `from` bits (0 where nothing is known of it), to
+// `to` bits adds no poison.
+t_exact_trunc[W: Word](m: TruncMode, a: KRange[W], from: u32, to: u32) -> W
+    if m == TrWrap then return yes()
+
+    if from == 0 then return no()
+
+    if m == TrPoisonU then return a.known.band(a.uhi.ule(resize(ones[W](to), from, false)))
+
+    a.known.band(resize(smin_w[W](to), from, true).sle(a.slo)).band(a.shi.sle(resize(smax_w[W](to), from, true)))
+
+// Whether `neg` or `abs` in mode `m` of a value in `a` adds no poison.
+t_exact_neg[W: Word](m: Ovf, a: KRange[W], w: u32) -> W = t_exact_arith(ArSub, m, t_range_u(zero[W](w), zero[W](w), w), a, w)
+
+t_exact_abs[W: Word](m: Ovf, a: KRange[W], w: u32) -> W = if m == OvWrap then yes() else a.known.band(smin_w[W](w).slt(a.slo))
+
+// `clz`, `ctz` and `popcnt` of a value with known bits `b`.
+t_range_count[W: Word](k: Count, b: KBits[W], w: u32) -> KRange[W]
+    val all: W = W.lit(u128(w), count_width(w))
+    val none = nonzero(b.one).bnot()
+
+    k match
+        CtClz -> t_range_u(t_high_run(b.zero, w), none.pick(all, t_high_run(b.one.bnot(), w)), w)
+        CtCtz -> t_range_u(t_low_run(b.zero, w), none.pick(all, t_low_run(b.one.bnot(), w)), w)
+        CtPopcnt -> t_range_u(popcount(b.one, w), all.sub(popcount(b.zero, w)), w)
+        _ -> t_full(w)
+
+// -- a node's facts --------------------------------------------------------------------------------
+
+// What is known of one value: its bits and its range, at its fact width, and whether it is never
+// poison (a 1-bit word).
+struct KFacts[W]
+    bits: KBits[W]
+    range: KRange[W]
+    sound: W
+
+// The facts of an operand nothing is known of but whether it is sound: one whose type keeps no facts.
+t_opaque[W: Word](sound: W) -> KFacts[W] = KFacts(t_no_bits(1), t_unknown(1), sound)
+
+// The facts of node `op` over operands with facts `a`, `b` and `c`, kept at widths `wa`, `wb` and `wc`
+// (0 where none are kept; an operand the node does not have is `t_opaque` of 1), the node's own kept at
+// `w`, which is not 0 for its bits and its range. The address of a slot is not here: what it says
+// comes from the IR's promise about slots, not from operands (`facts.sysl`'s `made_bits`).
+t_node_bits[W: Word](op: Op, a: KFacts[W], b: KFacts[W], c: KFacts[W], wa: u32, wb: u32, w: u32) -> KBits[W] = op match
+    OpBit(k) -> k match
+        BwAnd -> t_bits_and(a.bits, b.bits)
+        BwOr -> t_bits_or(a.bits, b.bits)
+        BwXor -> t_bits_xor(a.bits, b.bits)
+    OpNot -> t_bits_not(a.bits)
+    OpArith(k, _) -> k match
+        ArAdd -> t_bits_add(a.bits, b.bits, w)
+        ArSub -> t_bits_sub(a.bits, b.bits, w)
+        ArMul -> t_bits_mul(a.bits, b.bits, w)
+    OpNeg(_) -> t_bits_sub(KBits(ones[W](w), zero[W](w)), a.bits, w)
+    OpShift(k, m) -> if wb == 0 then t_no_bits(w) else t_bits_shift(k, m, a.bits, b.bits, w)
+    OpExt(signed, _) -> if wa == 0 then t_no_bits(w) else t_bits_ext(signed, a.bits, wa, w)
+    OpTrunc(_, _) -> if wa == 0 then t_no_bits(w) else t_bits_trunc(a.bits, w)
+    OpSelect -> t_bits_meet(b.bits, c.bits)
+    OpMinMax(_) -> t_bits_meet(a.bits, b.bits)
+    OpCount(k) -> t_bits_count(k, w)
+    OpDiv(k, _) -> t_bits_div(k, a.bits, b.bits, w)
+    OpPtrAdd(_) -> if wb == w then t_bits_add(a.bits, b.bits, w) else t_no_bits(w)
+    OpPtrAddr -> if wa == w then a.bits else t_no_bits(w)
+    OpPtrWithAddr -> if wb == w then b.bits else t_no_bits(w)
+    _ -> t_no_bits(w)
+
+// The range the shape of node `op` gives it, before its known bits are read; as `t_node_bits`.
+t_node_range[W: Word](op: Op, a: KFacts[W], b: KFacts[W], c: KFacts[W], wa: u32, wb: u32, w: u32) -> KRange[W] = op match
+    OpArith(k, m) -> t_range_arith(k, m, a.range, b.range, w)
+    OpNeg(m) -> t_range_arith(ArSub, m, t_range_u(zero[W](w), zero[W](w), w), a.range, w)
+    OpExt(signed, _) -> if wa == 0 then t_full(w) else t_range_ext(signed, a.range, w)
+    OpTrunc(_, _) -> if wa == 0 then t_full(w) else t_range_trunc(a.range, wa, w)
+    OpSelect -> t_hull(b.range, c.range, w)
+    OpMinMax(k) -> t_range_min_max(k, a.range, b.range, w)
+    OpCount(k) -> if wa == 0 then t_full(w) else t_range_count(k, a.bits, w)
+    OpDiv(k, _) -> t_range_div(k, a.range, b.range, w)
+    OpShift(k, m) -> if k == ShShrU && wb != 0 then t_range_shr_u(m, a.range, b.range, w) else t_full(w)
+    OpPtrAddr -> if wa == w then a.range else t_full(w)
+    OpPtrWithAddr -> if wb == w then b.range else t_full(w)
+    _ -> t_full(w)
+
+// Whether a node of `op` whose operands are never poison adds no poison of its own where nothing is
+// known of its operands' values: by its mode alone. What a node of a type that keeps no facts is.
+wide_exact(op: Op) -> bool = op match
+    OpArith(_, m) -> m == OvWrap
+    OpNeg(m) -> m == OvWrap
+    OpAbs(m) -> m == OvWrap
+    OpBit(_) | OpNot | OpCmp(_) | OpSelect | OpMinMax(_) | OpMulHigh(_) | OpCount(_) | OpExt(_, _) -> true
+    OpTrunc(m, _) -> m == TrWrap
+    OpShift(_, m) -> m == AmMod
+    OpPtrAdd(inbounds) -> !inbounds
+    OpPtrAddr | OpPtrWithAddr | OpAddr(_) -> true
+    _ -> false
+
+// Whether node `op`, of `n` operands, is never poison: its operands are not, and the operation adds
+// none of its own, by its mode or by its operands' ranges; as `t_node_bits`, but `w` may be 0.
+t_node_sound[W: Word](op: Op, a: KFacts[W], b: KFacts[W], c: KFacts[W], wa: u32, wb: u32, w: u32) -> W
+    val operands = a.sound.band(b.sound).band(c.sound)
+
+    if w == 0 then return operands.band(truth(wide_exact(op)))
+
+    operands.band(op match
+        OpArith(k, m) -> t_exact_arith(k, m, a.range, b.range, w)
+        OpNeg(m) -> t_exact_neg(m, a.range, w)
+        OpAbs(m) -> t_exact_abs(m, a.range, w)
+        OpTrunc(m, _) -> t_exact_trunc(m, a.range, wa, w)
+        OpShift(_, m) -> if wb == 0 then truth(m == AmMod) else t_exact_shift(m, b.range, w)
+        OpDiv(k, _) -> t_exact_div(k, a.range, b.range, w)
+        _ -> truth(wide_exact(op)))
+
+// All three parts of node `op`'s facts, as `t_node_bits`, `t_node_range` and `t_node_sound` give them;
+// with `w` 0, bits and a range of 1 bit that say nothing.
+t_node_facts[W: Word](op: Op, a: KFacts[W], b: KFacts[W], c: KFacts[W], wa: u32, wb: u32, w: u32) -> KFacts[W]
+    val sound = t_node_sound(op, a, b, c, wa, wb, w)
+
+    if w == 0 then return t_opaque(sound)
+
+    KFacts(t_node_bits(op, a, b, c, wa, wb, w), t_node_range(op, a, b, c, wa, wb, w), sound)
+
+// A value's bits and range each narrowing the other once: what `note_facts` records.
+t_narrow[W: Word](bits: KBits[W], range: KRange[W], w: u32) -> (KBits[W], KRange[W])
+    val r = t_both_ranges(range, t_range_of_bits(bits, w))
+
+    (t_bits_join(bits, t_bits_of_range(r, w)), r)
+
+// The bits and the range of a union, one value two ways: what either side says.
+t_union[W: Word](a: KFacts[W], b: KFacts[W]) -> (KBits[W], KRange[W]) = (t_bits_join(a.bits, b.bits), t_both_ranges(a.range, b.range))

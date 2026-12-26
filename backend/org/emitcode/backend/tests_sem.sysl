@@ -1,0 +1,1019 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{ArAdd, DvDivS, DvDivU, DvRemS, DvRemU, BwAnd, ShShl, ShShrS, ShShrU, Count, CtClz, CtCtz, CtPopcnt, CtBswap,
+    CtBitrev, CtRotl, CtRotr, Cc, CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge, CcUlt, CcUle, CcUgt, CcUge, FbAdd, FbMinNum, FpOlt, FpUno,
+    SlotId, Sym, SymGlobal, SymFunc, GlobalId, FuncId}
+
+// The semantic vocabulary (`sem.sysl`, D930–D936): what each builder writes, what `bind_sem` makes of a
+// description's names, and what `eval_sem` computes, on a host that records every call.
+
+// A machine that logs what the evaluator asks of it: the instance's values, four states, 64 bytes of
+// memory at 0x1000, frame objects and symbols at addresses that spell their arguments, and a float
+// operation that answers the sum of its operands with every flag raised.
+struct LogHost
+    args: Buf[u64]
+    states: Buf[u64]
+    mem: Buf[u8]
+    log: Buf[string]
+    addressed: bool = true
+
+impl SemHost for LogHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+
+    sem_put(*self, k: u32, v: u64) = self.log.push(s"put ${k} ${v}")
+
+    override sem_arg_hi(*self, k: u32) -> u64 = 100 + u64(k)
+
+    override sem_put_hi(*self, k: u32, v: u64) = self.log.push(s"put.hi ${k} ${v}")
+
+    sem_state(*self, i: u32) -> u64 = self.states[usize(i)]
+
+    sem_set_state(*self, i: u32, v: u64)
+        self.log.push(s"state ${i} ${v}")
+        self.states[usize(i)] = v
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+        self.log.push(s"load ${addr} ${bytes} ${atomic}")
+
+        if addr < 0x1000 || addr + u64(bytes) > 0x1040 then return Err(s"no memory at ${addr}")
+
+        var v: u128 = 0
+
+        for k in 0..<bytes
+            v = v | (u128(self.mem[usize(addr - 0x1000) + usize(k)]) << u128(8 * k))
+
+        Ok(v)
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        self.log.push(s"store ${addr} ${bytes} ${v} ${atomic}")
+
+        if addr < 0x1000 || addr + u64(bytes) > 0x1040 then return s"no memory at ${addr}"
+
+        for k in 0..<bytes
+            self.mem[usize(addr - 0x1000) + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64
+        val code: u64 = base match
+            BaSlot(_) -> 1
+            BaIn -> 2
+            BaOut -> 3
+            BaSp -> 4
+            BaFp -> 5
+
+        1000 * code + 100 * u64(slot) + off
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = (if global then 5000 else 7000) + 10 * u64(n) + off
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32)
+        self.log.push(s"${float_word(k)} ${w} ${aw} ${a} ${b} ${c} ${rm}")
+        (a +% b +% c, 0xff)
+
+    sem_fault(*self, kind: string) -> string = if kind == "quiet" then "" else s"fault ${kind}"
+
+    // The instruction is at 0x2000 and two bytes long, as a short encoding is, unless it has no address.
+    sem_pc(*self) -> Option[u64] = if self.addressed then Some(0x2000) else None
+
+    sem_next(*self) -> Option[u64] = if self.addressed then Some(0x2002) else None
+
+private host(args: []const u64) -> LogHost
+    var a: Buf[u64] = buf()
+    var mem: Buf[u8] = buf()
+
+    a.extend(args)
+
+    for k in 0..<64
+        mem.push(u8(k + 1))
+
+    LogHost(a, buf_of([10, 20, 30, 40]), mem, buf())
+
+private buf_of(xs: []const u64) -> Buf[u64]
+    var b: Buf[u64] = buf()
+
+    b.extend(xs)
+    b
+
+// Step `op`, `w` bits wide, appended to `s`.
+private at(s: Sem, op: SemOp, w: u32) -> SV
+    s.steps.push(SemStep(op, w))
+    SV(u32(s.steps.len() - 1), w)
+
+// Setting state `i` to `v`.
+private set_at(s: Sem, i: u32, v: SV) = at(s, SoSetStateAt(i, v.ix), 0)
+
+// An argument of the instance, `w` bits wide.
+private arg(s: Sem, k: u32, w: u32) -> SV = at(s, SoArg(k), w)
+
+private ran(s: Sem, h: *LogHost) -> (SemEnd, Buf[u128])
+    var vals: Buf[u128] = buf()
+
+    for _ in 0..<2 * s.steps.len()
+        vals.push(0)
+
+    (eval_sem(s, h, vals), vals)
+
+// What the last step of `s` answers, with the instance's values `args`.
+private value(s: Sem, args: []const u64) -> u128
+    var h = host(args)
+    val (e, vals) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    vals[s.steps.len() - 1]
+
+private log_text(h: LogHost) -> string
+    var out = ""
+
+    for l in h.log
+        out = out + l + "\n"
+
+    out
+
+// `f` of one `w`-bit argument, applied to `x`.
+private un(w: u32, x: u64, f: (Sem, SV) -> SV) -> u128
+    val s = new_sem()
+
+    f(s, arg(s, 0, w))
+    value(s, [x])
+
+// `f` of two `w`-bit arguments, applied to `x` and `y`.
+private bin(w: u32, x: u64, y: u64, f: (Sem, SV, SV) -> SV) -> u128
+    val s = new_sem()
+
+    f(s, arg(s, 0, w), arg(s, 1, w))
+    value(s, [x, y])
+
+// -- the builders and the text ------------------------------------------------------------------------
+
+@test
+sem_an_empty_semantics_has_no_steps()
+    val s = new_sem()
+
+    assert_eq(s.steps.len(), 0)
+    assert_eq(sem_text(s), "")
+
+    var h = host([])
+
+    assert_eq(ran(s, &h).0, SeNext)
+    assert_eq(log_text(h), "")
+
+@test
+sem_the_value_builders_write_each_step()
+    val s = new_sem()
+    val a = s.r("n", 32)
+    val b = s.k(5, 32)
+    val c = s.state("nzcv", 4)
+
+    s.unspec(8)
+    s.add(a, b)
+    s.sub(a, b)
+    s.mul(a, b)
+    s.div(DvDivS, a, b)
+    s.div(DvRemU, a, b)
+    s.band(a, b)
+    s.bor(a, b)
+    s.bxor(a, b)
+    s.bnot(a)
+    s.shl(a, b)
+    s.lshr(a, b)
+    s.ashr(a, b)
+    s.shift(ShShl, a, b)
+    s.count(CtClz, a)
+    s.rotr(a, b)
+    s.rotl(a, b)
+
+    val q = s.cmp(CcUlt, a, b)
+
+    s.select(q, a, b)
+    s.zext(a, 64)
+    s.sext(a, 64)
+    s.trunc(a, 8)
+    s.extract(a, 4, 8)
+    s.concat(c, a)
+    assert_eq(sem_text(s),
+        "%0:32 = r n\n%1:32 = const 5\n%2:4 = state nzcv\n%3:8 = unspec\n%4:32 = add %0, %1\n%5:32 = sub %0, %1\n%6:32 = mul %0, %1\n" +
+        "%7:32 = div.s %0, %1\n%8:32 = rem.u %0, %1\n%9:32 = and %0, %1\n%10:32 = or %0, %1\n%11:32 = xor %0, %1\n" +
+        "%12:32 = const 4294967295\n%13:32 = xor %0, %12\n%14:32 = shl %0, %1\n%15:32 = shr.u %0, %1\n%16:32 = shr.s %0, %1\n" +
+        "%17:32 = shl %0, %1\n%18:32 = clz %0\n%19:32 = rotr %0, %1\n%20:32 = rotl %0, %1\n%21:1 = icmp.ult %0, %1\n" +
+        "%22:32 = select %21, %0, %1\n%23:64 = zext %0\n%24:64 = sext %0\n%25:8 = trunc %0\n%26:8 = extract %0, 4\n%27:36 = concat %2, %0\n")
+
+@test
+sem_the_memory_float_and_effect_builders_write_each_step()
+    val s = new_sem()
+    val p = s.r("b", 64)
+    val v = s.r("v", 32)
+    val m = s.extract(s.state("fpcr", 64), 22, 2)
+
+    s.load(p, 32)
+    s.load(p, 64, true)
+    s.frame(BaIn, p)
+    s.frame(BaSlot("s"), p)
+    s.sym("g", p)
+
+    val f = s.float(SfBin(FbAdd), 32, v, Some(v), None, Some(m))
+
+    s.float(SfCmp(FpOlt, true), 1, v, Some(v), None, None)
+    s.float(SfFma, 32, v, Some(v), Some(v), Some(m))
+    s.raised(f)
+    s.set("d", v)
+    s.set_state("fpsr", p)
+    s.store(p, v)
+    s.store(p, v, true)
+    s.need(s.k(1, 1), "sp_align")
+    s.branch("t")
+    s.branch_if(s.k(0, 1), "t")
+    s.trap(v)
+    assert_eq(sem_text(s),
+        "%0:64 = r b\n%1:32 = r v\n%2:64 = state fpcr\n%3:2 = extract %2, 22\n%4:32 = load %0\n%5:64 = load.atomic %0\n" +
+        "%6:64 = frame $in, %0\n%7:64 = frame s, %0\n%8:64 = sym g, %0\n%9:32 = fadd %1, %1 round %3\n%10:1 = fcmp.olt.signal %1, %1\n" +
+        "%11:32 = fma %1, %1, %1 round %3\n%12:5 = raised %9\nset d, %1\nset_state fpsr, %0\nstore %0, %1\nstore.atomic %0, %1\n" +
+        "%17:1 = const 1\nrequire %17, sp_align\nbranch t\n%20:1 = const 0\nbranch_if %20, t\ntrap %1\n")
+
+@test
+sem_model_names_its_reason()
+    val s = new_sem()
+
+    s.model("a call")
+    assert_eq(sem_text(s), "model a call\n")
+
+@test
+sem_bound_steps_have_their_own_text()
+    val s = new_sem()
+    val a = arg(s, 2, 64)
+
+    at(s, SoStateAt(1), 4)
+    at(s, SoSlotAt(3, a.ix), 64)
+    at(s, SoSymAt(true, 7, a.ix), 64)
+    at(s, SoSymAt(false, 8, a.ix), 64)
+    at(s, SoPut(1, a.ix), 0)
+    at(s, SoSetStateAt(2, a.ix), 0)
+    at(s, SoGo(1), 0)
+    at(s, SoGoIf(a.ix, 0), 0)
+    assert_eq(sem_text(s), "%0:64 = arg 2\n%1:4 = state #1\n%2:64 = slot #3, %0\n%3:64 = global #7, %0\n%4:64 = func #8, %0\nput 1, %0\n" +
+        "set_state #2, %0\ngo 1\ngo_if %0, 0\n")
+
+@test
+sem_count_with_an_amount_writes_both()
+    val s = new_sem()
+
+    at(s, SoCount(CtPopcnt, 0, NO_STEP), 8)
+    at(s, SoCount(CtRotl, 0, 0), 8)
+    assert_eq(sem_text(s), "%0:8 = popcnt %0\n%1:8 = rotl %0, %0\n")
+
+@test
+sem_frame_bases_and_float_operations_have_words()
+    assert_eq(frame_base_word(BaSlot("s")), "s")
+    assert_eq(frame_base_word(BaIn), "$in")
+    assert_eq(frame_base_word(BaOut), "$out")
+    assert_eq(frame_base_word(BaSp), "sp")
+    assert_eq(frame_base_word(BaFp), "fp")
+    assert_eq(float_word(SfBin(FbMinNum)), "fminnum")
+    assert_eq(float_word(SfSqrt), "fsqrt")
+    assert_eq(float_word(SfFma), "fma")
+    assert_eq(float_word(SfCvt), "fcvt")
+    assert_eq(float_word(SfIToF(true)), "itof.s")
+    assert_eq(float_word(SfIToF(false)), "itof.u")
+    assert_eq(float_word(SfFToI(true)), "ftoi.s.sat")
+    assert_eq(float_word(SfFToI(false)), "ftoi.u.sat")
+    assert_eq(float_word(SfCmp(FpUno, false)), "fcmp.uno")
+    assert_eq(float_word(SfCmp(FpUno, true)), "fcmp.uno.signal")
+
+@test
+sem_mask_covers_one_to_128_bits()
+    assert_eq(mask(0), 0)
+    assert_eq(mask(1), 1)
+    assert_eq(mask(8), 0xff)
+    assert_eq(mask(64), 0xffffffffffffffff)
+    assert_eq(mask(127), 0x7fffffffffffffffffffffffffffffff)
+    assert_eq(mask(128), 0xffffffffffffffffffffffffffffffff)
+    assert_eq(mask(200), 0xffffffffffffffffffffffffffffffff)
+
+// -- evaluation: values --------------------------------------------------------------------------------
+
+@test
+sem_a_constant_is_cut_to_its_width()
+    val s = new_sem()
+
+    s.k(0x1ff, 8)
+    assert_eq(value(s, []), 0xff)
+
+    val t = new_sem()
+
+    t.k(0xffffffffffffffffffffffffffffffff, 128)
+    assert_eq(value(t, []), 0xffffffffffffffffffffffffffffffff)
+
+@test
+sem_an_argument_is_cut_to_its_width()
+    val s = new_sem()
+
+    arg(s, 1, 8)
+    assert_eq(value(s, [0, 0x1234]), 0x34)
+
+// A value wider than 64 bits is read and written as two halves, the low one first (D2506); one of 64 has none.
+@test
+sem_a_wide_value_has_a_high_half()
+    val s = new_sem()
+
+    arg(s, 1, 128)
+    assert_eq(value(s, [0, 7]), (u128(101) << 64) | 7)
+
+    val cut = new_sem()
+
+    arg(cut, 0, 70)
+    assert_eq(value(cut, [7]), (u128(100 & 63) << 64) | 7)
+
+    val p = new_sem()
+    val wide = p.k((u128(9) << 64) | 5, 128)
+    val narrow = p.k(6, 64)
+
+    at(p, SoPut(0, wide.ix), 0)
+    at(p, SoPut(1, narrow.ix), 0)
+
+    var h = host([])
+
+    assert_eq(ran(p, &h).0, SeNext)
+    assert_eq(log_text(h), "put 0 5\nput.hi 0 9\nput 1 6\n")
+end sem_a_wide_value_has_a_high_half
+
+@test
+sem_unspecified_is_zero()
+    val s = new_sem()
+
+    s.unspec(64)
+    assert_eq(value(s, []), 0)
+
+@test
+sem_arithmetic_wraps_at_its_width()
+    assert_eq(bin(8, 255, 1, (s, a, b) -> s.add(a, b)), 0)
+    assert_eq(bin(8, 0, 1, (s, a, b) -> s.sub(a, b)), 255)
+    assert_eq(bin(8, 16, 17, (s, a, b) -> s.mul(a, b)), 16)
+    assert_eq(bin(1, 1, 1, (s, a, b) -> s.add(a, b)), 0)
+    assert_eq(bin(64, 0xffffffffffffffff, 2, (s, a, b) -> s.add(a, b)), 1)
+    assert_eq(bin(64, 0x8000000000000000, 2, (s, a, b) -> s.mul(a, b)), 0)
+
+@test
+sem_arithmetic_at_128_bits()
+    val s = new_sem()
+    val a = s.k(0xffffffffffffffffffffffffffffffff, 128)
+
+    s.add(a, s.k(2, 128))
+    assert_eq(value(s, []), 1)
+
+@test
+sem_division_unsigned()
+    assert_eq(bin(32, 7, 2, (s, a, b) -> s.div(DvDivU, a, b)), 3)
+    assert_eq(bin(32, 7, 2, (s, a, b) -> s.div(DvRemU, a, b)), 1)
+    assert_eq(bin(32, 0xffffffff, 1, (s, a, b) -> s.div(DvDivU, a, b)), 0xffffffff)
+    assert_eq(bin(32, 0xffffffff, 0x10, (s, a, b) -> s.div(DvRemU, a, b)), 0xf)
+
+@test
+sem_division_signed_rounds_toward_zero()
+    // -7 / 2 = -3, remainder -1; 7 / -2 = -3, remainder 1; -7 / -2 = 3, remainder -1.
+    assert_eq(bin(8, 0xf9, 2, (s, a, b) -> s.div(DvDivS, a, b)), 0xfd)
+    assert_eq(bin(8, 0xf9, 2, (s, a, b) -> s.div(DvRemS, a, b)), 0xff)
+    assert_eq(bin(8, 7, 0xfe, (s, a, b) -> s.div(DvDivS, a, b)), 0xfd)
+    assert_eq(bin(8, 7, 0xfe, (s, a, b) -> s.div(DvRemS, a, b)), 1)
+    assert_eq(bin(8, 0xf9, 0xfe, (s, a, b) -> s.div(DvDivS, a, b)), 3)
+    assert_eq(bin(8, 0xf9, 0xfe, (s, a, b) -> s.div(DvRemS, a, b)), 0xff)
+
+@test
+sem_division_by_zero_is_zero()
+    assert_eq(bin(64, 9, 0, (s, a, b) -> s.div(DvDivU, a, b)), 0)
+    assert_eq(bin(64, 9, 0, (s, a, b) -> s.div(DvDivS, a, b)), 0)
+    assert_eq(bin(64, 9, 0, (s, a, b) -> s.div(DvRemU, a, b)), 0)
+    assert_eq(bin(64, 9, 0, (s, a, b) -> s.div(DvRemS, a, b)), 0)
+
+@test
+sem_signed_min_over_minus_one_wraps()
+    assert_eq(bin(8, 0x80, 0xff, (s, a, b) -> s.div(DvDivS, a, b)), 0x80)
+    assert_eq(bin(8, 0x80, 0xff, (s, a, b) -> s.div(DvRemS, a, b)), 0)
+    assert_eq(bin(64, 0x8000000000000000, 0xffffffffffffffff, (s, a, b) -> s.div(DvDivS, a, b)), 0x8000000000000000)
+    // Unsigned, the same bits are 128 / 255.
+    assert_eq(bin(8, 0x80, 0xff, (s, a, b) -> s.div(DvDivU, a, b)), 0)
+
+@test
+sem_bitwise()
+    assert_eq(bin(8, 0b1100, 0b1010, (s, a, b) -> s.band(a, b)), 0b1000)
+    assert_eq(bin(8, 0b1100, 0b1010, (s, a, b) -> s.bor(a, b)), 0b1110)
+    assert_eq(bin(8, 0b1100, 0b1010, (s, a, b) -> s.bxor(a, b)), 0b0110)
+    assert_eq(un(8, 0b1100, (s, a) -> s.bnot(a)), 0xf3)
+    assert_eq(un(1, 0, (s, a) -> s.bnot(a)), 1)
+
+@test
+sem_shifts_take_the_amount_modulo_the_width()
+    assert_eq(bin(8, 0x81, 1, (s, a, b) -> s.shl(a, b)), 0x02)
+    assert_eq(bin(8, 0x81, 1, (s, a, b) -> s.lshr(a, b)), 0x40)
+    assert_eq(bin(8, 0x81, 1, (s, a, b) -> s.ashr(a, b)), 0xc0)
+    assert_eq(bin(8, 0x41, 1, (s, a, b) -> s.ashr(a, b)), 0x20)
+    assert_eq(bin(8, 0x81, 8, (s, a, b) -> s.shl(a, b)), 0x81)
+    assert_eq(bin(8, 0x81, 9, (s, a, b) -> s.lshr(a, b)), 0x40)
+    assert_eq(bin(8, 0x81, 7, (s, a, b) -> s.ashr(a, b)), 0xff)
+    assert_eq(bin(64, 1, 63, (s, a, b) -> s.shl(a, b)), 0x8000000000000000)
+    assert_eq(bin(64, 0x8000000000000000, 63, (s, a, b) -> s.ashr(a, b)), 0xffffffffffffffff)
+
+@test
+sem_counts()
+    assert_eq(un(32, 0, (s, a) -> s.count(CtClz, a)), 32)
+    assert_eq(un(32, 1, (s, a) -> s.count(CtClz, a)), 31)
+    assert_eq(un(32, 0x80000000, (s, a) -> s.count(CtClz, a)), 0)
+    assert_eq(un(64, 0, (s, a) -> s.count(CtClz, a)), 64)
+    assert_eq(un(32, 0, (s, a) -> s.count(CtCtz, a)), 32)
+    assert_eq(un(32, 0x80000000, (s, a) -> s.count(CtCtz, a)), 31)
+    assert_eq(un(32, 0xffffffff, (s, a) -> s.count(CtPopcnt, a)), 32)
+    assert_eq(un(8, 0b1011, (s, a) -> s.count(CtPopcnt, a)), 3)
+    assert_eq(un(32, 0x11223344, (s, a) -> s.count(CtBswap, a)), 0x44332211)
+    assert_eq(un(16, 0x1122, (s, a) -> s.count(CtBswap, a)), 0x2211)
+    assert_eq(un(64, 0x0102030405060708, (s, a) -> s.count(CtBswap, a)), 0x0807060504030201)
+    assert_eq(un(8, 0b00000110, (s, a) -> s.count(CtBitrev, a)), 0b01100000)
+    assert_eq(un(32, 1, (s, a) -> s.count(CtBitrev, a)), 0x80000000)
+
+@test
+sem_rotates_take_the_amount_modulo_the_width()
+    assert_eq(bin(8, 0x81, 1, (s, a, b) -> s.rotl(a, b)), 0x03)
+    assert_eq(bin(8, 0x81, 1, (s, a, b) -> s.rotr(a, b)), 0xc0)
+    assert_eq(bin(8, 0x81, 0, (s, a, b) -> s.rotr(a, b)), 0x81)
+    assert_eq(bin(8, 0x81, 8, (s, a, b) -> s.rotl(a, b)), 0x81)
+    assert_eq(bin(8, 0x81, 9, (s, a, b) -> s.rotr(a, b)), 0xc0)
+    assert_eq(bin(64, 1, 1, (s, a, b) -> s.rotr(a, b)), 0x8000000000000000)
+
+// Condition `c` of 8-bit `x` and `y`, as 0 or 1.
+private cmp8(c: Cc, x: u64, y: u64) -> u128 = bin(8, x, y, (s, a, b) -> s.cmp(c, a, b))
+
+@test
+sem_comparisons_at_the_sign_boundary()
+    // 0x80 is -128 signed and 128 unsigned; 0x7f is 127 either way.
+    assert_eq(cmp8(CcEq, 0x80, 0x80), 1)
+    assert_eq(cmp8(CcEq, 0x80, 0x7f), 0)
+    assert_eq(cmp8(CcNe, 0x80, 0x7f), 1)
+    assert_eq(cmp8(CcNe, 0x80, 0x80), 0)
+    assert_eq(cmp8(CcSlt, 0x80, 0x7f), 1)
+    assert_eq(cmp8(CcSlt, 0x7f, 0x80), 0)
+    assert_eq(cmp8(CcSle, 0x80, 0x80), 1)
+    assert_eq(cmp8(CcSle, 0x7f, 0x80), 0)
+    assert_eq(cmp8(CcSgt, 0x7f, 0x80), 1)
+    assert_eq(cmp8(CcSgt, 0x80, 0x80), 0)
+    assert_eq(cmp8(CcSge, 0x80, 0x80), 1)
+    assert_eq(cmp8(CcSge, 0x80, 0x7f), 0)
+    assert_eq(cmp8(CcUlt, 0x7f, 0x80), 1)
+    assert_eq(cmp8(CcUlt, 0x80, 0x7f), 0)
+    assert_eq(cmp8(CcUle, 0x80, 0x80), 1)
+    assert_eq(cmp8(CcUle, 0x80, 0x7f), 0)
+    assert_eq(cmp8(CcUgt, 0x80, 0x7f), 1)
+    assert_eq(cmp8(CcUgt, 0x80, 0x80), 0)
+    assert_eq(cmp8(CcUge, 0x80, 0x80), 1)
+    assert_eq(cmp8(CcUge, 0x7f, 0x80), 0)
+
+@test
+sem_select()
+    val s = new_sem()
+    val c = arg(s, 0, 1)
+
+    s.select(c, arg(s, 1, 8), arg(s, 2, 8))
+    assert_eq(value(s, [1, 5, 6]), 5)
+    assert_eq(value(s, [0, 5, 6]), 6)
+
+@test
+sem_widening_and_narrowing()
+    assert_eq(un(8, 0x80, (s, a) -> s.zext(a, 64)), 0x80)
+    assert_eq(un(8, 0x80, (s, a) -> s.sext(a, 64)), 0xffffffffffffff80)
+    assert_eq(un(8, 0x7f, (s, a) -> s.sext(a, 64)), 0x7f)
+    assert_eq(un(1, 1, (s, a) -> s.sext(a, 32)), 0xffffffff)
+    assert_eq(un(64, 0xffffffffffffffff, (s, a) -> s.sext(a, 128)), 0xffffffffffffffffffffffffffffffff)
+    assert_eq(un(64, 0x123456789, (s, a) -> s.trunc(a, 32)), 0x23456789)
+    assert_eq(un(64, 0x123456789, (s, a) -> s.trunc(a, 1)), 1)
+
+@test
+sem_extract_and_concat()
+    assert_eq(un(64, 0xc00000, (s, a) -> s.extract(a, 22, 2)), 3)
+    assert_eq(un(64, 0x8000000000000000, (s, a) -> s.extract(a, 63, 1)), 1)
+    assert_eq(un(64, 0x1234, (s, a) -> s.extract(a, 0, 64)), 0x1234)
+
+    val s = new_sem()
+
+    s.concat(arg(s, 0, 4), arg(s, 1, 8))
+    assert_eq(value(s, [0xa, 0xbc]), 0xabc)
+
+    val t = new_sem()
+
+    t.concat(arg(t, 0, 64), arg(t, 1, 64))
+    assert_eq(value(t, [1, 2]), 0x10000000000000002)
+
+// -- evaluation: memory, frames, symbols ---------------------------------------------------------------
+
+@test
+sem_a_load_reads_its_width_in_bytes()
+    val s = new_sem()
+
+    s.load(arg(s, 0, 64), 32)
+
+    var h = host([0x1004])
+    val (e, vals) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(vals[1], 0x08070605)
+    assert_eq(log_text(h), "load 4100 4 false\n")
+
+@test
+sem_a_load_of_128_bits_and_an_atomic_one()
+    val s = new_sem()
+    val p = arg(s, 0, 64)
+
+    s.load(p, 128)
+    s.load(p, 8, true)
+
+    var h = host([0x1000])
+    val (_, vals) = ran(s, &h)
+
+    assert_eq(vals[1], 0x100f0e0d0c0b0a090807060504030201)
+    assert_eq(vals[2], 1)
+    assert_eq(log_text(h), "load 4096 16 false\nload 4096 1 true\n")
+
+@test
+sem_a_load_that_faults_ends_the_step_with_why()
+    val s = new_sem()
+
+    s.load(arg(s, 0, 64), 64)
+    set_at(s, 0, s.k(1, 64))
+
+    var h = host([0x103c])
+    val (e, _) = ran(s, &h)
+
+    assert_eq(e, SeFault("no memory at 4156"))
+    assert_eq(log_text(h), "load 4156 8 false\n")
+
+@test
+sem_a_store_writes_the_width_of_its_value()
+    val s = new_sem()
+    val p = arg(s, 0, 64)
+
+    s.store(p, s.k(0xaabb, 16))
+    s.store(p, s.k(0xcc, 8), true)
+
+    var h = host([0x1010])
+    val (e, _) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(h.mem[0x10], 0xcc)
+    assert_eq(h.mem[0x11], 0xaa)
+    assert_eq(h.mem[0x12], 0x13)
+    assert_eq(log_text(h), "store 4112 2 43707 false\nstore 4112 1 204 true\n")
+
+@test
+sem_a_store_that_faults_ends_the_step_with_why()
+    val s = new_sem()
+
+    s.store(arg(s, 0, 64), s.k(1, 32))
+    set_at(s, 0, s.k(1, 64))
+
+    var h = host([0xfff])
+    val (e, _) = ran(s, &h)
+
+    assert_eq(e, SeFault("no memory at 4095"))
+    assert_eq(log_text(h), "store 4095 4 1 false\n")
+
+@test
+sem_frame_objects_and_symbols_ask_the_host()
+    val s = new_sem()
+    val off = arg(s, 0, 64)
+
+    s.frame(BaIn, off)
+    s.frame(BaOut, off)
+    s.frame(BaSp, off)
+    s.frame(BaFp, off)
+    at(s, SoSlotAt(3, off.ix), 64)
+    at(s, SoSymAt(true, 2, off.ix), 64)
+    at(s, SoSymAt(false, 4, off.ix), 64)
+
+    var h = host([7])
+    val (_, vals) = ran(s, &h)
+
+    assert_eq(vals[1], 2007)
+    assert_eq(vals[2], 3007)
+    assert_eq(vals[3], 4007)
+    assert_eq(vals[4], 5007)
+    assert_eq(vals[5], 1307)
+    assert_eq(vals[6], 5027)
+    assert_eq(vals[7], 7047)
+
+@test
+sem_an_address_the_host_makes_has_the_steps_width()
+    // 5007, 2007, 1307 and 7047 held to 8 bits.
+    val s = new_sem()
+    val off = arg(s, 0, 8)
+
+    s.frame(BaIn, off)
+    at(s, SoSlotAt(3, off.ix), 8)
+    at(s, SoSymAt(true, 0, off.ix), 8)
+    at(s, SoSymAt(false, 4, off.ix), 12)
+
+    var h = host([7])
+    val (_, vals) = ran(s, &h)
+
+    assert_eq(vals[1], 2007 & 0xff)
+    assert_eq(vals[2], 1307 & 0xff)
+    assert_eq(vals[3], 5007 & 0xff)
+    assert_eq(vals[4], 7047 & 0xfff)
+
+// -- evaluation: floating point ------------------------------------------------------------------------
+
+@test
+sem_a_float_step_hands_its_operands_and_mode_to_the_host()
+    val s = new_sem()
+    val a = arg(s, 0, 32)
+    val m = s.k(2, 2)
+    val f = s.float(SfFma, 32, a, Some(arg(s, 1, 32)), Some(arg(s, 2, 32)), Some(m))
+
+    s.raised(f)
+
+    var h = host([1, 2, 3])
+    val (_, vals) = ran(s, &h)
+
+    assert_eq(vals[f.ix], 6)
+    // Five flags, though the host raised eight.
+    assert_eq(vals[f.ix + 1], 31)
+    assert_eq(log_text(h), "fma 32 32 1 2 3 2\n")
+
+@test
+sem_a_float_step_with_absent_operands_hands_zeros()
+    val s = new_sem()
+
+    s.float(SfCvt, 64, arg(s, 0, 32), None, None, None)
+
+    var h = host([9])
+
+    ran(s, &h)
+    assert_eq(log_text(h), "fcvt 64 32 9 0 0 0\n")
+
+@test
+sem_a_float_result_is_cut_to_its_width_and_keeps_its_flags_apart()
+    val s = new_sem()
+    val f = s.float(SfBin(FbAdd), 32, arg(s, 0, 32), Some(arg(s, 1, 32)), None, Some(s.k(0, 2)))
+
+    s.add(f, s.k(1, 32))
+
+    var h = host([0xffffffff, 2])
+    val (_, vals) = ran(s, &h)
+
+    // The value is cut to 32 bits; the flags are kept past the steps' values.
+    assert_eq(vals[f.ix], 1)
+    assert_eq(vals[f.ix + 2], 2)
+    assert_eq(vals[s.steps.len() + usize(f.ix)], 31)
+    assert_eq(vals[s.steps.len() + usize(f.ix) + 2], 0)
+
+@test
+sem_a_float_comparison_answers_one_bit()
+    val s = new_sem()
+
+    s.float(SfCmp(FpOlt, false), 1, arg(s, 0, 64), Some(arg(s, 1, 64)), None, None)
+
+    var h = host([2, 4])
+    val (_, vals) = ran(s, &h)
+
+    // The host's answer, 6, cut to one bit.
+    assert_eq(vals[2], 0)
+    assert_eq(log_text(h), "fcmp.olt 1 64 2 4 0 0\n")
+
+// -- evaluation: effects -------------------------------------------------------------------------------
+
+@test
+sem_put_and_state()
+    val s = new_sem()
+    val v = arg(s, 0, 64)
+
+    at(s, SoPut(1, v.ix), 0)
+    at(s, SoStateAt(2), 4)
+    set_at(s, 3, v)
+
+    var h = host([0x55])
+    val (e, vals) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(vals[2], 14)
+    assert_eq(h.states[3], 0x55)
+    assert_eq(log_text(h), "put 1 85\nstate 3 85\n")
+
+@test
+sem_require_holds_or_asks_the_host()
+    val held = new_sem()
+
+    at(held, SoRequire(held.k(1, 1).ix, "align"), 0)
+
+    var h1 = host([])
+
+    assert_eq(ran(held, &h1).0, SeNext)
+
+    val fails = new_sem()
+
+    at(fails, SoRequire(fails.k(0, 1).ix, "align"), 0)
+
+    var h2 = host([])
+
+    assert_eq(ran(fails, &h2).0, SeFault("fault align"))
+
+    // A host with nothing to say about the kind lets the instruction go on.
+    val quiet = new_sem()
+
+    at(quiet, SoRequire(quiet.k(0, 1).ix, "quiet"), 0)
+    at(quiet, SoPut(0, quiet.k(3, 64).ix), 0)
+
+    var h3 = host([])
+
+    assert_eq(ran(quiet, &h3).0, SeNext)
+    assert_eq(log_text(h3), "put 0 3\n")
+
+@test
+sem_branches_end_the_step()
+    val s = new_sem()
+
+    at(s, SoGo(1), 0)
+    at(s, SoPut(0, s.k(3, 64).ix), 0)
+
+    var h = host([])
+
+    assert_eq(ran(s, &h).0, SeGo(1))
+    assert_eq(log_text(h), "")
+
+@test
+sem_a_conditional_branch_goes_only_where_its_condition_is_one()
+    val s = new_sem()
+    val c = arg(s, 0, 1)
+
+    at(s, SoGoIf(c.ix, 0), 0)
+    at(s, SoGo(1), 0)
+
+    var h1 = host([1])
+    var h0 = host([0])
+
+    assert_eq(ran(s, &h1).0, SeGo(0))
+    assert_eq(ran(s, &h0).0, SeGo(1))
+
+@test
+sem_a_trap_ends_the_step_with_its_value()
+    val s = new_sem()
+
+    s.trap(arg(s, 0, 16))
+    at(s, SoPut(0, s.k(3, 64).ix), 0)
+
+    var h = host([0xf001])
+
+    assert_eq(ran(s, &h).0, SeTrap(0xf001))
+    assert_eq(log_text(h), "")
+
+@test
+sem_the_model_ends_the_step()
+    val s = new_sem()
+
+    s.model("a call")
+
+    var h = host([])
+
+    assert_eq(ran(s, &h).0, SeModel)
+
+@test
+sem_a_description_step_left_unbound_does_nothing()
+    // `bind_sem` replaces every one of these; run unbound they answer 0 and change nothing.
+    val s = new_sem()
+
+    s.r("d", 64)
+    s.state("nzcv", 4)
+    s.set("d", s.k(1, 64))
+    s.set_state("nzcv", s.k(1, 4))
+    s.branch("t")
+    s.branch_if(s.k(1, 1), "t")
+    s.sym("g", s.k(0, 64))
+
+    var h = host([])
+    val (e, vals) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(vals[0], 0)
+    assert_eq(vals[1], 0)
+    assert_eq(vals[vals.len() - 1], 0)
+    assert_eq(log_text(h), "")
+
+// -- binding --------------------------------------------------------------------------------------------
+
+private states_of(names: []const string) -> Buf[StateDesc]
+    var b: Buf[StateDesc] = buf()
+
+    for n in names
+        b.push(StateDesc(n, 4))
+
+    b
+
+@test
+sem_bind_reads_by_place_and_writes_by_place()
+    val d = syntax_desc([def[ToyCls]("d", KGpr), use("a", KGpr), def("e", KGpr), usedef("u", KGpr), use("b", KGpr)], "x")
+    val s = new_sem()
+
+    s.set("e", s.r("b", 64))
+    s.set("u", s.r("u", 64))
+    s.set("d", s.r("a", 64))
+    assert_eq(sem_text(bind_sem(s, d, TMov, states_of([]))), "%0:64 = arg 2\nput 1, %0\n%2:64 = arg 1\nput 2, %2\n%4:64 = arg 0\nput 0, %4\n")
+
+@test
+sem_bind_reads_an_immediate_as_a_constant_of_its_width()
+    val s = new_sem()
+
+    s.r("imm", 64)
+    s.r("imm", 8)
+    assert_eq(sem_text(bind_sem(s, toy_describe(TAddI(-1)), TAddI(-1), states_of([]))), "%0:64 = const 18446744073709551615\n%1:8 = const 255\n")
+    assert_eq(sem_text(bind_sem(s, toy_describe(TAddI(200)), TAddI(200), states_of([]))), "%0:64 = const 200\n%1:8 = const 200\n")
+    assert_eq(sem_text(bind_sem(s, toy_describe(TAddI(0)), TAddI(0), states_of([]))), "%0:64 = const 0\n%1:8 = const 0\n")
+
+@test
+sem_bind_reads_a_field_no_instance_has_as_zero()
+    val s = new_sem()
+
+    s.r("imm", 64)
+    assert_eq(sem_text(bind_sem(s, toy_describe(TAddI(5)), TMov, states_of([]))), "%0:64 = const 0\n")
+
+@test
+sem_bind_names_labels_by_successor()
+    val d = syntax_desc([label[ToyCls]("x", 0, 8, 4), use("c", KGpr), label("y", 0, 8, 4)], "x")
+    val s = new_sem()
+
+    s.branch_if(s.k(1, 1), "y")
+    s.branch("x")
+    assert_eq(sem_text(bind_sem(s, d, TMov, states_of([]))), "%0:1 = const 1\ngo_if %0, 1\ngo 0\n")
+
+@test
+sem_bind_names_state_by_place()
+    val s = new_sem()
+
+    s.set_state("c", s.state("b", 4))
+    s.state("a", 4)
+    assert_eq(sem_text(bind_sem(s, toy_describe(TMov), TMov, states_of(["a", "b", "c"]))), "%0:4 = state #1\nset_state #2, %0\n%2:4 = state #0\n")
+
+@test
+sem_bind_leaves_what_names_nothing()
+    val s = new_sem()
+    val o = s.k(8, 64)
+
+    s.frame(BaIn, o)
+    s.frame(BaSp, o)
+    s.load(o, 64)
+    s.need(s.k(1, 1), "x")
+    s.trap(o)
+    assert_eq(sem_text(bind_sem(s, toy_describe(TMov), TMov, states_of([]))), sem_text(s))
+
+enum SemFormT derives Eq, Hash
+    SLea(@operand g: Sym, @immediate off: i64)
+    SAt(@operand s: SlotId)
+
+@test
+sem_bind_names_symbols_and_slots_by_index()
+    val d = syntax_desc([def[ToyCls]("d", KGpr), sym("g"), slot("s")], "x")
+    val s = new_sem()
+    val o = s.k(4, 64)
+
+    s.sym("g", o)
+    s.frame(BaSlot("s"), o)
+    assert_eq(sem_text(bind_sem(s, d, SLea(SymGlobal(GlobalId(3)), 0), states_of([]))), "%0:64 = const 4\n%1:64 = global #3, %0\n%2:64 = slot #0, %0\n")
+    assert_eq(sem_text(bind_sem(s, d, SLea(SymFunc(FuncId(6)), 0), states_of([]))), "%0:64 = const 4\n%1:64 = func #6, %0\n%2:64 = slot #0, %0\n")
+    assert_eq(sem_text(bind_sem(s, d, SAt(SlotId(9)), states_of([]))), "%0:64 = const 4\n%1:64 = global #0, %0\n%2:64 = slot #9, %0\n")
+
+@test
+sem_bind_and_run_a_toy_form()
+    val d = toy_describe(TAddI(7))
+    val b = bind_sem(d.sem.unwrap(), d, TAddI(7), states_of([]))
+
+    var h = host([35])
+    val (e, _) = ran(b, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(log_text(h), "put 0 42\n")
+
+@test
+sem_bind_and_run_a_toy_load()
+    val d = toy_describe(TLd(-4))
+    val b = bind_sem(d.sem.unwrap(), d, TLd(-4), states_of([]))
+
+    var h = host([0x1008])
+    val (_, _) = ran(b, &h)
+
+    assert_eq(log_text(h), "load 4100 8 false\nput 0 867798387104613893\n")
+
+@test
+sem_bind_names_a_unit_by_its_state_and_bit()
+    var states = states_of(["a"])
+
+    states.push(state_desc("fl", 3, ["lo", "mid", "hi"]))
+
+    val s = new_sem()
+
+    s.set_state("fl.hi", s.state("fl.lo", 1))
+    s.set_state("fl", s.state("fl", 3))
+    s.state("a", 4)
+    assert_eq(sem_text(bind_sem(s, toy_describe(TMov), TMov, states)),
+        "%0:1 = state #1.0\nset_state #1.2, %0\n%2:3 = state #1\nset_state #1, %2\n%4:4 = state #0\n")
+
+// -- units, the instruction's address, jumps -------------------------------------------------------------
+
+@test
+sem_states_place_their_units()
+    var states = states_of(["a"])
+
+    states.push(state_desc("fl", 3, ["lo", "mid", "hi"]))
+    assert(state_place(states, "a") == Some((0, -1)))
+    assert(state_place(states, "fl") == Some((1, -1)))
+    assert(state_place(states, "fl.lo") == Some((1, 0)))
+    assert(state_place(states, "fl.hi") == Some((1, 2)))
+    assert(state_place(states, "fl.x").is_none())
+    assert(state_place(states, "a.lo").is_none())
+    assert(state_place(states, "b").is_none())
+    assert_eq(state_name_error(states, "fl.mid"), "")
+    assert_eq(state_name_error(states, "a"), "")
+    assert_eq(state_name_error(states, "fl.x"), "'fl.x', a unit state 'fl' does not have")
+    assert_eq(state_name_error(states, "b"), "'b', which the target does not declare")
+    assert_eq(state_name_error(states, "b.x"), "'b.x', which the target does not declare")
+    assert_eq(state_atoms(states, "fl").join(" "), "fl.lo fl.mid fl.hi")
+    assert_eq(state_atoms(states, "fl.mid").join(" "), "fl.mid")
+    assert_eq(state_atoms(states, "a").join(" "), "a")
+    assert_eq(state_atoms(states, "b").join(" "), "b")
+    assert(state_desc("x", 2) == StateDesc("x", 2, buf()))
+    assert_eq(state_desc("x", 2, ["p", "q"]).units.join(" "), "p q")
+
+@test
+sem_a_unit_reads_and_writes_one_bit_of_its_state()
+    val s = new_sem()
+
+    // State 1 is 20, 0b10100: bit 2 is 1, bit 0 is 0.
+    at(s, SoUnitAt(1, 2), 1)
+    at(s, SoUnitAt(1, 0), 1)
+    at(s, SoSetUnitAt(1, 0, 0), 0)
+    at(s, SoSetUnitAt(1, 2, 1), 0)
+    at(s, SoSetUnitAt(1, 3, s.k(3, 1).ix), 0)
+
+    var h = host([])
+    val (e, vals) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(vals[0], 1)
+    assert_eq(vals[1], 0)
+    // Bit 0 set from 1, bit 2 cleared from 0, bit 3 set from a constant cut to one bit: 20 → 21 → 17 → 25.
+    assert_eq(log_text(h), "state 1 21\nstate 1 17\nstate 1 25\n")
+    assert_eq(h.states[1], 25)
+    assert_eq(h.states[0], 10)
+
+@test
+sem_a_unit_at_the_top_bit()
+    val s = new_sem()
+
+    at(s, SoSetUnitAt(0, 63, s.k(1, 1).ix), 0)
+    at(s, SoUnitAt(0, 63), 1)
+
+    var h = host([])
+    val (_, vals) = ran(s, &h)
+
+    assert_eq(h.states[0], 0x800000000000000a)
+    assert_eq(vals[2], 1)
+
+@test
+sem_pc_and_next_read_the_instructions_address()
+    val s = new_sem()
+
+    s.pc(32)
+    s.next(32)
+    s.next(8)
+
+    var h = host([])
+    val (e, vals) = ran(s, &h)
+
+    assert_eq(e, SeNext)
+    assert_eq(vals[0], 0x2000)
+    assert_eq(vals[1], 0x2002)
+    // Cut to its width.
+    assert_eq(vals[2], 0x02)
+    assert_eq(sem_text(s), "%0:32 = pc\n%1:32 = next\n%2:8 = next\n")
+
+@test
+sem_an_instruction_without_an_address_faults_on_reading_it()
+    val p = new_sem()
+
+    p.pc(32)
+
+    var h = host([])
+
+    h.addressed = false
+    assert_eq(ran(p, &h).0, SeFault("the instruction has no address"))
+
+    val n = new_sem()
+
+    n.next(32)
+    assert_eq(ran(n, &h).0, SeFault("the instruction has no address"))
+
+@test
+sem_a_jump_ends_the_step_with_its_address()
+    val s = new_sem()
+
+    s.jump(s.add(s.pc(32), s.k(6, 32)))
+    at(s, SoPut(0, s.k(3, 64).ix), 0)
+
+    var h = host([])
+
+    assert_eq(ran(s, &h).0, SeJump(0x2006))
+    assert_eq(log_text(h), "")
+    assert_eq(sem_text(s), "%0:32 = pc\n%1:32 = const 6\n%2:32 = add %0, %1\njump %2\n%4:64 = const 3\nput 0, %4\n")

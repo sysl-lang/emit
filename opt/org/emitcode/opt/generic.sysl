@@ -1,0 +1,415 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.{sort}
+import org.emitcode.ir.*
+import org.emitcode.interp.{op_name}
+
+// The generic tier (`docs/optimizer.md § What is proved`, D2270): a proof of a rule that names no
+// width, so that the rule holds at every one.
+//
+// Each side becomes a **normal form**: a polynomial with integer coefficients whose unknowns are the
+// rule's variables and the `and`s of them. An integer polynomial gives one answer modulo 2ᴺ whatever
+// N is, so two sides with one normal form are equal at every width. Three facts carry an operation
+// into the form, and none asks what N is:
+//
+// - `add`, `sub`, `mul` and `neg` are the ring's own operations, and `not x` is `-x - 1`;
+// - a **bit function** f of some variables — one whose value at each bit position is the same
+//   function of the variables' bits there — is written over the integers as a sum of products of
+//   bits, `or` as `x + y - xy` and `xor` as `x + y - 2xy`. Its word is the sum over positions j of
+//   2ʲ·f(bits at j), so a product of bits becomes the `and` of its variables and the constant 1
+//   becomes the word of ones, which is `-1`;
+// - `x << ctz P` is `x·P` where `P`, a term over constants, is a power of two, and the amount is below
+//   the width.
+//
+// The form is of the value a side has where it is not poison: a `poison` mode gives the wrapped
+// value or poison. That the right side is not poison where the left is not is proved beside it.
+
+// `coef` times the product of `atoms`, each a set of variables, a bit for one: the `and` of them.
+// The atoms are in ascending order, and none is the empty set. As a bit function there is at most
+// one atom, the product of its variables' bits.
+private struct Mono
+    coef: i128
+    atoms: Buf[u32]
+
+private val TOO_BIG = "a coefficient does not fit 128 bits"
+
+// How many variables a rule may have: the slots below `SLOT_TO`.
+private val MOST_VARS: u32 = SLOT_TO
+
+// Adds `m` to the sum `out`, which keeps one term a product and none of coefficient 0.
+private collect(out: Buf[Mono], m: Mono) -> Result[(), string]
+    if m.coef == 0 then return Ok(())
+
+    for k in 0..<out.len()
+        if out[k].atoms == m.atoms
+            val c = out[k].coef.checked_add(m.coef).ok_or(TOO_BIG)?
+
+            if c == 0
+                out.remove(k)
+            else
+                out[k] = Mono(c, m.atoms)
+
+            return Ok(())
+
+    out.push(m)
+    Ok(())
+
+// `a + k·b`.
+private plus(a: Buf[Mono], b: Buf[Mono], k: i128) -> Result[Buf[Mono], string]
+    var out: Buf[Mono] = buf()
+
+    for m in a
+        collect(out, m)?
+
+    for m in b
+        collect(out, Mono(m.coef.checked_mul(k).ok_or(TOO_BIG)?, m.atoms))?
+
+    Ok(out)
+
+// `a·b`: of words, or, where `bits`, of bit functions, a bit times itself being itself.
+private times(a: Buf[Mono], b: Buf[Mono], bits: bool) -> Result[Buf[Mono], string]
+    var out: Buf[Mono] = buf()
+
+    for x in a
+        for y in b
+            var atoms: Buf[u32] = buf()
+
+            for s in x.atoms
+                atoms.push(s)
+
+            for s in y.atoms
+                if bits && !atoms.is_empty() then atoms[0] = atoms[0] | s else atoms.push(s)
+
+            sort(atoms.view_mut())
+            collect(out, Mono(x.coef.checked_mul(y.coef).ok_or(TOO_BIG)?, atoms))?
+
+    Ok(out)
+
+private constant(v: i128) -> Buf[Mono]
+    var out: Buf[Mono] = buf()
+
+    if v != 0 then out.push(Mono(v, buf()))
+
+    out
+
+private variable(k: u32) -> Buf[Mono]
+    var atoms: Buf[u32] = buf()
+    var out: Buf[Mono] = buf()
+
+    atoms.push(u32(1) << k)
+    out.push(Mono(1, atoms))
+    out
+
+// Whether `a` and `b` are one sum, each having one term a product.
+private equal(a: Buf[Mono], b: Buf[Mono]) -> bool
+    for x in a
+        var found = false
+
+        for y in b
+            if x.coef == y.coef && x.atoms == y.atoms then found = true
+
+        if !found then return false
+
+    a.len() == b.len()
+
+// The integer `p` is, or `None` where it is not a constant.
+private constant_of(p: Buf[Mono]) -> Option[i128] =
+    if p.is_empty() then Some(0) else if p.len() == 1 && p[0].atoms.is_empty() then Some(p[0].coef) else None
+
+// The bit function whose word is `p`, or the word of the bit function `p`: the constant 1 of the one
+// is the constant -1 of the other.
+private flipped(p: Buf[Mono]) -> Buf[Mono]
+    var out: Buf[Mono] = buf()
+
+    for m in p
+        out.push(if m.atoms.is_empty() then Mono(-m.coef, m.atoms) else m)
+
+    out
+
+// `p` as a bit function, or `None` where it is not one: it multiplies no two atoms, and it is 0 or 1
+// at every assignment of a bit to each variable. A coefficient of such a function is a sum of its
+// values at 2⁴ assignments at most, each added or taken away, so a larger one is refused first, and
+// the sums here cannot overflow.
+private bits_of(p: Buf[Mono]) -> Option[Buf[Mono]]
+    for m in p
+        if m.atoms.len() > 1 || m.coef > 16 || m.coef < -16 then return None
+
+    val f = flipped(p)
+
+    for at in 0..<(u32(1) << MOST_VARS)
+        var sum: i128 = 0
+
+        for m in f
+            if m.atoms.is_empty() || m.atoms[0] & at == m.atoms[0] then sum += m.coef
+
+        if sum != 0 && sum != 1 then return None
+
+    Some(f)
+
+private bitwise(k: Bitwise, a: Buf[Mono], b: Buf[Mono]) -> Result[Buf[Mono], string]
+    val what = s"an operand of `${bitwise_name(k)}` is not a function of bits"
+    val f = bits_of(a).ok_or(what)?
+    val g = bits_of(b).ok_or(what)?
+    val both = times(f, g, true)?
+
+    val out = k match
+        BwAnd -> both
+        BwOr -> plus(plus(f, g, 1)?, both, -1)?
+        BwXor -> plus(plus(f, g, 1)?, both, -2)?
+
+    Ok(flipped(out))
+
+// What comparing a value with itself gives.
+private self_compared(cc: Cc) -> bool = cc match
+    CcEq | CcSle | CcSge | CcUle | CcUge -> true
+    CcNe | CcSlt | CcSgt | CcUlt | CcUgt -> false
+
+// Whether `a` and `b` are one term, written alike.
+private alike(a: Term, b: Term) -> bool = a match
+    XVar(k) -> b match
+        XVar(j) -> j == k
+        _ -> false
+    XConst(k) -> b match
+        XConst(j) -> j == k
+        _ -> false
+    XLit(v) -> b match
+        XLit(w) -> w == v
+        _ -> false
+    XWidth(k) -> b match
+        XWidth(j) -> j == k
+        _ -> false
+    XOp(p, xs) -> b match
+        XOp(q, ys) ->
+            var same = p == q && xs.len() == ys.len()
+
+            for k in 0..<xs.len()
+                if same && !alike(xs[k], ys[k]) then same = false
+
+            same
+        _ -> false
+
+// Whether a condition of `r` is that `t` has exactly one bit set.
+private is_pow2(r: Rule, t: Term) -> bool
+    for c in r.conds
+        val yes = c match
+            CTrue(XOp(eq, xs)) ->
+                eq == OpCmp(CcEq) && (xs[1] match
+                    XLit(1) -> true
+                    _ -> false) && (xs[0] match
+                    XOp(count, ys) -> count == OpCount(CtPopcnt) && alike(ys[0], t)
+                    _ -> false)
+            _ -> false
+
+        if yes then return true
+
+    false
+
+// The term `P` of the amount `ctz P`, where `r` says that it is a power of two.
+private power_of(r: Rule, t: Term) -> Option[Term] = t match
+    XOp(op, ts) -> if op == OpCount(CtCtz) && is_pow2(r, ts[0]) then Some(ts[0]) else None
+    _ -> None
+
+// Which arm a `select` on condition `c` takes, where the condition is a constant.
+private settled(r: Rule, c: Term) -> Option[bool] = form(r, c) match
+    Ok(p) -> constant_of(p) match
+        Some(v) -> Some(v & 1 == 1)
+        None -> None
+    Err(_) -> None
+
+private outside(op: Op) -> string = s"`${op_name(op)}` is no operation of the ring or of bits"
+
+// The normal form of what `t`, a term of rule `r`, is where it is not poison.
+private form(r: Rule, t: Term) -> Result[Buf[Mono], string] = t match
+    XVar(k) -> Ok(variable(k))
+    XConst(k) -> Ok(variable(k))
+    XLit(v) -> Ok(constant(i128(v)))
+    XWidth(_) -> Err("a type's width is a constant that depends on the width")
+    XOp(op, ts) -> op match
+        OpArith(k, OvWrap) -> arith_form(r, k, ts)
+        OpArith(k, OvPoison(_)) -> arith_form(r, k, ts)
+        OpNeg(OvWrap) -> plus(constant(0), form(r, ts[0])?, -1)
+        OpNeg(OvPoison(_)) -> plus(constant(0), form(r, ts[0])?, -1)
+        OpNot -> plus(constant(-1), form(r, ts[0])?, -1)
+        OpBit(k) -> bitwise(k, form(r, ts[0])?, form(r, ts[1])?)
+        OpShift(k, _) ->
+            val x = form(r, ts[0])?
+            val refusal = s"the amount of `${op_name(op)}` is not 0, nor `ctz` of a power of two under `shl`"
+
+            power_of(r, ts[1]) match
+                Some(p) -> if k == ShShl then times(x, form(r, p)?, false) else Err(refusal)
+                // A shift by 0 is by less than any width.
+                None -> if constant_of(form(r, ts[1])?) == Some(0) then Ok(x) else Err(refusal)
+        OpCmp(cc) ->
+            if equal(form(r, ts[0])?, form(r, ts[1])?) then Ok(constant(if self_compared(cc) then 1 else 0))
+            else Err(s"`${op_name(op)}` compares two values that may differ")
+        OpSelect -> settled(r, ts[0]) match
+            Some(yes) -> form(r, if yes then ts[1] else ts[2])
+            None ->
+                val a = form(r, ts[1])?
+
+                if equal(a, form(r, ts[2])?) then Ok(a) else Err("`select` chooses between two values that may differ")
+        _ -> Err(outside(op))
+
+private arith_form(r: Rule, k: Arith, ts: Buf[Term]) -> Result[Buf[Mono], string]
+    val a = form(r, ts[0])?
+    val b = form(r, ts[1])?
+
+    k match
+        ArAdd -> plus(a, b, 1)
+        ArSub -> plus(a, b, -1)
+        ArMul -> times(a, b, false)
+
+// -- poison ------------------------------------------------------------------------------------------
+
+// The variables that make `t` poison wherever one of them is: every operation gives poison for a
+// poison operand, but `select`, which reads its condition and the arm it takes.
+private strict(r: Rule, t: Term) -> u32 = t match
+    XVar(k) -> u32(1) << k
+    XConst(k) -> u32(1) << k
+    XOp(OpSelect, ts) -> settled(r, ts[0]) match
+        Some(yes) -> strict(r, ts[0]) | strict(r, if yes then ts[1] else ts[2])
+        None -> strict(r, ts[0]) | (strict(r, ts[1]) & strict(r, ts[2]))
+    XOp(_, ts) ->
+        var out: u32 = 0
+
+        for x in ts
+            out = out | strict(r, x)
+
+        out
+    _ -> 0
+
+// The variables `t` names.
+private named_in(t: Term) -> u32 = t match
+    XVar(k) -> u32(1) << k
+    XConst(k) -> u32(1) << k
+    XOp(_, ts) ->
+        var out: u32 = 0
+
+        for x in ts
+            out = out | named_in(x)
+
+        out
+    _ -> 0
+
+// The variables that may make `t` poison, where `t` has a normal form, or the operation of it that
+// may be poison over operands that are not. A shift that has one is by less than the width.
+private poisoned_by(r: Rule, t: Term) -> Result[u32, string] = t match
+    XVar(k) -> Ok(u32(1) << k)
+    XConst(k) -> Ok(u32(1) << k)
+    XOp(op, ts) ->
+        val own = op match
+            OpArith(_, OvPoison(_)) -> true
+            OpNeg(OvPoison(_)) -> true
+            _ -> false
+
+        if own then return Err(s"the right side's `${op_name(op)}` may be poison")
+
+        val arm = if op == OpSelect then settled(r, ts[0]) else None
+        var out: u32 = 0
+
+        for k in 0..<ts.len()
+            // The arm a settled `select` does not take makes nothing poison.
+            if !(k == 1 && arm == Some(false)) && !(k == 2 && arm == Some(true)) then out = out | poisoned_by(r, ts[k])?
+
+        Ok(out)
+    _ -> Ok(0)
+
+// -- types -------------------------------------------------------------------------------------------
+
+// The place of `i1` in `Types`, after the variables'.
+private val BOOL: u32 = MOST_VARS
+
+// Which variables the left side makes one type: two places are of one type where `group` is the same
+// at both, place `k` being variable `k`'s and `BOOL` being `i1`.
+private struct Types
+    group: Buf[u32]
+    // Whether using two types as one makes them one, as on the left side, or is refused.
+    learns: bool
+
+    // A place of the one type that places `a` and `b` must be of, either `NONE` for a literal, which
+    // takes any type.
+    one(self, a: u32, b: u32) -> Result[u32, string]
+        if a == NONE then return Ok(b)
+
+        if b == NONE then return Ok(a)
+
+        val from = self.group[usize(b)]
+        val to = self.group[usize(a)]
+
+        if from == to then return Ok(a)
+
+        if !self.learns then return Err("the right side is of one type only where two types agree that the left side does not make agree")
+
+        for k in 0..<self.group.len()
+            if self.group[k] == from then self.group[k] = to
+
+        Ok(a)
+
+    // A place of `t`'s type, or `NONE` for a term of literals alone.
+    place_of(self, t: Term) -> Result[u32, string] = t match
+        XVar(k) -> Ok(k)
+        XConst(k) -> Ok(k)
+        XOp(op, ts) ->
+            var at = NONE
+
+            for k in 0..<ts.len()
+                val x = self.place_of(ts[k])?
+
+                if op == OpSelect && k == 0
+                    self.one(BOOL, x)?
+                else
+                    at = self.one(at, x)?
+
+            Ok(if op is OpCmp(_) then BOOL else at)
+        _ -> Ok(NONE)
+end Types
+
+// Why the right side is not of the left side's type wherever the left side has one, or `Ok`.
+private typed(r: Rule) -> Result[(), string]
+    var group: Buf[u32] = buf()
+
+    for k in 0..BOOL
+        group.push(k)
+
+    val root = Types(group, true).place_of(r.lhs)?
+
+    if root == NONE then return Err("the left side is of no type")
+
+    val right = Types(group, false).place_of(r.rhs)?
+
+    if right != NONE && group[usize(right)] != group[usize(root)] then Err("the right side is not of the left side's type") else Ok(())
+
+// -- the proof ---------------------------------------------------------------------------------------
+
+private checked(r: Rule) -> Result[(), string]
+    if r.vars > MOST_VARS then return Err(s"it has more than ${MOST_VARS} variables")
+
+    val unbound = named_in(r.rhs) & ~named_in(r.lhs)
+
+    for k in 0..<MOST_VARS
+        if unbound & (u32(1) << k) != 0 then return Err(s"the right side reads %${k}, which the left side does not")
+
+    val l = form(r, r.lhs)?
+    val x = form(r, r.rhs)?
+
+    typed(r)?
+
+    if !equal(l, x) then return Err("the two sides have different normal forms")
+
+    // A constant is never poison.
+    val loose = poisoned_by(r, r.rhs)? & ~strict(r, r.lhs) & ~rule_consts(r)
+
+    for k in 0..<MOST_VARS
+        if loose & (u32(1) << k) != 0 then return Err(s"a poison %${k} makes the right side poison and not the left")
+
+    Ok(())
+end checked
+
+// Why rule `r` is not proved at every width, or "" where it is: at every width at which its left side
+// has a type, the right side has that type, and it refines the left side for every input, poison
+// included. A refusal says only that this tier has no proof. Conditions are not used, but for a
+// constant's being a power of two, so a rule proved here holds whether they do or not.
+prove_generic(r: Rule) -> string = checked(r) match
+    Ok(_) -> ""
+    Err(why) -> s"rule '${r.name}' is not proved at every width: ${why}"

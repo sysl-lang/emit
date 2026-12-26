@@ -1,0 +1,175 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{is_dir, open, read_bytes}
+import sysl.io.{Reader, read_exact}
+
+// Where a hosted unit's C library comes from (D778).
+//
+// **The library is the target's choice, and its files are the sysroot's.** A target names its C
+// library (`Libc`): the directories under the sysroot that hold its headers, searched after cmit's own
+// (`include_dir`), and what a link names beyond the objects. The sysroot is the directory the library
+// is installed under — on macOS the SDK. Darwin's library is libSystem, the system's own: headers in
+// the SDK's `usr/include`, libSystem linked. Another library for the same target (yalibc, say) is
+// another `Libc` and another sysroot; nothing else changes, since neither the headers nor the link
+// name the SDK themselves.
+//
+// **The sysroot is the one the command line names (`--sysroot`), else `$SDKROOT`, else the macOS SDK
+// `xcrun` reports**, as clang's driver chooses it on macOS: the same SDK the system's clang reads, so a
+// unit compiled by both sees the same declarations. A sysroot that is not a directory, or that has no
+// directory where its library's headers belong, is refused naming where it came from.
+
+// A C library a target compiles and links against.
+struct Libc
+    // What it is called on the command line and in a message: `system`.
+    name: string
+    // The directories its headers are in, under the sysroot, in the order they are searched.
+    include_dirs: Buf[string]
+    // What a link is given for it beyond the objects, `-lSystem`.
+    link_args: Buf[string]
+    // Whether its sysroot is a macOS SDK, which `SDKROOT` or `xcrun` may name; a library with none is
+    // found only by `--sysroot` (D1578).
+    sdk: bool = true
+end Libc
+
+// The C library and runtime of a Bitty8 sysroot, as `b8cc --make-sysroot` builds it: its headers in
+// `include`, and a link given its start file before the objects and its libraries after them (D1578).
+bitty8_libc() -> Libc
+    var inc: Buf[string] = buf()
+    var libs: Buf[string] = buf()
+
+    inc.push("/include")
+
+    for l in ["/libc.b8a", "/libb8host.b8a", "/libb8rt.b8a"]
+        libs.push(l)
+
+    Libc("bitty8", inc, libs, false)
+end bitty8_libc
+
+// The file a Bitty8 link begins with, under the sysroot: the start code that calls `main` and exits with
+// what it answers.
+val BITTY8_START = "/crt0.b8o"
+
+// Darwin's own C library: libSystem, its headers in the sysroot's `usr/include`.
+//
+// A link needs nothing more for it: clang's driver and EMIT's linker each link libSystem themselves,
+// and a second `-lSystem` is the system linker's warning.
+libsystem() -> Libc
+    var inc: Buf[string] = buf()
+
+    inc.push("/usr/include")
+    Libc("system", inc, buf())
+end libsystem
+
+// A sysroot found, and where its name came from: `--sysroot`, `SDKROOT` or `xcrun`.
+struct Sysroot
+    dir: string
+    from: string
+end Sysroot
+
+// The sysroot of library `libc`: `given` (`--sysroot`), else `sdkroot` (`$SDKROOT`), else the SDK
+// `xcrun --sdk macosx --show-sdk-path` names (`xcrun_sdk`, which remembers it); or the refusal.
+find_sysroot(libc: Libc, given: Option[string], sdkroot: Option[string]) -> Result[Sysroot, string] =
+    sysroot_from(libc, given, sdkroot, () -> xcrun_sdk())
+
+// The sysroot of library `libc` as `find_sysroot` chooses it, with `xcrun` the SDK `xcrun` names,
+// asked only when neither `given` nor `sdkroot` is.
+sysroot_from(libc: Libc, given: Option[string], sdkroot: Option[string], xcrun: &Fn() -> Option[string]) -> Result[Sysroot, string]
+    if given.is_none() && !libc.sdk then return Err(s"the ${libc.name} C library is found only by --sysroot: give the directory of its sysroot")
+
+    val found = given match
+        Some(d) -> Sysroot(d, "--sysroot")
+        None -> sdkroot match
+            Some(d) -> Sysroot(d, "SDKROOT")
+            None -> xcrun() match
+                Some(d) -> Sysroot(d, "xcrun")
+                None -> return Err("no macOS SDK was found: give --sysroot, set SDKROOT, or install the Command Line Tools (xcode-select --install)")
+
+    sysroot_problem(libc, found) match
+        Some(m) -> Err(m)
+        None -> Ok(found)
+end sysroot_from
+
+// Why `s` cannot be library `libc`'s sysroot, or `None` when it can.
+sysroot_problem(libc: Libc, s: Sysroot) -> Option[string]
+    if s.dir == "" then return Some(s"the sysroot from ${s.from} is empty")
+
+    if !is_dir(s.dir) then return Some(s"the sysroot '${s.dir}' from ${s.from} is not a directory")
+
+    for inc in libc.include_dirs
+        if !is_dir(s.dir + inc) then
+            val shown = if inc.starts_with("/") then inc[1..<inc.len] else inc
+
+            return Some(s"the sysroot '${s.dir}' from ${s.from} has no '${shown}': it holds no headers of the ${libc.name} C library")
+
+    None
+end sysroot_problem
+
+// Where a hosted unit's `#include <…>` looks, in order: the command line's `-I` directories `user`,
+// cmit's own headers, then library `libc`'s under sysroot `root`.
+hosted_dirs(user: Buf[string], libc: Libc, root: string) -> Buf[string]
+    var dirs = user.copy()
+
+    dirs.push(include_dir)
+
+    for inc in libc.include_dirs
+        dirs.push(root + inc)
+
+    dirs
+end hosted_dirs
+
+// The most `#embed`'s `limit` has read on its own.
+private val bounded_read: u64 = 16777216
+
+// The first `n` bytes `from` gives, or all it has; `None` where the reading failed.
+read_first(from: *Reader, n: usize) -> Option[Buf[u8]]
+    val into: []u8 = [0; n]
+    val got = read_exact(from, into)
+
+    if from.failed() then None else Some(first_bytes(got, None))
+end read_first
+
+// The files `held` in memory — cmit's own headers under `include_dir`, and any other a caller adds —
+// and every other from the disk.
+struct HostedReader
+    held: MemoryFiles
+
+impl FileReader for HostedReader
+    read(self, path: string) -> Option[string]
+        if path.starts_with(include_dir + "/") then return self.held.read(path)
+
+        self.held.read(path) match
+            Some(t) -> return Some(t)
+            None -> ()
+
+        // Reading a directory fails, so it need not be asked whether the path is one.
+        read_bytes(path) match
+            Ok(b) -> Some(source_text(b))
+            Err(_) -> None
+    end read
+
+    // A limit of at most `bounded_read` is read no further, so `#embed "/dev/urandom" limit(16)`
+    // ends; a longer one, or none, reads the whole file.
+    bytes(self, path: string, limit: Option[u64]) -> Option[Buf[u8]]
+        if path.starts_with(include_dir + "/") then return self.held.bytes(path, limit)
+
+        self.held.bytes(path, limit) match
+            Some(b) -> return Some(b)
+            None -> ()
+
+        if is_dir(path) then return None
+
+        limit match
+            Some(n) if n <= bounded_read ->
+                var f = open(path) match
+                    Ok(f) -> f
+                    Err(_) -> return None
+
+                defer _ = f.close()
+
+                read_first(&f, usize(n))
+            _ ->
+                read_bytes(path) match
+                    Ok(b) -> Some(first_bytes(b, limit))
+                    Err(_) -> None
+    end bytes

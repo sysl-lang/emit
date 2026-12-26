@@ -1,0 +1,193 @@
+module org.emitcode.a64
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.push_u32_le
+import org.emitcode.ir.{Module}
+import org.emitcode.backend.{Backend, CodegenOptions, TargetId, Aarch64, Darwin, DarwinPcs, ObjFormat, OfSystem, OfEmit}
+import org.emitcode.obj.{RelocType, AmNone, AmPaired, AmInPlace, MachoTarget, macho_version, CodeRef, FuncPlace, Code,
+                         RefTo, RtSym, RtName, Object, assemble, write_macho, write_emit, emit_reloc_type, TargetDesc,
+                         RelocHow, BitField, Formula, FmAbs, FmPcRel, FmPage, FmPageOff, FmGotPage, FmGotPageOff, Check,
+                         CkNone, CkSigned, CkUnsigned, Template, TemplateReloc, RlStub, RlIsland}
+
+// AArch64's part of an object file (D179, D181): its Mach-O relocation for each fixup kind, its pointer
+// relocation, and the CPU and platform its objects name. Everything else of the object is `obj`'s, written
+// once for every target.
+
+// Darwin's arm64 relocation types (`<mach-o/arm64/reloc.h>`).
+val ARM64_RELOC_UNSIGNED: u32 = 0
+val ARM64_RELOC_BRANCH26: u32 = 2
+val ARM64_RELOC_PAGE21: u32 = 3
+val ARM64_RELOC_PAGEOFF12: u32 = 4
+val ARM64_RELOC_GOT_LOAD_PAGE21: u32 = 5
+val ARM64_RELOC_GOT_LOAD_PAGEOFF12: u32 = 6
+val ARM64_RELOC_TLVP_LOAD_PAGE21: u32 = 8
+val ARM64_RELOC_TLVP_LOAD_PAGEOFF12: u32 = 9
+val ARM64_RELOC_ADDEND: u32 = 10
+
+// The Mach-O relocation of fixup kind `k` (D161, D181): a branch and a page carry their addend in an
+// `ARM64_RELOC_ADDEND` before them, as Apple's linker reads none from the instruction; a GOT load and a
+// thread-local's descriptor load have none.
+macho_reloc(k: FixKind) -> RelocType = k match
+    FkCall26 -> RelocType(ARM64_RELOC_BRANCH26, true, 2, AmPaired(ARM64_RELOC_ADDEND), "branch26")
+    FkPage21 -> RelocType(ARM64_RELOC_PAGE21, true, 2, AmPaired(ARM64_RELOC_ADDEND), "page21")
+    FkPageOff12 -> RelocType(ARM64_RELOC_PAGEOFF12, false, 2, AmPaired(ARM64_RELOC_ADDEND), "pageoff12")
+    FkGotPage21 -> RelocType(ARM64_RELOC_GOT_LOAD_PAGE21, true, 2, AmNone, "got_load_page21")
+    FkGotPageOff12 -> RelocType(ARM64_RELOC_GOT_LOAD_PAGEOFF12, false, 2, AmNone, "got_load_pageoff12")
+    FkTlvPage21 -> RelocType(ARM64_RELOC_TLVP_LOAD_PAGE21, true, 2, AmNone, "tlvp_load_page21")
+    FkTlvPageOff12 -> RelocType(ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false, 2, AmNone, "tlvp_load_pageoff12")
+
+// A pointer in data: 8 bytes, its addend in them.
+macho_pointer() -> RelocType = RelocType(ARM64_RELOC_UNSIGNED, false, 3, AmInPlace, "unsigned")
+
+// -- EMIT's own format (`docs/toolchain.md § The target block`, D564, D565) -------------------------------
+
+// The kinds' numbers in AArch64's EMIT table.
+val EMIT_ABS64: u16 = 0
+val EMIT_CALL26: u16 = 1
+val EMIT_PAGE21: u16 = 2
+val EMIT_PAGEOFF12: u16 = 3
+val EMIT_GOT_PAGE21: u16 = 4
+val EMIT_GOT_PAGEOFF12: u16 = 5
+val EMIT_TLV_PAGE21: u16 = 6
+val EMIT_TLV_PAGEOFF12: u16 = 7
+
+private how(name: string, f: Formula, bytes: u8, scale: u8, bits: u8, c: Check, branch: bool, fs: []const (u8, u8, u8)) -> RelocHow
+    var fields: Buf[BitField] = buf()
+
+    for (a, w, t) in fs
+        fields.push(BitField(a, w, t))
+
+    RelocHow(name, f, bytes, scale, bits, c, branch, fields)
+
+private tls_how(h: RelocHow) -> RelocHow
+    var t = h
+
+    t.tls = true
+    t
+
+private words(ws: []const u32) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    for w in ws
+        push_u32_le(b, w)
+
+    b
+
+private template_relocs(rs: []const (u32, u16)) -> Buf[TemplateReloc]
+    var out: Buf[TemplateReloc] = buf()
+
+    for (at, k) in rs
+        out.push(TemplateReloc(at, k))
+
+    out
+
+// AArch64 on Darwin as an EMIT object describes it: a pointer, `bl`, `adrp`'s page and `add`'s offset, and
+// the GOT forms of `adrp` and `ldr x`, whose offset is scaled by 8. A stub jumps through the GOT entry
+// and an island through the target's page, both in `x16`, the register a call may destroy.
+a64_target() -> TargetDesc
+    var hows: Buf[RelocHow] = buf()
+
+    hows.push(how("abs64", FmAbs, 8, 0, 64, CkNone, false, [(0, 64, 0)]))
+    hows.push(how("call26", FmPcRel, 4, 2, 26, CkSigned, true, [(0, 26, 0)]))
+    hows.push(how("page21", FmPage, 4, 12, 21, CkSigned, false, [(0, 2, 29), (2, 19, 5)]))
+    hows.push(how("pageoff12", FmPageOff, 4, 0, 12, CkUnsigned, false, [(0, 12, 10)]))
+    hows.push(how("got.page21", FmGotPage, 4, 12, 21, CkSigned, false, [(0, 2, 29), (2, 19, 5)]))
+    hows.push(how("got.pageoff12", FmGotPageOff, 4, 3, 9, CkUnsigned, false, [(0, 12, 10)]))
+    // A thread-local's descriptor slot (D618): the GOT forms, marked as the only kinds that may name a
+    // thread-local symbol, whose address is its descriptor's.
+    hows.push(tls_how(how("tlv.page21", FmGotPage, 4, 12, 21, CkSigned, false, [(0, 2, 29), (2, 19, 5)])))
+    hows.push(tls_how(how("tlv.pageoff12", FmGotPageOff, 4, 3, 9, CkUnsigned, false, [(0, 12, 10)])))
+
+    var tmpls: Buf[Template] = buf()
+
+    // `adrp x16, G@page; ldr x16, [x16, G@pageoff]; br x16`.
+    tmpls.push(Template(RlStub, words([0x90000010, 0xf9400210, 0xd61f0200]), template_relocs([(0, EMIT_GOT_PAGE21), (4, EMIT_GOT_PAGEOFF12)])))
+    // `adrp x16, S@page; add x16, x16, S@pageoff; br x16`.
+    tmpls.push(Template(RlIsland, words([0x90000010, 0x91000210, 0xd61f0200]), template_relocs([(0, EMIT_PAGE21), (4, EMIT_PAGEOFF12)])))
+    TargetDesc("aarch64-darwin", 3, 12, EMIT_ABS64, hows, tmpls)
+end a64_target
+
+private emit_kind(k: FixKind) -> u16 = k match
+    FkCall26 -> EMIT_CALL26
+    FkPage21 -> EMIT_PAGE21
+    FkPageOff12 -> EMIT_PAGEOFF12
+    FkGotPage21 -> EMIT_GOT_PAGE21
+    FkGotPageOff12 -> EMIT_GOT_PAGEOFF12
+    FkTlvPage21 -> EMIT_TLV_PAGE21
+    FkTlvPageOff12 -> EMIT_TLV_PAGEOFF12
+
+// The EMIT relocation of fixup kind `k`: its kind in `a64_target`'s table, the addend in its record.
+emit_reloc(k: FixKind) -> RelocType = emit_reloc_type(a64_target(), emit_kind(k))
+
+// A pointer in data, in EMIT's format.
+emit_pointer() -> RelocType = emit_reloc_type(a64_target(), EMIT_ABS64)
+
+// `CPU_TYPE_ARM64`, `CPU_SUBTYPE_ARM64_ALL`, macOS, at least 11.0, the first macOS on arm64 (D182).
+macho_target() -> MachoTarget = MachoTarget(0x0100000c, 0, 1, macho_version(11, 0, 0), 0)
+
+// Text section `t` as `obj` reads code: its bytes, its functions, and a reference per fixup, each with its
+// Mach-O relocation.
+text_code(t: TextSection) -> Code = text_code_with(t, macho_reloc)
+
+// The same with each fixup's relocation from `table`.
+text_code_with(t: TextSection, table: (FixKind) -> RelocType) -> Code
+    var funcs: Buf[FuncPlace] = buf()
+    var refs: Buf[CodeRef] = buf()
+
+    for f in t.funcs
+        funcs.push(FuncPlace(f.name, u64(f.at), u64(f.size), f.labels))
+
+    for x in t.fixups
+        val to = x.target match
+            FtSym(s) -> RtSym(s)
+            FtName(n) -> RtName(n)
+
+        refs.push(CodeRef(u64(x.at), to, table(x.kind), x.addend))
+
+    Code(t.bytes, funcs, refs, u64(t.align))
+
+// Module `m` compiled for AArch64, in place, to an object: legalised, flattened, selected, allocated,
+// framed and encoded, then assembled with its data; each stage's output checked (D194).
+compile_object(m: &Module) -> Result[Object, string] = compile_object_with(m, checked())
+
+// The same under checks `c`.
+compile_object_with(m: &Module, c: Checks) -> Result[Object, string]
+    val t = encode_module(final_with(m, c)?)?
+
+    assemble(m, text_code(t), macho_pointer())
+
+// Module `m` as the bytes of a Mach-O object.
+macho_object(m: &Module) -> Result[Buf[u8], string] = macho_object_with(m, checked())
+
+// The same under checks `c`.
+macho_object_with(m: &Module, c: Checks) -> Result[Buf[u8], string] = write_macho(compile_object_with(m, c)?, macho_target())
+
+// Module `m` compiled under checks `c`, in place, as the bytes of an EMIT object (D564): the same code and
+// data as the Mach-O object, each fixup with its kind from `a64_target`'s table.
+emit_object_with(m: &Module, c: Checks) -> Result[Buf[u8], string]
+    val t = encode_module(final_with(m, c)?)?
+
+    write_emit(assemble(m, text_code_with(t, emit_reloc), emit_pointer())?, a64_target())
+
+// Module `m` as the bytes of an EMIT object.
+emit_object(m: &Module) -> Result[Buf[u8], string] = emit_object_with(m, checked())
+
+// Module `m` in the format `f` names, under checks `c`.
+object_in(m: &Module, c: Checks, f: ObjFormat) -> Result[Buf[u8], string] = f match
+    OfSystem -> macho_object_with(m, c)
+    OfEmit -> emit_object_with(m, c)
+
+// Module `m` compiled for AArch64, in place, to final MIR (`mir 1 aarch64 final`): the code the encoder
+// reads, registers allocated and frames laid out, as text (D188); each stage's output checked (D194).
+final_text(m: &Module) -> Result[string, string] = Ok(print_final(final_with(m, checked())?))
+
+// AArch64 on Darwin, as the driver holds it behind the `Backend` seam (D129, D186).
+struct A64Darwin
+end A64Darwin
+
+impl Backend for A64Darwin
+    id(self) -> TargetId = TargetId(Aarch64, Darwin, DarwinPcs)
+
+    object(self, m: &Module, o: CodegenOptions) -> Result[Buf[u8], string] = object_in(m, Checks(o.verify, None, o.opt, o.validate), o.format)
+
+    machine_text(self, m: &Module, o: CodegenOptions) -> Result[string, string] = Ok(print_final(final_with(m, Checks(o.verify, None, o.opt, o.validate))?))

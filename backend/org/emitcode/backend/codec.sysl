@@ -1,0 +1,320 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{count_of}
+
+// The generic encoder and the reference decoder over a target's encodings (`docs/backends.md §
+// Encoding`, D1000, D1050–D1052). An instance is a form and its operands' values in the description's
+// order (a register's number, an immediate's value, a label's distance). The encoder writes the shortest
+// encoding whose guards hold, the first among equals; the decoder tries every form's encodings of a
+// width and answers the first whose fixed bits match, whose fields read back to operands of their
+// classes and ranges, and whose guards hold. It is the oracle a derived decision tree will be checked
+// against (D1052).
+
+// An instruction as one of its form's encodings writes it: the bits, how many there are, and which
+// encoding wrote them.
+struct Encoded derives Eq
+    bits: u64
+    width: u32
+    index: usize
+
+    // The bytes, least significant first, as a little-endian machine stores them.
+    le_bytes(self) -> Buf[u8]
+        var out: Buf[u8] = buf()
+
+        for i in 0..<self.width / 8
+            out.push(u8((self.bits >> u64(8 * i)) & 0xff))
+
+        out
+
+// What a field holds of an operand: the bits from `lo` up of its value less `bias`, divided by `scale` (0
+// for the operand's own) and complemented where `invert` says. `FsOperand(n)` is the part from bit 0.
+struct FieldPart derives Eq
+    name: string
+    lo: u32
+    scale: i64
+    invert: bool
+    bias: i64
+
+// The operand part `src` fills, or `None` for a constant.
+field_part(src: FieldSrc) -> Option[FieldPart] = src match
+    FsOperand(n) -> Some(FieldPart(n, 0, 0, false, 0))
+    FsPart(n, lo, sc, inv, bias) -> Some(FieldPart(n, lo, sc, inv, bias))
+    FsConst(_) -> None
+
+// The register an operand of a class of one register always is (D1072): Bitty8's accumulator D, the X of
+// `[X+o]`. It needs no field, since the class says which register it is, and no hole in the text.
+implied_reg[F, C: Eq](t: TargetDesc[F, C], o: OperandDesc[C]) -> Option[PReg] = o.kind match
+    OkReg(c) ->
+        class_of(t, c) match
+            Some(k) -> if k.regs.len() == 1 then Some(k.regs[0]) else None
+            None -> None
+    _ -> None
+
+// The range an operand of kind `k` takes: an immediate's or a label's, and a register's number.
+own_range[C](k: OperandKind[C]) -> ImmRange = k match
+    OkImm(r) -> r
+    OkLabel(r) -> r
+    _ -> ImmRange(0, 255, 1)
+
+// The range operand `i` of `d` takes in encoding `e`: its guard's narrower one where `e` has one, else
+// its own.
+guarded_range[C](d: Desc[C], e: Encoding, i: usize) -> ImmRange
+    for g in e.guards
+        g match
+            GdIn(n, r) -> if n == d.operands[i].name then return r
+            _ -> ()
+
+    own_range(d.operands[i].kind)
+
+// The scale part `p` divides operand `o` by.
+part_scale[C](p: FieldPart, o: OperandDesc[C]) -> i64 = if p.scale != 0 then p.scale else own_range(o.kind).scale
+
+// The numbers a field holds for range `r`, less `bias`, divided by `scale` and complemented where
+// `invert` says: the lowest and the highest.
+held_range(r: ImmRange, scale: i64, invert: bool, bias: i64 = 0) -> (i64, i64)
+    val lo = (r.lo - bias) / scale
+    val hi = (r.hi - bias) / scale
+
+    if invert then (-hi - 1, -lo - 1) else (lo, hi)
+
+// The index of operand `name` of `d`, or -1.
+private operand_index[C](d: Desc[C], name: string) -> i32
+    for i in 0..<d.operands.len()
+        if d.operands[i].name == name then return i32(i)
+
+    -1
+
+// Why `vals` is not an instance of form `fd`, or "": the count, each register in its class, each
+// immediate and label in its range and on its scale, and every operand of a kind with an encoding.
+instance_error[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], vals: []const i64) -> string
+    val ops = fd.desc.operands
+
+    if vals.len != ops.len() then return s"'${fd.form.name}' takes ${count_of(ops.len(), "operand")}, not ${vals.len}"
+
+    for i in 0..<ops.len()
+        val o = ops[i]
+        val v = vals[i]
+
+        o.kind match
+            OkReg(c) ->
+                val k = class_of(t, c)
+
+                if k.is_none() then return s"register '${o.name}' of '${fd.form.name}' is of class '${form_name(c)}', which has no description"
+
+                if v < 0 || v > 255 || !k.unwrap().regs.contains(PReg(v)) then return s"register '${o.name}' of '${fd.form.name}': ${v} is not in class '${k.unwrap().name}'"
+            OkImm(r) ->
+                val bad = range_error(r, v)
+
+                if bad != "" then return s"immediate '${o.name}' of '${fd.form.name}': ${bad}"
+            OkLabel(r) ->
+                val bad = range_error(r, v)
+
+                if bad != "" then return s"label '${o.name}' of '${fd.form.name}': ${bad}"
+            _ -> return s"${kind_word(o.kind)} '${o.name}' of '${fd.form.name}' has no encoding"
+
+    ""
+end instance_error
+
+// Whether guard `g` holds of `vals`, an instance of a form described as `d`.
+guard_holds[C](d: Desc[C], g: Guard, vals: []const i64) -> bool
+    // The value of operand `n`, or `None` where `d` has no such operand.
+    val of = (n: string) -> if operand_index(d, n) < 0 then None else Some(vals[usize(operand_index(d, n))])
+
+    g match
+        GdSame(a, b) -> of(a).is_some() && of(b).is_some() && of(a).unwrap() == of(b).unwrap()
+        GdIs(n, v) -> of(n) == Some(v)
+        GdNot(n, v) -> of(n).is_some() && of(n).unwrap() != v
+        GdIn(n, r) -> of(n).is_some() && range_error(r, of(n).unwrap()) == ""
+
+// Whether every guard of encoding `e` holds of `vals`.
+guards_hold[C](d: Desc[C], e: Encoding, vals: []const i64) -> bool
+    for g in e.guards
+        if !guard_holds(d, g, vals) then return false
+
+    true
+
+// The bits encoding `k` of form `fd` writes for `vals`, which are an instance; or the pattern's refusal.
+private write[F, C](fd: FormDesc[F, C], k: usize, vals: []const i64) -> Result[Encoded, string]
+    val d = fd.desc
+    val e = d.encodings[k]
+    var fields: Buf[Field] = buf()
+
+    for b in e.binds
+        b.src match
+            FsConst(v) -> fields.push(fl(b.letter, v))
+            src ->
+                val p = field_part(src).unwrap()
+                val i = operand_index(d, p.name)
+
+                if i >= 0
+                    val n = pattern_width(e.pattern, b.letter)
+                    val q = (vals[usize(i)] - p.bias) / part_scale(p, d.operands[usize(i)])
+                    val x = u64.wrap(if p.invert then ~q else q) >> u64(p.lo)
+
+                    fields.push(fl(b.letter, if n >= 64 then x else x & ((u64(1) << u64(n)) - 1)))
+
+    encode_bits(e.pattern, fields.view()) match
+        Ok(w) -> Ok(Encoded(w, u32(e.pattern.bytes.len), k))
+        Err(why) -> Err(why)
+
+// Instance `vals` of form `fd` of target `t`, encoded by the shortest of its encodings whose guards hold
+// and the first of those; or why it cannot be.
+encode_form[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], vals: []const i64) -> Result[Encoded, string]
+    val bad = instance_error(t, fd, vals)
+
+    if bad != "" then return Err(bad)
+
+    val es = fd.desc.encodings
+    var best: i32 = -1
+
+    for k in 0..<es.len()
+        if guards_hold(fd.desc, es[k], vals)
+            if best < 0 || es[k].pattern.bytes.len < es[usize(best)].pattern.bytes.len then best = i32(k)
+
+    if es.is_empty() then return Err(s"'${fd.form.name}' has no encoding")
+
+    if best < 0 then return Err(s"no encoding of '${fd.form.name}' holds of these operands")
+
+    write(fd, usize(best), vals)
+
+// Instance `vals` of form `fd` encoded by its encoding `k` (from 0), as an assembler's width suffix
+// asks; or why it cannot be.
+encode_with[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], k: usize, vals: []const i64) -> Result[Encoded, string]
+    val bad = instance_error(t, fd, vals)
+
+    if bad != "" then return Err(bad)
+
+    if k >= fd.desc.encodings.len() then return Err(s"'${fd.form.name}' has ${count_of(fd.desc.encodings.len(), "encoding")}, not ${k + 1}")
+
+    if !guards_hold(fd.desc, fd.desc.encodings[k], vals) then return Err(s"encoding ${k + 1} of '${fd.form.name}' does not hold of these operands")
+
+    write(fd, k, vals)
+
+// The bits of `pat` that are field `letter`.
+letter_bits(pat: string, letter: string) -> u64
+    val p = pat.bytes
+    var m: u64 = 0
+
+    for i in 0..<p.len
+        if pat[i..<i + 1] == letter then m = m | (u64(1) << u64(p.len - 1 - i))
+
+    m
+
+// The bits encoding `e` fixes, its pattern's and its constant fields', and their values.
+fixed_bits(e: Encoding) -> (u64, u64)
+    var m = bits_mask(e.pattern)
+    var fields: Buf[Field] = buf()
+
+    for b in e.binds
+        b.src match
+            FsConst(v) ->
+                m = m | letter_bits(e.pattern, b.letter)
+                fields.push(fl(b.letter, v))
+            _ -> fields.push(fl(b.letter, 0))
+
+    val w = encode_bits(e.pattern, fields.view())
+
+    (m, if w.is_ok() then w.unwrap() & m else 0)
+
+// An instruction read back: its form's index in the target, the encoding that matched, and its
+// operands' values in the description's order.
+struct Decoded derives Eq
+    form: usize
+    index: usize
+    vals: Buf[i64]
+
+// The operand values encoding `e` of `d` reads out of `bits`: each field's parts gathered and turned
+// back into a value — a number sign-extended where its range goes below 0, a register never, since a
+// field holds a register less its bias (D1071) — and each operand with no field taken from the guard that
+// fixes it, or from its class where that has one register (D1072).
+private read_operands[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], e: Encoding, bits: u64) -> Buf[i64]
+    val n = d.operands.len()
+    var vals: Buf[i64] = buf()
+    var known: Buf[bool] = buf()
+
+    for i in 0..<n
+        var q: u64 = 0
+        var width: u32 = 0
+        var scale: i64 = 1
+        var invert = false
+        var bias: i64 = 0
+        var any = false
+
+        for b in e.binds
+            val p = field_part(b.src)
+
+            if p.is_some() && p.unwrap().name == d.operands[i].name
+                val fw = pattern_width(e.pattern, b.letter)
+
+                q = q | (bits_field(e.pattern, bits, b.letter) << u64(p.unwrap().lo))
+                width = width + fw
+                scale = part_scale(p.unwrap(), d.operands[i])
+                invert = p.unwrap().invert
+                bias = p.unwrap().bias
+                any = true
+
+        var v: i64 = 0
+
+        if any
+            val (lo, _) = held_range(guarded_range(d, e, i), scale, invert, bias)
+            var x = i64.wrap(q)
+
+            if lo < 0 && !(d.operands[i].kind is OkReg(_)) && width > 0 && width < 64 && ((q >> u64(width - 1)) & 1) != 0 then x = x - (i64(1) << i64(width))
+
+            v = (if invert then ~x else x) * scale + bias
+        else
+            implied_reg(t, d.operands[i]) match
+                Some(r) ->
+                    v = i64(r)
+                    any = true
+                None -> ()
+
+        vals.push(v)
+        known.push(any)
+
+    // An operand with no field is fixed by a guard: a number, or another operand's value.
+    for _ in 0..<2
+        for g in e.guards
+            g match
+                GdIs(name, v) ->
+                    val i = operand_index(d, name)
+
+                    if i >= 0 && !known[usize(i)]
+                        vals[usize(i)] = v
+                        known[usize(i)] = true
+                GdSame(a, b) ->
+                    val i = operand_index(d, a)
+                    val j = operand_index(d, b)
+
+                    if i >= 0 && j >= 0
+                        val (x, y) = (usize(i), usize(j))
+
+                        if known[x] && !known[y]
+                            vals[y] = vals[x]
+                            known[y] = true
+                        else if known[y] && !known[x]
+                            vals[x] = vals[y]
+                            known[x] = true
+                _ -> ()
+
+    vals
+end read_operands
+
+// What `bits`, an instruction `width` bits long, decodes to in target `t`, or `None`.
+decode_form[F, C: Eq](t: TargetDesc[F, C], bits: u64, width: u32) -> Option[Decoded]
+    for f in 0..<t.forms.len()
+        val fd = t.forms[f]
+
+        for k in 0..<fd.desc.encodings.len()
+            val e = fd.desc.encodings[k]
+
+            if u32(e.pattern.bytes.len) == width && bits_error(e.pattern) == ""
+                val (m, v) = fixed_bits(e)
+
+                if (bits & m) == v
+                    val vals = read_operands(t, fd.desc, e, bits)
+
+                    if instance_error(t, fd, vals.view()) == "" && guards_hold(fd.desc, e, vals.view()) then return Some(Decoded(f, k, vals))
+
+    None

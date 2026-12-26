@@ -1,0 +1,917 @@
+module org.emitcode.cmit
+
+import sysl.math.bigint.{BigInt, from_int, shl, test_bit}
+import sysl.slices.align_up
+import sysl.text.{StrBuilder, str_builder}
+import sysl.time.{Date, civil_from_days}
+
+// The target description: every fact of the C ABI the compiler reads rather than assumes (`docs/abi.md`,
+// `docs/cc.md` § The target). The driver makes one from its options and hands it to `preprocess`, which
+// predefines the macros it implies and keeps it with what it read; the checker sizes, promotes and folds
+// by it, and the generator takes it from the checked unit. No module-level value holds one.
+//
+// **`default_target()` is `darwin_arm64()`**, cmit's first target (`docs/c17.md` § 1, D53): `char`
+// signed, `short`, `int`, `long`, `long long` and pointers 2, 4, 8, 8 and 8 bytes, `long double` the
+// same as `double`, every type aligned to its size, records laid out as AAPCS64 has Darwin lay them
+// out (`Platform`), `size_t` `unsigned long`, `ptrdiff_t` `long`, `wchar_t` and `wint_t` `int`.
+//
+// **`bitty8()` is Bitty8's ABI**, kept as EMIT's second target (`docs/abi.md`): `char` 8 bits and
+// unsigned, `short` and `int` 16, `long` 32, `long long` 64, pointers 16, `float` 32 and `double` and
+// `long double` 64, every alignment 1, `size_t` `unsigned int`, `ptrdiff_t` `int`, a variadic argument
+// in a slot of whole words. `-fsigned-char` makes plain `char` signed, `-mint32` makes `int` 32 bits
+// (`with_int_size`) and `-mdouble=32` makes `double` and `long double` binary32 (`with_double_size`).
+// Every other field is there for the options to come, and `target_problem` refuses a value the
+// compiler does not handle.
+struct Target derives Eq
+    // Whether plain `char` is signed (`-fsigned-char`) or unsigned (`-funsigned-char`, the default).
+    char_signed: bool
+    // The size in bytes of `short`, `int`, `long`, `long long` and a pointer; `char` is always one byte.
+    short_size: u64
+    int_size: u64
+    long_size: u64
+    long_long_size: u64
+    ptr_size: u64
+    // The alignment in bytes of `short`, `int`, `long`, `long long` and a pointer, which a record's
+    // members and an object's address would be rounded up to.
+    short_align: u64
+    int_align: u64
+    long_align: u64
+    long_long_align: u64
+    ptr_align: u64
+    // The types `size_t` and `ptrdiff_t` are: what `sizeof` and `__builtin_offsetof` give and what the
+    // difference of two pointers is.
+    size_type: IntKind
+    ptrdiff_type: IntKind
+    // An argument on the stack, named or variadic, takes its size rounded up to a multiple of this
+    // many bytes, and `va_arg` steps by the same.
+    arg_slot: u64
+    // The size in bytes of `float`, `double` and `long double` (IEEE binary32, binary64 and, as clang
+    // has it for msp430, binary64 again; under `-mdouble=32` all three binary32, as avr-gcc and clang
+    // have it for avr), and their alignments. A floating type of four bytes is binary32 and of eight
+    // binary64, whichever type it is.
+    float_size: u64
+    double_size: u64
+    long_double_size: u64
+    float_align: u64
+    double_align: u64
+    long_double_align: u64
+    // Whether the unit is compiled for the C library's small math tier (`-mmath=small`): not a fact of
+    // the ABI — a call of `sin` is the same call either way — but of the library the unit expects, which
+    // is marked as `double`'s format is, so a unit and a library of different tiers do not link
+    // (`small_math_tier`). Under `-mdouble=32` it has no effect.
+    small_math: bool = false
+    // The translation's start, in seconds since 1970-01-01 00:00:00 UTC: what `__DATE__` and `__TIME__`
+    // read. The driver sets it from `SOURCE_DATE_EPOCH`, or from the clock; every other target says the
+    // epoch itself, so a unit's text does not depend on when it was built.
+    epoch: long = 0
+    // The types `wchar_t` and `wint_t` are (`docs/abi.md` § Data types): `wchar_t` the unsigned integer
+    // type 16 bits wide — what a wide character constant is and a wide string's elements are — and
+    // `wint_t` `unsigned int`, which holds every `wchar_t` and is unchanged by the default argument
+    // promotions (C99 §7.24.1p2).
+    wchar_type: IntKind = UInt
+    wint_type: IntKind = UInt
+    // The types `char16_t` and `char32_t` are (`uint_least16_t` and `uint_least32_t`, C11 §7.28): what
+    // `u'x'` and `U'x'` are and what the elements of a `u"…"` and a `U"…"` string are. Both are 16 and
+    // 32 bits wide on every target; which integer type they are is the target's choice
+    // (`__CHAR16_TYPE__`, `__CHAR32_TYPE__`).
+    char16_type: IntKind = UShort
+    char32_type: IntKind = UInt
+    // The edition of C the unit is read as (`-std=`).
+    std: CStd = DEFAULT_STD
+    // Whether the implementation is hosted (C11 §4p6): `__STDC_HOSTED__` is 1 and `main` takes no
+    // function specifier (§6.7.4p4). `-ffreestanding` clears it (`freestanding`).
+    hosted: bool = true
+    // `-pedantic-errors`: the diagnostics that are pedantic ones are errors (D2132).
+    pedantic_errors: bool = false
+    // Whose rules lay records out and bound the other fields (`target_problem`).
+    platform: Platform = Platform.Bitty8
+    // The strictest fundamental alignment (C11 §6.2.8p2): `_Alignof(max_align_t)` and
+    // `__BIGGEST_ALIGNMENT__`. Every alignment above it is extended.
+    max_align: u64 = 1
+    // The strictest alignment an alignment specifier may ask for (§6.7.5p3); a stricter one is refused.
+    align_limit: u64 = 1
+    // The widest atomic object, in bytes, the target accesses lock-free: an atomic type up to it is
+    // padded to a power of two and aligned to its size, and one above it, or of no power-of-two size,
+    // is reached through the generic `__atomic_*` functions (`c17.md` § 3.2, D56, D57). 16 on Darwin
+    // arm64, through LSE and LSE2; 0 on Bitty8, whose every alignment is 1, so no atomic type is
+    // padded there and every atomic access is a call (D502).
+    atomic_max: u64 = 0
+    // The widest bit-precise integer type, in bits: `BITINT_MAXWIDTH` (C23 §5.2.4.2.1). It is an ABI
+    // fact, so the target sets it (D1627): 128 on Darwin arm64, Apple clang's `__BITINT_MAXWIDTH__`;
+    // `ULLONG_WIDTH` on Bitty8, the standard's least.
+    bitint_max: u64 = 64
+    // Whether the target has `__int128` (D2200), 16 bytes aligned to 16: Darwin arm64 does, as clang has
+    // it there; Bitty8 does not, as clang refuses it on every small target.
+    int128: bool = false
+end Target
+
+// The rules a target's records are laid out by.
+enum Platform
+    // Bitty8's (`docs/abi.md`): every alignment 1 and no padding; bit-fields take the bits after the
+    // last one, crossing bytes, a zero-width one moves to the next boundary of its type's size, and a
+    // member that is not a bit-field starts at the next byte — what clang gives under `#pragma pack(1)`.
+    Bitty8
+    // Darwin arm64's: AAPCS64's containers as clang applies them to Darwin (`docs/c17.md` § 3.1, D78).
+    // A member is aligned to its type, or to its alignment specifier when that is stricter, and raises
+    // the record's alignment to it. A bit-field starts at the next free bit unless that would make it
+    // cross a boundary of its type's alignment, when it starts at that boundary; a named one raises
+    // the record's alignment to its type's, an unnamed one does not. A zero-width bit-field moves to
+    // the next boundary of its type's alignment and leaves the record's alignment alone. A union is as
+    // large as its largest member, a bit-field taking its width in whole bytes; a record's size is
+    // rounded up to its alignment.
+    DarwinArm64
+end Platform
+
+// An edition of C (`-std=`), in the order they were published. C11's keywords are keywords in every
+// edition, C23's only in C23 (D1622); what else differs is `__STDC_VERSION__`, the conditional-feature
+// macros, and the rules each edition changed (a typedef may be redefined to the same type from C11,
+// §6.7p3; C23 removes identifier lists and trigraphs). A rule of an edition holds in every later one,
+// so each asks `at_least` (D1621).
+enum CStd: u8
+    // ISO/IEC 9899:1999.
+    C99 = 0
+    // ISO/IEC 9899:2011.
+    C11 = 1
+    // ISO/IEC 9899:2018, which corrects C11 and adds nothing.
+    C17 = 2
+    // ISO/IEC 9899:2024.
+    C23 = 3
+
+    // Whether this edition is `s` or a later one.
+    at_least(self, s: CStd) -> bool = u8(self) >= u8(s)
+end CStd
+
+// The edition a unit is read as where nothing names one: the driver without `-std=`, and every function
+// here that takes an edition or a target (`docs/c23.md` § 1, D1620, D2689).
+val DEFAULT_STD = CStd.C23
+
+// The edition a `-std=` value names, or `None` for one cmit does not take. A GNU form names the edition
+// of its year: cmit reads every edition in the one dialect the platform's headers are written in, with
+// `__STRICT_ANSI__` undefined, which is what a `gnu` form asks for (`docs/decisions.md` D2121,
+// superseding D52's refusal).
+std_of(value: string) -> Option[CStd] = value match
+    "c99" | "iso9899:1999" | "gnu99" -> Some(CStd.C99)
+    "c11" | "iso9899:2011" | "gnu11" -> Some(CStd.C11)
+    "c17" | "c18" | "iso9899:2017" | "iso9899:2018" | "gnu17" | "gnu18" -> Some(CStd.C17)
+    "c23" | "c2x" | "iso9899:2024" | "gnu23" | "gnu2x" -> Some(CStd.C23)
+    _ -> None
+
+// The `-std=` values cmit takes, as a refusal lists them.
+val STD_VALUES = "c99, c11, c17, c18, c23, c2x, iso9899:1999, iso9899:2011, iso9899:2017, iso9899:2018, iso9899:2024, gnu99, gnu11, gnu17, gnu18, gnu23 and gnu2x"
+
+// `__STDC_VERSION__` of the edition `s` (C99 §6.10.8p1, C11 §6.10.8.1p1, C17's DR 411, C23
+// §6.10.10.2p1).
+std_version(s: CStd) -> string = s match
+    C99 -> "199901L"
+    C11 -> "201112L"
+    C17 -> "201710L"
+    C23 -> "202311L"
+
+// `t` read as the edition `s`.
+with_std(t: Target, s: CStd) -> Target
+    var r = t
+
+    r.std = s
+    r
+end with_std
+
+// `t` for a freestanding implementation (`-ffreestanding`): `__STDC_HOSTED__` 0, and `main` an
+// ordinary function.
+freestanding(t: Target) -> Target
+    var r = t
+
+    r.hosted = false
+    r
+end freestanding
+
+// `t` under `-pedantic-errors`: the diagnostics of an extension are errors (D2132).
+pedantic_errors(t: Target) -> Target
+    var r = t
+
+    r.pedantic_errors = true
+    r
+end pedantic_errors
+
+// The symbol every unit compiled for a 32-bit `int` imports and only a C library built for one
+// defines (its member `__b8_int32.s`): a link of such a unit with a 16-bit `int` library names it as
+// undefined.
+val INT32_MARK = "__b8_abi_int32"
+
+// The same for a 4-byte `double` (`-mdouble=32`): defined only by a C library built for one, by its
+// member `__b8_double32.s`.
+val DOUBLE32_MARK = "__b8_abi_double32"
+
+// The same for the small math tier (`-mmath=small` with a binary64 `double`): defined only by a C
+// library built for it, by its member `__b8_math_small.s` (`docs/libc.md` § The small math tier).
+val MATH_SMALL_MARK = "__b8_math_small"
+
+// The target a unit is compiled for unless the driver says otherwise (D80).
+default_target() -> Target = darwin_arm64()
+
+// Darwin on arm64 (`docs/c17.md` § 1 and § 3.1), as `clang -target arm64-apple-macos` has it.
+// Alignments up to 2²⁸ are honoured (D79).
+darwin_arm64() -> Target = Target(true, 2, 4, 8, 8, 8, 2, 4, 8, 8, 8, ULong, Long, 8, 4, 8, 8, 4, 8, 8,
+    wchar_type = IInt, wint_type = IInt, platform = Platform.DarwinArm64, max_align = 8, align_limit = u64(1) << 28, atomic_max = 16,
+    bitint_max = 128, int128 = true)
+
+// Bitty8's ABI (`docs/abi.md`).
+bitty8() -> Target = Target(false, 2, 2, 4, 8, 2, 1, 1, 1, 1, 1, UInt, IInt, 2, 4, 8, 8, 1, 1, 1,
+    char16_type = UInt, char32_type = ULong)
+
+// `t` with `int` and `unsigned int` 32 bits wide (`-mint32`) or 16 (`-mint16`). Pointers stay 16 bits,
+// so `size_t` and `ptrdiff_t` stay the 16-bit types: `unsigned short` and `short` beside a 32-bit
+// `int`, `unsigned int` and `int` beside a 16-bit one (`docs/abi.md` § The 32-bit int). `wchar_t` stays
+// 16 bits the same way, and so does `char16_t`; `char32_t` stays `unsigned long`; `wint_t` stays
+// `unsigned int`, and so is as wide as `int`.
+with_int_size(t: Target, n: u64) -> Target
+    var r = t
+
+    r.int_size = n
+    r.size_type = if n == r.ptr_size then UInt else UShort
+    r.ptrdiff_type = if n == r.ptr_size then IInt else Short
+    r.wchar_type = if n == 2 then UInt else UShort
+    r.char16_type = if n == 2 then UInt else UShort
+    r
+end with_int_size
+
+// `t` with `double` and `long double` `n` bytes wide: binary32 for 4 (`-mdouble=32`), binary64 for 8
+// (`-mdouble=64`, the default). `float` is binary32 either way (`docs/abi.md` § The 32-bit double).
+with_double_size(t: Target, n: u64) -> Target
+    var r = t
+
+    r.double_size = n
+    r.long_double_size = n
+    r
+end with_double_size
+
+// Why the compiler cannot generate for `t`, or `None` when it can. Every field is checked, the first
+// refused named; a value C allows but this compiler does not handle says so. A Darwin target is
+// Darwin's in every fact of its ABI (`darwin_problem`); a Bitty8 one may vary only as its options
+// vary it (`bitty8_problem`).
+target_problem(t: Target) -> Option[string] = t.platform match
+    Bitty8 -> bitty8_problem(t)
+    DarwinArm64 -> darwin_problem(t)
+
+// Why `t` is not Darwin arm64's ABI: the first fact that differs from `darwin_arm64()`'s, named with
+// both values. Plain `char`'s signedness, the edition, `hosted` and the epoch are free.
+private darwin_problem(t: Target) -> Option[string]
+    val d = darwin_arm64()
+    val facts = [("the size of short", t.short_size, d.short_size), ("the size of int", t.int_size, d.int_size),
+        ("the size of long", t.long_size, d.long_size), ("the size of long long", t.long_long_size, d.long_long_size),
+        ("the size of a pointer", t.ptr_size, d.ptr_size), ("the alignment of short", t.short_align, d.short_align),
+        ("the alignment of int", t.int_align, d.int_align), ("the alignment of long", t.long_align, d.long_align),
+        ("the alignment of long long", t.long_long_align, d.long_long_align),
+        ("the alignment of a pointer", t.ptr_align, d.ptr_align), ("the argument slot", t.arg_slot, d.arg_slot),
+        ("the size of float", t.float_size, d.float_size), ("the size of double", t.double_size, d.double_size),
+        ("the size of long double", t.long_double_size, d.long_double_size),
+        ("the alignment of float", t.float_align, d.float_align), ("the alignment of double", t.double_align, d.double_align),
+        ("the alignment of long double", t.long_double_align, d.long_double_align),
+        ("the strictest fundamental alignment", t.max_align, d.max_align),
+        ("the strictest alignment", t.align_limit, d.align_limit), ("the widest lock-free atomic", t.atomic_max, d.atomic_max)]
+
+    for i in 0..<facts.len
+        val (name, got, want) = facts[i]
+
+        if got != want then return Some(s"${name} is ${got} bytes, and Darwin arm64's is ${want}")
+
+    val kinds = [("size_t", t.size_type, d.size_type), ("ptrdiff_t", t.ptrdiff_type, d.ptrdiff_type),
+        ("wchar_t", t.wchar_type, d.wchar_type), ("wint_t", t.wint_type, d.wint_type),
+        ("char16_t", t.char16_type, d.char16_type), ("char32_t", t.char32_type, d.char32_type)]
+
+    for i in 0..<kinds.len
+        val (name, got, want) = kinds[i]
+
+        if got != want then return Some(s"${name} is '${int_name(got)}', and Darwin arm64's is '${int_name(want)}'")
+
+    if t.small_math then return Some("the small math tier is Bitty8's")
+
+    if t.bitint_max != d.bitint_max then return Some(s"BITINT_MAXWIDTH is ${t.bitint_max}, and Darwin arm64's is ${d.bitint_max}")
+
+    if !t.int128 then return Some("the target has no __int128, and Darwin arm64 has it")
+
+    None
+end darwin_problem
+
+// Why `t` is not a Bitty8 ABI cmit handles.
+private bitty8_problem(t: Target) -> Option[string]
+    if t.int_size != 2 && t.int_size != 4 then return Some(s"${t.int_size * 8}-bit int is not supported")
+    if t.short_size != 2 then return Some(s"${t.short_size * 8}-bit short is not supported")
+    if t.long_size != 4 then return Some(s"${t.long_size * 8}-bit long is not supported")
+    if t.long_long_size != 8 then return Some(s"${t.long_long_size * 8}-bit long long is not supported")
+    if t.ptr_size != 2 then return Some(s"${t.ptr_size * 8}-bit pointers are not supported: the address space is 16 bits")
+    if t.float_size != 4 then return Some(s"${t.float_size * 8}-bit float is not supported: float is IEEE binary32")
+    if t.double_size != 8 && t.double_size != 4 then
+        return Some(s"${t.double_size * 8}-bit double is not supported: double is IEEE binary64, or binary32 with -mdouble=32")
+
+    if t.long_double_size != t.double_size then
+        return Some(s"${t.long_double_size * 8}-bit long double is not supported: long double is the same format as double")
+
+    val aligns = [("short", t.short_align), ("int", t.int_align), ("long", t.long_align), ("long long", t.long_long_align),
+        ("a pointer", t.ptr_align), ("float", t.float_align), ("double", t.double_align), ("long double", t.long_double_align)]
+
+    for i in 0..<aligns.len
+        val (name, a) = aligns[i]
+
+        if a != 1 then return Some(s"${name} aligned to ${a} bytes is not supported: every alignment is 1")
+
+    if t.max_align != 1 || t.align_limit != 1 then
+        return Some(s"an alignment of ${if t.max_align != 1 then t.max_align else t.align_limit} bytes is not supported: every alignment is 1")
+
+    if t.atomic_max != 0 then
+        return Some(s"lock-free atomics of ${t.atomic_max} bytes are not supported: every alignment is 1, so every atomic is a call")
+
+    if t.size_type != unsigned_of(t.size_type) || t.size(t.size_type) != t.ptr_size then
+        return Some(s"size_t cannot be '${int_name(t.size_type)}': it must be the unsigned integer type as wide as a pointer")
+
+    if !t.signed(t.ptrdiff_type) || t.ptrdiff_type == Char || t.size(t.ptrdiff_type) != t.ptr_size then
+        return Some(s"ptrdiff_t cannot be '${int_name(t.ptrdiff_type)}': it must be the signed integer type as wide as a pointer")
+
+    if t.signed(t.char16_type) || t.size(t.char16_type) != 2 then
+        return Some(s"char16_t cannot be '${int_name(t.char16_type)}': it must be an unsigned integer type 16 bits wide")
+
+    if t.signed(t.char32_type) || t.size(t.char32_type) != 4 then
+        return Some(s"char32_t cannot be '${int_name(t.char32_type)}': it must be an unsigned integer type 32 bits wide")
+
+    if t.arg_slot != 2 then return Some(s"an argument slot of ${t.arg_slot} bytes is not supported: arguments are pushed in words")
+
+    if t.bitint_max != 64 then return Some(s"BITINT_MAXWIDTH of ${t.bitint_max} is not supported: Bitty8's widest integer routines are 64 bits")
+    if t.int128 then return Some("__int128 is not supported: Bitty8's widest integer routines are 64 bits")
+
+    None
+end bitty8_problem
+
+// The characteristics of one IEEE format as `<float.h>` names them (C99 §5.2.4.2.2), each value
+// spelled as clang spells it, without the type's suffix.
+struct FloatLimits
+    mant_dig: int
+    dig: int
+    decimal_dig: int
+    min_exp: int
+    min_10_exp: int
+    max_exp: int
+    max_10_exp: int
+    max: string
+    min: string
+    epsilon: string
+    denorm_min: string
+
+binary32_limits() -> FloatLimits =
+    FloatLimits(24, 6, 9, -125, -37, 128, 38, "3.40282347e+38", "1.17549435e-38", "1.19209290e-7", "1.40129846e-45")
+
+binary64_limits() -> FloatLimits =
+    FloatLimits(53, 15, 17, -1021, -307, 1024, 308, "1.7976931348623157e+308", "2.2250738585072014e-308",
+        "2.2204460492503131e-16", "4.9406564584124654e-324")
+
+// `__<p>_*__` for one floating type, `suffix` its constants' suffix.
+private float_macros(b: *StrBuilder, p: string, suffix: string, l: FloatLimits)
+    b.push(s"#define __${p}_MANT_DIG__ ${l.mant_dig}\n")
+    b.push(s"#define __${p}_DIG__ ${l.dig}\n")
+    b.push(s"#define __${p}_DECIMAL_DIG__ ${l.decimal_dig}\n")
+    b.push(s"#define __${p}_MIN_EXP__ (${l.min_exp})\n")
+    b.push(s"#define __${p}_MIN_10_EXP__ (${l.min_10_exp})\n")
+    b.push(s"#define __${p}_MAX_EXP__ ${l.max_exp}\n")
+    b.push(s"#define __${p}_MAX_10_EXP__ ${l.max_10_exp}\n")
+    b.push(s"#define __${p}_MAX__ ${l.max}${suffix}\n")
+    b.push(s"#define __${p}_NORM_MAX__ ${l.max}${suffix}\n")
+    b.push(s"#define __${p}_MIN__ ${l.min}${suffix}\n")
+    b.push(s"#define __${p}_EPSILON__ ${l.epsilon}${suffix}\n")
+    b.push(s"#define __${p}_DENORM_MIN__ ${l.denorm_min}${suffix}\n")
+    b.push(s"#define __${p}_HAS_DENORM__ 1\n")
+    b.push(s"#define __${p}_HAS_INFINITY__ 1\n")
+    b.push(s"#define __${p}_HAS_QUIET_NAN__ 1\n")
+end float_macros
+
+// The unsigned type of `k`'s rank; `_Bool` and plain `char` are their own.
+unsigned_of(k: IntKind) -> IntKind = k match
+    SChar -> UChar
+    Short -> UShort
+    IInt -> UInt
+    Long -> ULong
+    LLong -> ULLong
+    Int128 -> UInt128
+    BitInt(n, _) -> BitInt(n, false)
+    _ -> k
+
+// The rank of the integer kind `k` against another of a different kind, for the usual arithmetic
+// conversions when one of them is bit-precise (C23 §6.3.1.1p1): by width, and at one width a standard
+// type above a bit-precise one. Two standard kinds as wide as each other never meet here;
+// `Target.common` orders those by C's own list, `long long` above `long` at one width.
+private rank_key(t: Target, k: IntKind) -> u64 = t.bits(k) * 2 + (if is_bitint_kind(k) then 0 else 1)
+
+impl Target
+    // The width of `k` in bits; `_Bool` stores in a byte and holds one bit of value, and a bit-precise
+    // type holds exactly its width.
+    bits(self, k: IntKind) -> u64 = k match
+        Bool -> 1
+        BitInt(n, _) -> u64(n)
+        _ -> self.size(k) * 8
+
+    // `n` bytes rounded up to whole argument slots.
+    slot_bytes(self, n: i64) -> i64
+        align_up(n, i64(self.arg_slot))
+
+    // The size of the floating type `k` in bytes.
+    float_size_of(self, k: FloatKind) -> u64 = k match
+        Float -> self.float_size
+        Double -> self.double_size
+        LDouble -> self.long_double_size
+
+    // Whether the floating type `k` is IEEE binary32: `float` always, `double` and `long double` under
+    // `-mdouble=32`. A value of such a type is held, passed and computed exactly as a `float` is.
+    single(self, k: FloatKind) -> bool = self.float_size_of(k) == 4
+
+    // The limits of `k`'s format as `<float.h>` names them.
+    limits_of(self, k: FloatKind) -> FloatLimits = if self.single(k) then binary32_limits() else binary64_limits()
+
+    // Whether the unit is compiled for, and a library built as, the small math tier: `-mmath=small` with
+    // a binary64 `double`. Under `-mdouble=32` every `double` function is already its `float` one,
+    // smaller than the small tier's, so the option is accepted there and changes nothing.
+    small_math_tier(self) -> bool = self.small_math && !self.single(Double)
+
+    // The alignment of the floating type `k` in bytes.
+    float_align_of(self, k: FloatKind) -> u64 = k match
+        Float -> self.float_align
+        Double -> self.double_align
+        LDouble -> self.long_double_align
+
+    // The alignment of `k` in bytes: the character types and `_Bool` are aligned to 1, a bit-precise
+    // type on Darwin to its size up to 16 bytes, as clang measures (D1626), and on Bitty8 to 1.
+    align(self, k: IntKind) -> u64 = k match
+        BitInt(_, _) -> if self.platform != Platform.DarwinArm64 then 1 elif self.size(k) > 16 then 16 else self.size(k)
+        Short -> self.short_align
+        UShort -> self.short_align
+        IInt -> self.int_align
+        UInt -> self.int_align
+        Long -> self.long_align
+        ULong -> self.long_align
+        LLong -> self.long_long_align
+        ULLong -> self.long_long_align
+        Int128 | UInt128 -> 16
+        _ -> 1
+
+    // The size of the largest object, which `sizeof` of any complete type stays within: on Bitty8 the
+    // largest `size_t`, which spans the address space; on Darwin the largest size whose count of bits
+    // a 64-bit integer holds, 2⁶¹ − 1 bytes, as clang bounds an array (D80).
+    // How many registers the platform's C convention passes floating-point arguments in: eight on
+    // Darwin arm64 (`v0`–`v7`), none on Bitty8, whose every argument is on the stack.
+    float_arg_regs(self) -> u64 = self.platform match
+        DarwinArm64 -> 8
+        Bitty8 -> 0
+
+    object_limit(self) -> u64 = self.platform match
+        Bitty8 -> self.umax(self.size_type)
+        DarwinArm64 -> (u64(1) << 61) - 1
+
+    // The size of `k` in bytes. A bit-precise type on Darwin takes the smallest of 1, 2, 4, 8 and 16
+    // bytes that holds it, and past 128 bits whole 16-byte chunks, AAPCS64's rule for the wider ones
+    // (D1626); on Bitty8 the fewest bytes that hold it.
+    size(self, k: IntKind) -> u64 = k match
+        BitInt(w, _) ->
+            val n = u64(w)
+
+            if self.platform != Platform.DarwinArm64 then (n + 7) / 8
+            elif n <= 8 then 1
+            elif n <= 16 then 2
+            elif n <= 32 then 4
+            elif n <= 64 then 8
+            else (n + 127) / 128 * 16
+        Short -> self.short_size
+        UShort -> self.short_size
+        IInt -> self.int_size
+        UInt -> self.int_size
+        Long -> self.long_size
+        ULong -> self.long_size
+        LLong -> self.long_long_size
+        ULLong -> self.long_long_size
+        Int128 | UInt128 -> 16
+        _ -> 1
+
+    // Whether `k` is signed: plain `char` as the target has it.
+    signed(self, k: IntKind) -> bool = k match
+        BitInt(_, signed) -> signed
+        Char -> self.char_signed
+        _ -> k == SChar || k == Short || k == IInt || k == Long || k == LLong || k == Int128
+
+    // `v` converted to `k`: kept modulo 2^bits and read back signed or unsigned, so `int` arithmetic
+    // wraps at its width; a conversion to `_Bool` is a test against zero. **A 64-bit value is its own
+    // bit pattern in an `i64`**: an `unsigned long long` past `LLONG_MAX` reads as negative here, and
+    // what tells the two apart (`/`, `%`, `>>`, an ordering) asks `signed` (`check_expr.sysl`'s `fold`).
+    wrap(self, k: IntKind, v: i64) -> i64
+        if k == Bool then return if v != 0 then 1 else 0
+
+        val bits = self.bits(k)
+
+        if bits >= 64 then return v
+
+        val m = i64((u64(1) << bits) - 1)
+        val low = v & m
+        // 2^(bits-1), taken off twice: 2^bits is no `i64` at 63 bits.
+        val half = i64(u64(1) << (bits - 1))
+
+        if self.signed(k) && low >= half then low - half - half else low
+    end wrap
+
+    // `v` converted to `k` as a constant's value is (§6.3.1.3, D1629): kept modulo 2^bits and read
+    // back signed or unsigned, at any width — a bit-precise type's past 64 bits too — and to `_Bool` a
+    // test against zero. The result is the integer itself, in `k`'s range: an `unsigned long long`'s
+    // largest value is 2⁶⁴ − 1 here, where `wrap` reads it as the pattern -1.
+    wrap_value(self, k: IntKind, v: BigInt) -> BigInt
+        if k == Bool then return from_int(if v.is_zero() then 0 else 1)
+
+        val bits = usize(self.bits(k))
+        val span = shl(from_int(1), bits)
+        val low = v & (span - from_int(1))
+
+        if self.signed(k) && test_bit(low, bits - 1) then low - span else low
+    end wrap_value
+
+    // The largest and the smallest value of `k`, at any width.
+    max_value(self, k: IntKind) -> BigInt = shl(from_int(1), usize(self.bits(k)) - (if self.signed(k) then 1 else 0)) - from_int(1)
+
+    min_value(self, k: IntKind) -> BigInt = if self.signed(k) then -shl(from_int(1), usize(self.bits(k)) - 1) else from_int(0)
+
+    // The largest and the smallest value of `k`; the largest of `unsigned long long` is the pattern of
+    // all ones, -1 (`umax` reads it as unsigned).
+    max(self, k: IntKind) -> i64 = i64.wrap(self.umax(k))
+
+    min(self, k: IntKind) -> i64 = if self.signed(k) then -i64.wrap(self.umax(k)) - 1 else 0
+
+    // The largest value of `k`, unsigned.
+    umax(self, k: IntKind) -> u64
+        val bits = self.bits(k)
+        val all = if bits >= 64 then 0xFFFF_FFFF_FFFF_FFFF else (u64(1) << bits) - 1
+
+        if self.signed(k) then all >> 1 else all
+    end umax
+
+    // The integer promotion of `k` (§6.3.1.1p2): a type of lower rank than `int` becomes `int` when
+    // `int` holds all its values and `unsigned int` when not; the rest stay as they are. A bit-precise
+    // type is not promoted at any width (C23 §6.3.1.1p2).
+    promote(self, k: IntKind) -> IntKind
+        if k == IInt || k == UInt || k == Long || k == ULong || k == LLong || k == ULLong || is_int128_kind(k) || is_bitint_kind(k) then return k
+
+        if self.signed(k) || self.bits(k) < self.bits(IInt) then IInt else UInt
+
+    // The type two promoted operands are converted to (§6.3.1.8): an `unsigned __int128` on either side
+    // wins, then an `__int128`, which holds every value of the types below it (D2200); then an `unsigned
+    // long long` wins; then a `long long`, unless the other is an unsigned type as wide; then an `unsigned
+    // long`; then a `long`, unless the other is an `unsigned int` that `long` cannot hold all of; then
+    // an `unsigned int`. Where either is bit-precise, the rules of §6.3.1.8p1 are taken as written
+    // over C23's ranks (`rank_key`): of two with the same signedness the higher rank wins; an unsigned
+    // one of rank at least the signed one's wins; a signed one that holds all the unsigned one's values
+    // wins; else the unsigned type of the signed one's rank.
+    common(self, a: IntKind, b: IntKind) -> IntKind
+        if is_bitint_kind(a) || is_bitint_kind(b) then
+            if a == b then return a
+
+            if self.signed(a) == self.signed(b) then return if rank_key(self, a) > rank_key(self, b) then a else b
+
+            val (u, s) = if self.signed(a) then (b, a) else (a, b)
+
+            if rank_key(self, u) >= rank_key(self, s) then return u
+
+            return if self.bits(s) > self.bits(u) then s else unsigned_of(s)
+
+        if a == UInt128 || b == UInt128 then return UInt128
+
+        if a == Int128 || b == Int128 then return Int128
+
+        if a == ULLong || b == ULLong then return ULLong
+
+        if a == LLong || b == LLong then
+            val other = if a == LLong then b else a
+
+            return if !self.signed(other) && self.bits(other) >= self.bits(LLong) then ULLong else LLong
+
+        if a == ULong || b == ULong then return ULong
+
+        if a == Long || b == Long then
+            val wider = self.bits(Long) > self.bits(UInt)
+
+            return if (a == UInt || b == UInt) && !wider then ULong else Long
+
+        if a == UInt || b == UInt then UInt else IInt
+    end common
+
+    // The type the parts of two complex integers, or of one and a promoted integer, are converted to
+    // (D2530): of two types below `int`, the wider, and of two as wide an unsigned one if either is;
+    // else `common`'s of their promotions.
+    common_unpromoted(self, a: IntKind, b: IntKind) -> IntKind
+        if self.promote(a) == a || self.promote(b) == b then return self.common(self.promote(a), self.promote(b))
+
+        if self.bits(a) != self.bits(b) then return if self.bits(a) > self.bits(b) then a else b
+
+        if self.signed(a) then b else a
+    end common_unpromoted
+
+    // What every symbol's name in an object begins with before its C name: `_` on Darwin, whose object
+    // writer adds it (`__USER_LABEL_PREFIX__`); nothing on Bitty8. An assembler label is written with
+    // it (D770).
+    user_label_prefix(self) -> string = if self.platform == Platform.DarwinArm64 then "_" else ""
+
+    // The macros every translation unit starts with, as `#define` lines, named and valued as gcc and
+    // clang predefine them: `__CHAR_UNSIGNED__` when plain `char` is unsigned, `__CHAR_BIT__`, the
+    // `__SIZEOF_*__` sizes, `__BIGGEST_ALIGNMENT__`, the `__*_MAX__` limits, `__SIZE_TYPE__` and `__PTRDIFF_TYPE__`, those of
+    // `wchar_t` and `wint_t` (`char_type_macros`; like clang, no `__WCHAR_MIN__`), `__CHAR16_TYPE__`,
+    // `__CHAR32_TYPE__`, `__STDC_UTF_16__` and `__STDC_UTF_32__`, those of the types of `<stdint.h>`
+    // (`stdint_macros`), and the
+    // floating types' characteristics `<float.h>` is made of (`__FLT_EVAL_METHOD__`, which clang keeps
+    // as a built-in macro, among them); then Bitty8's own `__B8_MATH_SMALL__` for the small math tier,
+    // which `b8config.h` checks. First come the macros of §6.10.8 (`__STDC__`, `__STDC_VERSION__` of the
+    // edition, `__STDC_HOSTED__` 1 when `hosted` and 0 when freestanding, and `__DATE__` and `__TIME__`
+    // of `epoch`, in UTC). §6.10.8.3's conditional-feature macros name what cmit does not have, and it
+    // has every optional feature: `<threads.h>` is cmit's own on Darwin and yalibc's on Bitty8, so
+    // `__STDC_NO_THREADS__` is not defined (D647, superseding `docs/c17.md` § 4's b8), and atomics and
+    // complex types it has, so `__STDC_NO_ATOMICS__` and `__STDC_NO_COMPLEX__` are not
+    // defined; nor is `__STDC_IEC_559_COMPLEX__`, which promises all of Annex G (D449). On Darwin
+    // `__STDC_IEC_559__` is (D557). Last come the
+    // atomic builtins' macros (`atomic_macros`).
+    predefined(self) -> string
+        var b = str_builder()
+
+        b.push("#define __STDC__ 1\n")
+        b.push(s"#define __STDC_VERSION__ ${std_version(self.std)}\n")
+        b.push(s"#define __STDC_HOSTED__ ${if self.hosted then 1 else 0}\n")
+        b.push(s"#define __DATE__ \"${date_text(self.epoch)}\"\n")
+        b.push(s"#define __TIME__ \"${time_text(self.epoch)}\"\n")
+
+        if !self.char_signed then b.push("#define __CHAR_UNSIGNED__ 1\n")
+
+        // `char16_t` and `char32_t` are UTF-16 and UTF-32 on every target (C11 §6.10.8.2), in every edition
+        // as clang defines them.
+        b.push("#define __STDC_UTF_16__ 1\n")
+        b.push("#define __STDC_UTF_32__ 1\n")
+        // What `__has_embed` answers (C23 §6.10.10.2), in every edition as clang has them.
+        b.push("#define __STDC_EMBED_NOT_FOUND__ 0\n")
+        b.push("#define __STDC_EMBED_FOUND__ 1\n")
+        b.push("#define __STDC_EMBED_EMPTY__ 2\n")
+
+        // Darwin's floats are IEC 60559's binary32 and binary64, with the whole environment, which a
+        // program reaches through `FENV_ACCESS` and `<fenv.h>` (Annex F, D557). Clang does not say so.
+        if self.platform == Platform.DarwinArm64 then b.push("#define __STDC_IEC_559__ 1\n")
+
+        b.push("#define __CHAR_BIT__ 8\n")
+        b.push(s"#define __SIZEOF_SHORT__ ${self.short_size}\n")
+        b.push(s"#define __SIZEOF_INT__ ${self.int_size}\n")
+        b.push(s"#define __SIZEOF_LONG__ ${self.long_size}\n")
+        b.push(s"#define __SIZEOF_LONG_LONG__ ${self.long_long_size}\n")
+        // Where the target has the type, in every edition, as clang defines it (D2203).
+        if self.int128 then b.push(s"#define __SIZEOF_INT128__ ${self.size(Int128)}\n")
+
+        b.push(s"#define __SIZEOF_POINTER__ ${self.ptr_size}\n")
+        b.push(s"#define __SIZEOF_SIZE_T__ ${self.size(self.size_type)}\n")
+        b.push(s"#define __SIZEOF_PTRDIFF_T__ ${self.size(self.ptrdiff_type)}\n")
+        b.push(s"#define __BIGGEST_ALIGNMENT__ ${self.max_align}\n")
+        b.push(s"#define __SCHAR_MAX__ ${self.max(SChar)}\n")
+        b.push(s"#define __SHRT_MAX__ ${self.max(Short)}\n")
+        b.push(s"#define __INT_MAX__ ${self.max(IInt)}\n")
+        b.push(s"#define __LONG_MAX__ ${self.max(Long)}L\n")
+        b.push(s"#define __LONG_LONG_MAX__ ${self.max(LLong)}LL\n")
+        // `umax`, not `max`: a 64-bit `size_t`'s largest value reads as -1 in an `i64`.
+        b.push(s"#define __SIZE_MAX__ ${self.umax(self.size_type)}${self.suffix(self.size_type)}\n")
+        b.push(s"#define __PTRDIFF_MAX__ ${self.max(self.ptrdiff_type)}${self.suffix(self.ptrdiff_type)}\n")
+        b.push(s"#define __SIZE_TYPE__ ${int_name(self.size_type)}\n")
+        b.push(s"#define __PTRDIFF_TYPE__ ${int_name(self.ptrdiff_type)}\n")
+        // The widths `<limits.h>`'s C23 `*_WIDTH` macros are made of, in every edition as clang
+        // defines them; `__BITINT_MAXWIDTH__` only where `_BitInt` is a type, under C23.
+        b.push("#define __BOOL_WIDTH__ 1\n")
+        b.push(s"#define __SHRT_WIDTH__ ${self.bits(Short)}\n")
+        b.push(s"#define __INT_WIDTH__ ${self.bits(IInt)}\n")
+        b.push(s"#define __LONG_WIDTH__ ${self.bits(Long)}\n")
+        b.push(s"#define __LLONG_WIDTH__ ${self.bits(LLong)}\n")
+
+        if self.std.at_least(CStd.C23) then b.push(s"#define __BITINT_MAXWIDTH__ ${self.bitint_max}\n")
+        b.push(s"#define __CHAR16_TYPE__ ${int_name(self.char16_type)}\n")
+        b.push(s"#define __CHAR32_TYPE__ ${int_name(self.char32_type)}\n")
+        self.char_type_macros(&b, "WCHAR", "WCHAR_T", self.wchar_type)
+        self.char_type_macros(&b, "WINT", "WINT_T", self.wint_type)
+        self.stdint_macros(&b)
+        b.push("#define __FINITE_MATH_ONLY__ 0\n")
+        fpclass_macros(&b)
+        b.push(s"#define __SIZEOF_FLOAT__ ${self.float_size}\n")
+        b.push(s"#define __SIZEOF_DOUBLE__ ${self.double_size}\n")
+        b.push(s"#define __SIZEOF_LONG_DOUBLE__ ${self.long_double_size}\n")
+        b.push("#define __FLT_EVAL_METHOD__ 0\n")
+        b.push("#define __FLT_RADIX__ 2\n")
+        float_macros(&b, "FLT", "F", self.limits_of(Float))
+        float_macros(&b, "DBL", "", self.limits_of(Double))
+        float_macros(&b, "LDBL", "L", self.limits_of(LDouble))
+        b.push("#define __DECIMAL_DIG__ __LDBL_DECIMAL_DIG__\n")
+        self.atomic_macros(&b)
+
+        if self.small_math_tier() then b.push("#define __B8_MATH_SMALL__ 1\n")
+
+        if self.platform == Platform.DarwinArm64 then darwin_macros(&b)
+
+        b.finish()
+    end predefined
+
+    // clang's macros for `wchar_t` (`name` WCHAR, `size_name` WCHAR_T) or `wint_t`, of the type `k`:
+    // `__SIZEOF_WCHAR_T__`, `__WCHAR_MAX__` as a constant of `k`'s promotion, `__WCHAR_TYPE__`,
+    // `__WCHAR_UNSIGNED__` when `k` is unsigned and `__WCHAR_WIDTH__`.
+    private char_type_macros(self, b: *StrBuilder, name: string, size_name: string, k: IntKind)
+        b.push(s"#define __SIZEOF_${size_name}__ ${self.size(k)}\n")
+        b.push(s"#define __${name}_MAX__ ${self.umax(k)}${self.suffix(k)}\n")
+        b.push(s"#define __${name}_TYPE__ ${int_name(k)}\n")
+
+        if !self.signed(k) then b.push(s"#define __${name}_UNSIGNED__ 1\n")
+
+        b.push(s"#define __${name}_WIDTH__ ${self.bits(k)}\n")
+    end char_type_macros
+
+    // clang's macros for the types of `<stdint.h>`, and the widths and the `printf` conversions of those of
+    // `<stddef.h>`, in every edition (D2742). The type of each width is the first of `signed char`, `short`,
+    // `int` and `long` that has it, and of 64 bits `long long`, as Darwin's headers have them, the least and
+    // the fast types the same; `intmax_t` is the first of `long` and `long long` with 64 bits, and
+    // `intptr_t` is `ptrdiff_t`'s type.
+    private stdint_macros(self, b: *StrBuilder)
+        for n in [8, 16, 32, 64]
+            val k = self.kind_of_width(u64(n))
+            val u = unsigned_of(k)
+
+            self.constant_macros(b, s"INT${n}", k)
+            self.constant_macros(b, s"UINT${n}", u)
+
+            for family in ["INT_LEAST", "INT_FAST"]
+                val name = s"${family}${n}"
+
+                self.range_macros(b, name, k)
+                b.push(s"#define __${name}_WIDTH__ ${n}\n")
+                self.range_macros(b, "U" + name, u)
+
+        val widest = if self.bits(Long) == 64 then Long else LLong
+
+        self.constant_macros(b, "INTMAX", widest)
+        self.constant_macros(b, "UINTMAX", unsigned_of(widest))
+        self.range_macros(b, "INTPTR", self.ptrdiff_type)
+        self.range_macros(b, "UINTPTR", self.size_type)
+        self.format_macros(b, "PTRDIFF", self.ptrdiff_type)
+        self.format_macros(b, "SIZE", self.size_type)
+
+        for (name, k) in [("INTMAX", widest), ("UINTMAX", widest), ("INTPTR", self.ptrdiff_type), ("UINTPTR", self.size_type),
+                ("PTRDIFF", self.ptrdiff_type), ("SIZE", self.size_type), ("SIG_ATOMIC", IInt)]
+            b.push(s"#define __${name}_WIDTH__ ${self.bits(k)}\n")
+
+        b.push(s"#define __SIG_ATOMIC_MAX__ ${self.max(IInt)}\n")
+        b.push(s"#define __POINTER_WIDTH__ ${self.ptr_size * 8}\n")
+    end stdint_macros
+
+    // The signed integer type `<stdint.h>` names for `n` bits.
+    private kind_of_width(self, n: u64) -> IntKind
+        for k in [SChar, Short, IInt, Long]
+            if self.bits(k) == n && n < 64 then return k
+
+        LLong
+    end kind_of_width
+
+    // `__<name>_TYPE__`, `__<name>_MAX__` and the conversions of the type `k`.
+    private range_macros(self, b: *StrBuilder, name: string, k: IntKind)
+        b.push(s"#define __${name}_TYPE__ ${int_name(k)}\n")
+        b.push(s"#define __${name}_MAX__ ${self.umax(k)}${self.promoted_suffix(k)}\n")
+        self.format_macros(b, name, k)
+
+    // Those, and `__<name>_C(c)`, which makes the constant `c` one of `k`'s promotion, with its suffix.
+    private constant_macros(self, b: *StrBuilder, name: string, k: IntKind)
+        val suffix = self.promoted_suffix(k)
+
+        self.range_macros(b, name, k)
+        b.push(s"#define __${name}_C_SUFFIX__ ${suffix}\n")
+        b.push(s"#define __${name}_C(c) c${if suffix == "" then "" else "##" + suffix}\n")
+    end constant_macros
+
+    // `__<name>_FMTd__` and the rest: the end of the `printf` conversion of a `k` by each letter that takes
+    // it, `b` and `B` being C23's.
+    private format_macros(self, b: *StrBuilder, name: string, k: IntKind)
+        val length = k match
+            SChar | UChar -> "hh"
+            Short | UShort -> "h"
+            Long | ULong -> "l"
+            LLong | ULLong -> "ll"
+            _ -> ""
+        val letters = if self.signed(k) then "di" elif self.std.at_least(CStd.C23) then "ouxXbB" else "ouxX"
+
+        for c in letters.bytes
+            b.push(s"#define __${name}_FMT${char(c)}__ \"${length}${char(c)}\"\n")
+    end format_macros
+
+    // The suffix of a constant of `k`'s promotion: that of an unsigned type no narrower than `int` is
+    // `unsigned int`'s.
+    private promoted_suffix(self, k: IntKind) -> string = self.suffix(self.promote(k))
+
+    // clang's macros for the atomic builtins, in every edition as clang defines them: the memory
+    // orders `__ATOMIC_RELAXED` to `__ATOMIC_SEQ_CST` (0 to 5), `__CLANG_ATOMIC_*_LOCK_FREE` and
+    // `__GCC_ATOMIC_*_LOCK_FREE` for each type `<stdatomic.h>` names (2, always lock-free, for a type
+    // no wider than `atomic_max`, else 1, sometimes), `__GCC_ATOMIC_TEST_AND_SET_TRUEVAL` 1, and
+    // `__GCC_HAVE_SYNC_COMPARE_AND_SWAP_n` for each width up to `atomic_max`.
+    private atomic_macros(self, b: *StrBuilder)
+        val orders = [("RELAXED", 0), ("CONSUME", 1), ("ACQUIRE", 2), ("RELEASE", 3), ("ACQ_REL", 4), ("SEQ_CST", 5)]
+
+        for i in 0..<orders.len
+            val (name, v) = orders[i]
+
+            b.push(s"#define __ATOMIC_${name} ${v}\n")
+
+        val kinds = [("BOOL", self.size(Bool)), ("CHAR", 1), ("CHAR16_T", self.size(self.char16_type)), ("CHAR32_T", self.size(self.char32_type)),
+            ("WCHAR_T", self.size(self.wchar_type)), ("SHORT", self.short_size), ("INT", self.int_size), ("LONG", self.long_size),
+            ("LLONG", self.long_long_size), ("POINTER", self.ptr_size)]
+
+        for family in ["CLANG", "GCC"]
+            for i in 0..<kinds.len
+                val (name, n) = kinds[i]
+
+                b.push(s"#define __${family}_ATOMIC_${name}_LOCK_FREE ${if n <= self.atomic_max then 2 else 1}\n")
+
+        // `char8_t` is a type, `unsigned char`, from C23.
+        if self.std.at_least(CStd.C23)
+            b.push("#define __CHAR8_TYPE__ unsigned char\n")
+            b.push("#define __CLANG_ATOMIC_CHAR8_T_LOCK_FREE 2\n")
+            b.push("#define __GCC_ATOMIC_CHAR8_T_LOCK_FREE 2\n")
+
+        b.push("#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n")
+
+        // The widths `__sync_bool_compare_and_swap` is lock-free at.
+        for n in [1, 2, 4, 8, 16]
+            if u64(n) <= self.atomic_max then b.push(s"#define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_${n} 1\n")
+    end atomic_macros
+
+    // The suffix that gives a constant of `k`'s value the type `k`.
+    private suffix(self, k: IntKind) -> string = k match
+        UInt -> "U"
+        Long -> "L"
+        ULong -> "UL"
+        LLong -> "LL"
+        ULLong -> "ULL"
+        _ -> ""
+end Target
+
+// The classes `__builtin_isfpclass` takes a mask of, by clang's names.
+private fpclass_macros(b: *StrBuilder)
+    val classes = [("SNAN", "0001"), ("QNAN", "0002"), ("NEGINF", "0004"), ("NEGNORMAL", "0008"), ("NEGSUBNORMAL", "0010"),
+        ("NEGZERO", "0020"), ("POSZERO", "0040"), ("POSSUBNORMAL", "0080"), ("POSNORMAL", "0100"), ("POSINF", "0200")]
+
+    for (name, bits) in classes
+        b.push(s"#define __FPCLASS_${name} 0x${bits}\n")
+
+// `epoch` as `__DATE__` is written: `Mmm dd yyyy`, the day padded with a space.
+private date_text(epoch: long) -> string
+    val d = civil_from_days(Date(int(epoch / 86400)))
+    val month = "JanFebMarAprMayJunJulAugSepOctNovDec"[(d.month - 1) * 3..<d.month * 3]
+
+    s"${month} ${if d.day < 10 then " " else ""}${d.day} ${d.year}"
+end date_text
+
+// `epoch` as `__TIME__` is written: `hh:mm:ss`.
+private time_text(epoch: long) -> string
+    val secs = int(epoch % 86400)
+
+    s"${two(secs / 3600)}:${two(secs / 60 % 60)}:${two(secs % 60)}"
+end time_text
+
+private two(n: int) -> string = if n < 10 then s"0${n}" else s"${n}"
+
+// The deployment target cmit compiles Darwin units for, as the SDK's availability headers read it:
+// macOS 11.0, the first on arm64, which is the `minos` the back end's objects carry (D762).
+val DARWIN_MIN_OS = "110000"
+
+// The macros a Darwin arm64 unit sees besides the standard's and the types' (D761): what the SDK's
+// headers test to know the platform, the architecture and the compiler. The platform is `__APPLE__`
+// and `__MACH__`; the architecture `__aarch64__`, `__arm64__` and `__arm64`, little-endian
+// (`__AARCH64EL__`, `__LITTLE_ENDIAN__`, `__BYTE_ORDER__`), with 64-bit `long` and pointers
+// (`__LP64__`, `_LP64`). The compiler answers `__GNUC__` 4.2.1, the version every compiler that reads
+// GNU C reports and the least `sys/cdefs.h` accepts, with C99's inline rules (`__GNUC_STDC_INLINE__`);
+// `__clang__` is not defined, since cmit is not clang and answers `__has_feature`, `__has_attribute`
+// and `__has_builtin` for itself. `__APPLE_CC__` is clang's 6000, which `<TargetConditionals.h>`
+// needs beside `__GNUC__` to know a Mac OS X compiler and define the `TARGET_OS_*` and `TARGET_CPU_*`
+// macros from its own table, rather than cmit predefining them as clang's `-fdefine-target-os-macros`
+// does (D784). Symbols carry the `_` prefix (`__USER_LABEL_PREFIX__`), and the
+// deployment target is `DARWIN_MIN_OS`. `__BLOCKS__` and `__STRICT_ANSI__` are not defined: cmit has
+// no blocks, and it reads a unit as clang does with no `-std`, seeing every POSIX and Darwin name the
+// headers offer.
+private darwin_macros(b: *StrBuilder)
+    for name in ["__APPLE__", "__MACH__", "__aarch64__", "__arm64__", "__arm64", "__AARCH64EL__", "__LITTLE_ENDIAN__", "__LP64__", "_LP64",
+            "__GNUC_STDC_INLINE__"]
+        b.push(s"#define ${name} 1\n")
+
+    // Every Mach-O arm64 image is position independent, and clang says so (D2135).
+    b.push("#define __PIC__ 2\n")
+    b.push("#define __pic__ 2\n")
+
+    b.push("#define __ORDER_LITTLE_ENDIAN__ 1234\n")
+    b.push("#define __ORDER_BIG_ENDIAN__ 4321\n")
+    b.push("#define __ORDER_PDP_ENDIAN__ 3412\n")
+    b.push("#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__\n")
+    b.push("#define __GNUC__ 4\n")
+    b.push("#define __GNUC_MINOR__ 2\n")
+    b.push("#define __GNUC_PATCHLEVEL__ 1\n")
+    b.push("#define __APPLE_CC__ 6000\n")
+    b.push("#define __USER_LABEL_PREFIX__ _\n")
+    // An image dyld loads; registers named bare in assembly; the version as `__GNUC__` gives it, in words;
+    // and the bytes two objects must be within to share a cache line, and apart to share none.
+    b.push("#define __DYNAMIC__ 1\n")
+    b.push("#define __REGISTER_PREFIX__\n")
+    b.push("#define __VERSION__ \"4.2.1 compatible cmit\"\n")
+    b.push("#define __GCC_CONSTRUCTIVE_SIZE 64\n")
+    b.push("#define __GCC_DESTRUCTIVE_SIZE 256\n")
+    b.push(s"#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
+    b.push(s"#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ ${DARWIN_MIN_OS}\n")
+end darwin_macros

@@ -1,0 +1,800 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.interp.{IVal, int_val, poison_val, eval_int, RVals, same, bit, zeros, lanes_of}
+
+// Vectors in the session (`docs/optimizer.md § Vectors`, D2637–D2643). An operation that works lane by lane
+// is, by the definition of the IR, the scalar operation of each lane (D2503), and one vector refines another
+// where each of its lanes refines the other's. So a rule proved of one integer is proved of every lane, and:
+//
+// - every rule of the table applies to a vector at the width of its lanes, a constant of the rule being a
+//   vector of constants (`lanes_are`, `lanes_const`, `lanes_true`);
+// - `lane_rules` are rules of the same kind for the shapes only vector code has, comparisons kept as lanes of
+//   ones and zeros above all;
+// - an operation over constant vectors is a constant (`folded_lanes`);
+// - `lane_rewrite` follows a lane through the operations that only move lanes. It computes nothing, so it is
+//   exact for any type of lane, NaN and signed zero included.
+
+// What a union made by `lane_rewrite` records for its rule.
+val RULE_LANES: u32 = 0xfffffffa
+
+// The most lanes of a vector looked at one by one, and the most bits of a constant `bitcast` folds.
+private val LANES_MAX: u32 = 32
+private val RECAST_MAX: u32 = 4096
+
+private ids(xs: []const u32) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    out.extend(xs)
+    out
+
+// Operand `j` of `x`.
+private nth(x: GVal, j: u32) -> u32 = if j == 0 then x.a else if j == 1 then x.b else x.c
+
+// -- constants ---------------------------------------------------------------------------------------
+
+// The lanes of constant `c`: itself for a scalar.
+const_lanes(m: &Module, c: ConstId) -> Buf[ConstId] = m.const_at(c) match
+    CVec(_, ls) -> ls
+    CPoison(t) ->
+        val (n, e) = m.lanes(t)
+
+        buf_filled(usize(n), m.poison(e))
+    _ ->
+        var out: Buf[ConstId] = buf()
+
+        out.push(c)
+        out
+
+// The vector of type `t` whose every lane is `v`.
+splat_int(m: &Module, t: TypeId, v: i64) -> ConstId
+    val (n, e) = m.lanes(t)
+
+    m.vector(t, buf_filled(usize(n), m.const_int(e, v)))
+
+// Whether constant `c` has a lane that is poison.
+const_poison(m: &Module, c: ConstId) -> bool
+    for l in const_lanes(m, c)
+        if m.const_at(l) is CPoison(_) then return true
+
+    false
+
+// The bits of a scalar type a lane is taken as: an integer's or a float's; 0 for any other.
+private raw_bits(m: &Module, t: TypeId) -> u32 = m.type_at(t) match
+    TInt(n) -> n
+    TFloat(f) -> float_bits(f)
+    _ -> 0
+
+// The lanes of constant `c` as bits, or `None` where one is neither a number nor poison.
+private const_worth(m: &Module, c: ConstId) -> Option[Buf[IVal]]
+    val w = raw_bits(m, m.lanes(const_type(m.const_at(c))).1)
+
+    if w == 0 then return None
+
+    var out: Buf[IVal] = buf()
+
+    for l in const_lanes(m, c)
+        m.const_at(l) match
+            CInt(_, ws) -> out.push(int_val(w, ws))
+            CFloat(_, ws) -> out.push(int_val(w, ws))
+            CPoison(_) -> out.push(poison_val(w))
+            _ -> return None
+
+    Some(out)
+
+// `op` over constants, where it makes or reads a vector: lane by lane as the interpreter gives a lane in the
+// mode `fold_mode` names, or by the lanes the operation moves. `None` where a lane is no number, where a lane's
+// operation gives no value (a division by 0), and for a float operation.
+folded_lanes(m: &Module, op: Op, args: Buf[ConstId], ty: TypeId) -> Option[ConstId]
+    if !int_op(op) && !moves_lanes(op) then return None
+
+    var vector = m.is_vec(ty)
+
+    for a in args
+        if m.is_vec(const_type(m.const_at(a))) then vector = true
+
+    if !vector then return None
+
+    var worth: Buf[Buf[IVal]] = buf()
+
+    for a in args
+        const_worth(m, a) match
+            Some(ls) -> worth.push(ls)
+            None -> return None
+
+    val e = m.lanes(ty).1
+    val got = lanes_op(m, fold_mode(op), worth, ty) match
+        Some(ls) -> ls
+        None -> return None
+    var out: Buf[ConstId] = buf()
+
+    for x in got
+        out.push(if x.poison then m.poison(e) else m.constant(if m.int_bits(e) != 0 then CInt(e, x.w) else CFloat(e, x.w)))
+
+    Some(if m.is_vec(ty) then m.vector(ty, out) else out[0])
+end folded_lanes
+
+// Whether `op` moves lanes and computes nothing.
+private moves_lanes(op: Op) -> bool = op match
+    OpVecSplat(_) -> true
+    OpVecExtract -> true
+    OpVecInsert -> true
+    OpVecShuffle(_) -> true
+    OpBitcast(_) -> true
+    _ -> false
+
+// Index `i` as a lane of `n`, or `n` where it is poison or past the last.
+private lane_at(i: IVal, n: usize) -> usize
+    if i.poison then return n
+
+    for k in 1..<i.w.len()
+        if i.w[k] != 0 then return n
+
+    if i.w[0] < u64(n) then usize(i.w[0]) else n
+
+// What `op`, of result type `ty`, gives of operands whose lanes are `args`, a scalar one lane; `None` where
+// that is not known. A lane is its bits, so a float is moved as it is and never computed with.
+private lanes_op(m: &Module, op: Op, args: Buf[Buf[IVal]], ty: TypeId) -> Option[Buf[IVal]]
+    val (count, e) = m.lanes(ty)
+    val w = raw_bits(m, e)
+
+    if w == 0 then return None
+
+    var out: Buf[IVal] = buf()
+
+    op match
+        OpVecSplat(_) -> return Some(buf_filled(usize(count), args[0][0]))
+        OpVecExtract ->
+            val k = lane_at(args[1][0], args[0].len())
+
+            out.push(if k < args[0].len() then args[0][k] else poison_val(w))
+            return Some(out)
+        OpVecInsert ->
+            val k = lane_at(args[2][0], args[0].len())
+
+            if k == args[0].len() then return Some(buf_filled(usize(count), poison_val(w)))
+
+            for j in 0..<args[0].len()
+                out.push(if j == k then args[1][0] else args[0][j])
+
+            return Some(out)
+        OpVecShuffle(mask) ->
+            for l in const_worth(m, mask).unwrap()
+                val k = lane_at(l, args[0].len() + args[1].len())
+
+                out.push(if k < args[0].len() then args[0][k] else if k < args[0].len() + args[1].len() then args[1][k - args[0].len()] else poison_val(w))
+
+            return Some(out)
+        OpBitcast(_) -> return recast(args[0], count, w)
+        _ -> ()
+
+    if !int_op(op) then return None
+
+    for k in 0..<usize(count)
+        var given: Buf[IVal] = buf()
+
+        // The one lane of a `select`'s scalar condition is every lane's.
+        for a in args
+            given.push(if a.len() == 1 then a[0] else a[k])
+
+        eval_int(op, given, w) match
+            RVals(vs) -> out.push(vs[0])
+            _ -> return None
+
+    Some(out)
+end lanes_op
+
+// The lanes `from` read as `count` lanes of `w` bits, lane 0 the least significant: a lane is poison where a
+// bit of it was. `None` past `RECAST_MAX` bits.
+private recast(from: Buf[IVal], count: u32, w: u32) -> Option[Buf[IVal]]
+    val fw = from[0].bits
+
+    if u64(count) * u64(w) > u64(RECAST_MAX) then return None
+
+    var out: Buf[IVal] = buf()
+
+    for j in 0..<count
+        val ws = zeros(w)
+        var bad = false
+
+        for i in 0..<w
+            val at = j * w + i
+            val x = from[usize(at / fw)]
+
+            if x.poison then bad = true
+            else if bit(x.w, at % fw) then ws[usize(i / 64)] = ws[usize(i / 64)] | (u64(1) << u64(i % 64))
+
+        out.push(if bad then poison_val(w) else int_val(w, ws))
+
+    Some(out)
+end recast
+
+// -- the rule table over lanes -----------------------------------------------------------------------
+
+// Whether a term holds a `select`, the one operation whose lane may be a value where a lane of its operands
+// is poison. Under any other, a poison lane of a constant makes that lane of the whole left side poison, and
+// then the right side's may be anything: such a constant matches by its other lanes (D2638).
+has_select(t: Term) -> bool = t match
+    XOp(op, ts) ->
+        var any = op == OpSelect
+
+        for x in ts
+            if has_select(x) then any = true
+
+        any
+    _ -> false
+
+// Whether term `t` reads variable `k`.
+private reads(t: Term, k: u32) -> bool = t match
+    XVar(j) -> j == k
+    XConst(j) -> j == k
+    XOp(_, ts) ->
+        var any = false
+
+        for x in ts
+            if reads(x, k) then any = true
+
+        any
+    _ -> false
+
+// Whether what rule `r` binds in `b` has the shape of its root, a vector of type `root`: every variable a
+// vector of as many lanes. A `select` of whole vectors by one `i1` binds that `i1`, which no lane of the
+// right side can be made of, so it is allowed only where the right side does not read it.
+fits_lanes(s: *Session, r: Rule, b: Buf[u32], root: TypeId) -> bool
+    val n = s.m.lanes(root).0
+
+    for k in 0..<r.vars
+        val t = s.type_of(b[usize(k)])
+
+        if (!s.m.is_vec(t) || s.m.lanes(t).0 != n) && reads(r.rhs, k) then return false
+
+    true
+
+// Whether vector constant `c` is one a rule's constant variable may be: integer lanes, one of them at least
+// a number, and the rest too unless the rule passes poison on (`Session.loose`).
+lanes_const(s: *Session, c: u32) -> bool
+    var any = false
+
+    for l in const_lanes(s.m, ConstId(s.vals[usize(c)].a))
+        s.m.const_at(l) match
+            CInt(_, _) -> any = true
+            CPoison(_) -> if !s.loose then return false
+            _ -> return false
+
+    any
+
+// Whether every lane of vector constant `c` is `lit`, with the same freedom.
+lanes_are(s: *Session, c: u32, lit: i64) -> bool
+    var any = false
+
+    for l in const_lanes(s.m, ConstId(s.vals[usize(c)].a))
+        s.m.const_at(l) match
+            CInt(t, w) ->
+                if !same(w, int_words(s.m.int_bits(t), lit)) then return false
+
+                any = true
+            CPoison(_) -> if !s.loose then return false
+            _ -> return false
+
+    any
+
+// Whether condition `v`, made under the bindings `b`, holds in every lane. A lane of it that is poison holds
+// only under `loose`, and only where a constant the rule bound is poison in that lane: poison the
+// condition makes itself is a condition that fails.
+lanes_true(s: *Session, v: u32, b: Buf[u32], loose: bool) -> bool
+    val c = s.const_in(v)
+
+    if c == NONE then return false
+
+    val ls = const_lanes(s.m, ConstId(s.vals[usize(c)].a))
+
+    for k in 0..<ls.len()
+        s.m.const_at(ls[k]) match
+            CInt(_, w) -> if w[0] != 1 then return false
+            CPoison(_) -> if !loose || !bound_poison(s, b, k) then return false
+            _ -> return false
+
+    true
+
+// Whether a constant bound to a variable in `b` is poison in lane `k`.
+private bound_poison(s: *Session, b: Buf[u32], k: usize) -> bool
+    for j in 0..<usize(SLOT_TO)
+        if b[j] != NONE && s.vals[usize(b[j])].kind == K_CONST
+            val ls = const_lanes(s.m, ConstId(s.vals[usize(b[j])].a))
+
+            if k < ls.len() && s.m.const_at(ls[k]) is CPoison(_) then return true
+
+    false
+
+// Whether module `m` has a vector type, without which its sessions have no use for `lane_rules`.
+has_vectors(m: &Module) -> bool
+    for t in m.types
+        if t is TVec(_, _) then return true
+
+    false
+
+// The nodes `x` counts as where every node is one. No target divides the lanes of integers, so such a
+// division is one of each lane, with the lane taken out and put back (D2641).
+node_weight(m: &Module, x: GVal) -> u64 = if x.op is OpDiv(_, _) && m.is_vec(x.ty) then 3 * u64(m.lanes(x.ty).0) else 1
+
+private over(op: Op, args: []const Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.extend(args)
+    XOp(op, ts)
+
+private under(name: string, lhs: Term, rhs: Term, cs: []const Cond, vars: u32, tos: u32, solver: u32 = 64) -> Rule
+    var out: Buf[Cond] = buf()
+
+    out.extend(cs)
+    Rule(name, lhs, rhs, out, vars, tos, solver)
+
+private is_lit(k: u32, v: i64) -> Cond = CTrue(over(OpCmp(CcEq), [XConst(k), XLit(v)]))
+
+private val CCS: [10]Cc = [CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge, CcUlt, CcUle, CcUgt, CcUge]
+
+// The rules only a vector is offered (D2640). C's comparison of two vectors gives lanes of all ones and all
+// zeros, an `ext.s` of the comparison's `i1`s, which programs then test, invert, join and choose by with
+// bitwise operations; these bring each back to the `i1`s, and a choice made of masks to a `select`. And a
+// signed division by a power of two, which is a shift once a negative dividend is rounded towards 0. They are
+// rules of one integer like the table's, proved by the same tiers at the widths of a lane.
+lane_rules() -> Buf[Rule]
+    var t: Buf[Rule] = buf()
+    val c = XVar(0)
+    val x = XVar(1)
+    val y = XVar(2)
+    val zero = XLit(0)
+    val ones = XLit(-1)
+    val wide = OpExt(true, TypeId(SLOT_TO))
+    val mask = over(wide, [c])
+    val inverse = over(OpNot, [c])
+    val bools = [CBool(0)]
+    val both = [CBool(0), CBool(1)]
+    val and = OpBit(BwAnd)
+    val or = OpBit(BwOr)
+    val xor = OpBit(BwXor)
+
+    for signed in [true, false]
+        val n = if signed then "s" else "u"
+        val v = over(OpExt(signed, TypeId(SLOT_TO)), [c])
+        val one: i64 = if signed then -1 else 1
+
+        t.push(under(s"cmp.ne (ext.${n} c), 0 => c", over(OpCmp(CcNe), [v, zero]), c, bools, 1, 1))
+        t.push(under(s"cmp.eq (ext.${n} c), 0 => not c", over(OpCmp(CcEq), [v, zero]), inverse, bools, 1, 1))
+        t.push(under(s"cmp.eq (ext.${n} c), ${one} => c", over(OpCmp(CcEq), [v, XLit(one)]), c, bools, 1, 1))
+        t.push(under(s"cmp.ne (ext.${n} c), ${one} => not c", over(OpCmp(CcNe), [v, XLit(one)]), inverse, bools, 1, 1))
+
+    t.push(under("cmp.slt (ext.s c), 0 => c", over(OpCmp(CcSlt), [mask, zero]), c, bools, 1, 1))
+    t.push(under("cmp.sge (ext.s c), 0 => not c", over(OpCmp(CcSge), [mask, zero]), inverse, bools, 1, 1))
+
+    for cc in CCS
+        val to = inverse_cc(cc)
+
+        t.push(under(s"not (cmp.${cc_name(cc)} x, y) => cmp.${cc_name(to)} x, y", over(OpNot, [over(OpCmp(cc), [c, x])]), over(OpCmp(to), [c, x]), [], 2, 0))
+
+    t.push(under("not (ext.s c) => ext.s (not c)", over(OpNot, [mask]), over(wide, [inverse]), bools, 1, 1))
+
+    for k in [BwAnd, BwOr, BwXor]
+        val n = bitwise_name(k)
+
+        t.push(under(s"${n} (ext.s c), (ext.s d) => ext.s (${n} c, d)", over(OpBit(k), [mask, over(wide, [x])]), over(wide, [over(OpBit(k), [c, x])]), both, 2, 1))
+
+    t.push(under("select (not c), x, y => select c, y, x", over(OpSelect, [inverse, x, y]), over(OpSelect, [c, y, x]), [], 3, 0))
+    t.push(under("or (and (ext.s c), x), (and (not (ext.s c)), y) => select c, x, y",
+        over(or, [over(and, [mask, x]), over(and, [over(OpNot, [mask]), y])]), over(OpSelect, [c, x, y]), bools, 3, 1))
+    t.push(under("xor (and (xor x, y), (ext.s c)), y => select c, x, y",
+        over(xor, [over(and, [over(xor, [x, y]), mask]), y]), over(OpSelect, [c, x, y]), bools, 3, 1))
+
+    // Of two constants a `select` chooses by its condition itself. The right side's type is the whole's.
+    val at_root = (signed: bool, v: Term) -> over(OpExt(signed, TypeId(SLOT_ROOT)), [v])
+    val chosen = over(OpSelect, [c, XConst(1), XConst(2)])
+    val wider = CNarrower(0, SLOT_ROOT)
+
+    t.push(under("select c, -1, 0 => ext.s c", chosen, at_root(true, c), [wider, is_lit(1, -1), is_lit(2, 0)], 3, 0))
+    t.push(under("select c, 0, -1 => ext.s (not c)", chosen, at_root(true, inverse), [wider, is_lit(1, 0), is_lit(2, -1)], 3, 0))
+    t.push(under("select c, 1, 0 => ext.u c", chosen, at_root(false, c), [wider, is_lit(1, 1), is_lit(2, 0)], 3, 0))
+
+    // `C - 1` is added to a negative dividend: its sign, all ones, shifted right to as many bits.
+    val sub = OpArith(ArSub, OvWrap)
+    val shr_s = OpShift(ShShrS, AmPoison)
+    val k = over(OpCount(CtCtz), [x1()])
+    val sign = over(shr_s, [c, over(sub, [XWidth(SLOT_ROOT), XLit(1)])])
+    val rounded = over(OpArith(ArAdd, OvWrap), [c, over(OpShift(ShShrU, AmPoison), [sign, over(sub, [XWidth(SLOT_ROOT), k])])])
+    val power = [CTrue(over(OpCmp(CcEq), [over(OpCount(CtPopcnt), [x1()]), XLit(1)])), CTrue(over(OpCmp(CcSgt), [x1(), XLit(1)]))]
+
+    // The solver settles a division to 32 bits only, as it does the table's (`solved_to_32`).
+    t.push(under("div.s.poison x, C => shr.s (x + bias), ctz C if pow2 C and C > 1", over(OpDiv(DvDivS, DmPoison), [c, x1()]), over(shr_s, [rounded, k]), power, 2, 0, 32))
+    t.push(under("rem.s.poison x, C => x - ((x + bias) & -C) if pow2 C and C > 1", over(OpDiv(DvRemS, DmPoison), [c, x1()]),
+        over(sub, [c, over(and, [rounded, over(OpNeg(OvWrap), [x1()])])]), power, 2, 0, 32))
+    t
+end lane_rules
+
+private x1() -> Term = XConst(1)
+
+// -- lanes followed ------------------------------------------------------------------------------------
+
+// Where a lane comes from: the value `one`, or, where that is `NONE`, lane `at` of `vec`.
+private struct LaneAt
+    one: u32
+    vec: u32
+    at: u64
+
+// The node among the alternatives of `v`, the newest first, whose operation is one `want` takes, or `NONE`.
+private node_in(s: *Session, v: u32, want: &Fn(Op) -> bool) -> u32
+    val g = s.vals[usize(v)]
+
+    if g.kind == K_UNION
+        val newer = node_in(s, g.b, want)
+
+        return if newer != NONE then newer else node_in(s, g.a, want)
+
+    if g.kind == K_NODE && want(g.op) then v else NONE
+
+// The lane index `v` is, where it is a constant: `NONE64` for poison and for one past 64 bits, which are past
+// the end of any vector.
+private index_of(s: *Session, v: u32) -> Option[u64]
+    val c = s.const_in(v)
+
+    if c == NONE then return None
+
+    val x = s.ival(c)
+
+    if x.is_none() then return None
+
+    if x.unwrap().poison then return Some(NONE64)
+
+    for k in 1..<x.unwrap().w.len()
+        if x.unwrap().w[k] != 0 then return Some(NONE64)
+
+    Some(x.unwrap().w[0])
+
+private is_poison(s: *Session, v: u32) -> bool = s.vals[usize(v)].kind == K_CONST && s.m.const_at(ConstId(s.vals[usize(v)].a)) is CPoison(_)
+
+private poison_of(s: *Session, t: TypeId) -> u32 = s.constant(s.m.poison(t))
+
+// Where lane `k` of `v` comes from, looked for through constants, splats, inserts at a constant index and
+// shuffles. `k` is below `v`'s count of lanes.
+private lane_from(s: *Session, v: u32, k: u64) -> LaneAt
+    var vec = v
+    var at = k
+
+    loop
+        val (n, e) = s.m.lanes(s.type_of(vec))
+        val c = s.const_in(vec)
+
+        if c != NONE then return LaneAt(s.constant(const_lanes(s.m, ConstId(s.vals[usize(c)].a))[usize(at)]), NONE, 0)
+
+        val moved = node_in(s, vec, op -> op is OpVecSplat(_) || op == OpVecInsert || op is OpVecShuffle(_))
+
+        if moved == NONE then return LaneAt(NONE, vec, at)
+
+        val g = s.vals[usize(moved)]
+
+        g.op match
+            OpVecInsert -> index_of(s, g.c) match
+                None -> return LaneAt(NONE, vec, at)
+                Some(i) ->
+                    // An insert past the end is poison in every lane.
+                    if i >= u64(n) then return LaneAt(poison_of(s, e), NONE, 0)
+
+                    if i == at then return LaneAt(g.b, NONE, 0)
+
+                    vec = g.a
+            OpVecShuffle(mask) ->
+                val first = u64(s.m.lanes(s.type_of(g.a)).0)
+
+                s.m.const_at(const_lanes(s.m, mask)[usize(at)]) match
+                    CInt(_, w) ->
+                        vec = if w[0] < first then g.a else g.b
+                        at = if w[0] < first then w[0] else w[0] - first
+                    _ -> return LaneAt(poison_of(s, e), NONE, 0)
+            _ -> return LaneAt(g.a, NONE, 0)
+end lane_from
+
+// The value every lane of `v` is, or `NONE`; a constant's poison lanes may be taken for it.
+private every_lane(s: *Session, v: u32) -> u32
+    val c = s.const_in(v)
+
+    if c != NONE
+        var one: Option[ConstId] = None
+
+        for l in const_lanes(s.m, ConstId(s.vals[usize(c)].a))
+            if !(s.m.const_at(l) is CPoison(_))
+                if one.is_some() && one.unwrap() != l then return NONE
+
+                one = Some(l)
+
+        return if one.is_none() || !s.held(s.m.lanes(s.type_of(c)).1) then NONE else s.constant(one.unwrap())
+
+    val n = node_in(s, v, op -> op is OpVecSplat(_))
+
+    if n == NONE then NONE else s.vals[usize(n)].a
+
+// Whether `op` is done lane by lane.
+private lanewise(op: Op) -> bool = op match
+    OpFBin(_, _) -> true
+    OpFUn(_, _) -> true
+    OpFma(_) -> true
+    OpFCmp(_, _, _) -> true
+    OpFExt(_, _) -> true
+    OpFTrunc(_, _) -> true
+    OpFToI(_, _, _, _) -> true
+    OpIToF(_, _, _) -> true
+    _ -> int_op(op)
+
+// `op` as one lane of type `e` does it.
+private of_lane(op: Op, e: TypeId) -> Op = op match
+    OpExt(s, _) -> OpExt(s, e)
+    OpTrunc(m, _) -> OpTrunc(m, e)
+    OpFExt(_, env) -> OpFExt(e, env)
+    OpFTrunc(_, env) -> OpFTrunc(e, env)
+    OpFToI(s, m, _, env) -> OpFToI(s, m, e, env)
+    OpIToF(s, _, env) -> OpIToF(s, e, env)
+    _ -> op
+
+// What following lanes makes of node `id`, a value that refines it, or `NONE`. On legal IR a value of a width
+// only an access moves is given no other reader (D1251), so a rewrite that would read one is not made.
+lane_rewrite(s: *Session, id: u32) -> u32
+    val x = s.vals[usize(id)]
+    val r = x.op match
+        OpVecExtract -> extracted(s, x)
+        OpVecInsert -> inserted(s, id, x)
+        OpVecShuffle(_) -> shuffled(s, id, x)
+        OpBitcast(_) -> recasted(s, x)
+        _ -> if s.m.is_vec(x.ty) && lanewise(x.op) then of_splats(s, x) else NONE
+
+    if r == NONE || r == id || s.type_of(r) != x.ty then NONE else r
+
+// `extract` of node `x`: poison past the end; the lane where it can be followed to a value; the same lane
+// read from the vector it came from; and of an operation whose operands' lanes are all values, the
+// operation on those.
+private extracted(s: *Session, x: GVal) -> u32
+    index_of(s, x.b) match
+        None ->
+            // The lane just written, whichever it is; or any lane of a splat. Past the end the lane is poison.
+            val put = node_in(s, x.a, op -> op == OpVecInsert)
+
+            if put != NONE && s.vals[usize(put)].c == x.b then s.vals[usize(put)].b else every_lane(s, x.a)
+        Some(k) ->
+            if k >= u64(s.m.lanes(s.type_of(x.a)).0) then return poison_of(s, x.ty)
+
+            val from = lane_from(s, x.a, k)
+
+            if from.one != NONE then return from.one
+
+            if from.vec != x.a
+                // The index keeps its type, where that can say the new one.
+                val w = s.bits(s.type_of(x.b))
+
+                if w < 64 && from.at >> u64(w) != 0 then return NONE
+
+                return s.node(OpVecExtract, ids([from.vec, s.const_int(s.type_of(x.b), i64(from.at))]), x.ty)
+
+            val n = node_in(s, x.a, op -> lanewise(op))
+
+            if n == NONE then return NONE
+
+            val g = s.vals[usize(n)]
+            var args: Buf[u32] = buf()
+
+            for j in 0..<g.n
+                val o = nth(g, j)
+                val one = if s.m.is_vec(s.type_of(o)) then lane_from(s, o, k).one else o
+
+                if one == NONE || !s.held(s.type_of(one)) then return NONE
+
+                args.push(one)
+
+            s.node(of_lane(g.op, x.ty), args, x.ty)
+end extracted
+
+// `insert` as node `id`: poison past the end; the vector itself where the lane it writes was read from that
+// place; without the insert it overwrites; and what `gathered` says of its lanes.
+private inserted(s: *Session, id: u32, x: GVal) -> u32
+    index_of(s, x.c) match
+        Some(k) -> if k >= u64(s.m.lanes(x.ty).0) then return poison_of(s, x.ty)
+        None -> ()
+
+    val got = node_in(s, x.b, op -> op == OpVecExtract)
+
+    if got != NONE && s.vals[usize(got)].a == x.a && s.vals[usize(got)].b == x.c then return x.a
+
+    val before = node_in(s, x.a, op -> op == OpVecInsert)
+
+    if before != NONE && s.vals[usize(before)].c == x.c && s.held(s.type_of(x.b))
+        return s.node(OpVecInsert, ids([s.vals[usize(before)].a, x.b, x.c]), x.ty)
+
+    gathered(s, id, x.ty)
+
+// Where the scalar `v` comes from: the lane it was read out of, where its index is known, or itself.
+private read_from(s: *Session, v: u32) -> LaneAt
+    val out = node_in(s, v, op -> op == OpVecExtract)
+
+    if out == NONE then return LaneAt(v, NONE, 0)
+
+    val g = s.vals[usize(out)]
+
+    index_of(s, g.b) match
+        Some(k) -> if k < u64(s.m.lanes(s.type_of(g.a)).0) then lane_from(s, g.a, k) else LaneAt(v, NONE, 0)
+        None -> LaneAt(v, NONE, 0)
+
+// A vector whose lanes, but for those that are poison, are all constants, all one value, or a whole vector's
+// each in its place: that constant, a splat of the value, or the vector. `NONE` for any other.
+private gathered(s: *Session, id: u32, ty: TypeId) -> u32
+    val n = s.m.lanes(ty).0
+
+    if n > LANES_MAX then return NONE
+
+    var consts: Buf[ConstId] = buf()
+    var one = NONE
+    var whole = NONE
+    var alike = true
+    var in_place = true
+    var live = false
+
+    for k in 0..<n
+        val l = lane_from(s, id, u64(k))
+
+        if l.one != NONE && s.vals[usize(l.one)].kind == K_CONST then consts.push(ConstId(s.vals[usize(l.one)].a))
+
+        if l.one != NONE && is_poison(s, l.one) then continue
+
+        live = true
+
+        if l.one == NONE || (one != NONE && one != l.one) then alike = false
+
+        one = l.one
+
+        val home = if l.one == NONE then l else read_from(s, l.one)
+
+        if home.one != NONE || s.type_of(home.vec) != ty || home.at != u64(k) || (whole != NONE && whole != home.vec) then in_place = false
+        else whole = home.vec
+
+    if !live then poison_of(s, ty)
+    else if in_place then whole
+    else if consts.len() == usize(n) then s.constant(s.m.vector(ty, consts))
+    else if alike && s.held(s.type_of(one)) then s.node(OpVecSplat(ty), ids([one]), ty)
+    else NONE
+end gathered
+
+// `shuffle` as node `id`: what `gathered` says, or one shuffle of the vectors its lanes come from, where they
+// are at most two of one type.
+private shuffled(s: *Session, id: u32, x: GVal) -> u32
+    val n = s.m.lanes(x.ty).0
+    val g = gathered(s, id, x.ty)
+
+    if g != NONE || n > LANES_MAX then return g
+
+    val index = x.op match
+        OpVecShuffle(mask) -> s.m.lanes(const_type(s.m.const_at(mask))).1
+        _ -> return NONE
+    var from: Buf[LaneAt] = buf()
+    var first = NONE
+    var second = NONE
+
+    for k in 0..<n
+        val l = lane_from(s, id, u64(k))
+
+        from.push(l)
+
+        if l.one == NONE
+            if first == NONE then first = l.vec
+            else if l.vec != first && second == NONE then second = l.vec
+            else if l.vec != first && l.vec != second then return NONE
+        else if !is_poison(s, l.one) then return NONE
+
+    if second == NONE then second = first
+
+    if s.type_of(first) != s.type_of(second) then return NONE
+
+    // The order the operands had, where they are the same two, so that a shuffle is not its own rewrite.
+    if first == x.b && second == x.a
+        second = first
+        first = x.a
+
+    val w = u64(s.m.lanes(s.type_of(first)).0)
+    var mask: Buf[ConstId] = buf()
+
+    for l in from
+        mask.push(if l.one != NONE then s.m.poison(index) else s.m.const_int(index, i64(if l.vec == first then l.at else w + l.at)))
+
+    val names = s.m.vector(s.m.ty(TVec(n, index)), mask)
+
+    s.node(OpVecShuffle(names), ids([first, second]), x.ty)
+end shuffled
+
+// A `bitcast` of a `bitcast` with a vector among the three types is one `bitcast`, or none back to the type it
+// started as. A poison bit makes poison of the lanes it is in; more steps can only spread it further.
+private recasted(s: *Session, x: GVal) -> u32
+    val inner = node_in(s, x.a, op -> op is OpBitcast(_))
+
+    if inner == NONE then return NONE
+
+    val from = s.vals[usize(inner)].a
+
+    if !s.m.is_vec(x.ty) && !s.m.is_vec(s.type_of(x.a)) && !s.m.is_vec(s.type_of(from)) then NONE
+    else if s.type_of(from) == x.ty then from
+    else s.node(x.op, ids([from]), x.ty)
+
+// An operation done lane by lane, over vectors each of one value in every lane, not all of them constants, is
+// done once and its result splatted. Lanes of `i1` are left, which are no value a splat takes from a register.
+private of_splats(s: *Session, x: GVal) -> u32
+    val e = s.m.lanes(x.ty).1
+    var args: Buf[u32] = buf()
+    var varies = false
+
+    if s.bits(e) == 1 || !s.held(e) then return NONE
+
+    for j in 0..<x.n
+        val o = nth(x, j)
+        val one = if s.m.is_vec(s.type_of(o)) then every_lane(s, o) else o
+
+        if one == NONE || !s.held(s.type_of(one)) || (s.m.is_vec(s.type_of(o)) && s.bits(s.type_of(one)) == 1) then return NONE
+
+        if s.vals[usize(one)].kind != K_CONST then varies = true
+
+        args.push(one)
+
+    if varies then s.node(OpVecSplat(x.ty), ids([s.node(of_lane(x.op, e), args, e)]), x.ty) else NONE
+
+// -- sampling --------------------------------------------------------------------------------------------
+
+// Class consistency over lanes (`Session.consistent`): every value the scalar sample `k` did not reach that is
+// a vector, or a lane of one, is given its lanes, a leaf's sampled one by one and never poison where its facts
+// say so, and every union not a judgment's is held to it lane by lane. A float is its bits, moved and never
+// computed with. The first union that is no refinement, or "".
+lanes_sampled(s: *Session, k: u32, known: Buf[bool], got: Buf[IVal]) -> string
+    if s.lane_rules_at == NONE then return ""
+
+    var worth: Buf[Option[Buf[IVal]]] = buf()
+
+    for v in 0..<known.len()
+        val x = s.vals[v]
+
+        worth.push(if known[v] then Some(lanes_of(got[v])) else lanes_worth(s, v, k, worth))
+
+        if x.kind == K_UNION && !judged_rule(x.c) && worth[usize(x.a)].is_some() && worth[usize(x.b)].is_some()
+            val a = worth[usize(x.a)].unwrap()
+            val b = worth[usize(x.b)].unwrap()
+
+            for j in 0..<a.len()
+                if !a[j].poison && (b[j].poison || !same(a[j].w, b[j].w))
+                    return s"g${v}: g${x.b} does not refine g${x.a} by '${s.rule_name(x.c)}' in lane ${j} on sample ${k}"
+
+    ""
+end lanes_sampled
+
+// The lanes of value `v` on sample `k`, the older values' being `worth`; `None` where they are not known.
+private lanes_worth(s: *Session, v: usize, k: u32, worth: Buf[Option[Buf[IVal]]]) -> Option[Buf[IVal]]
+    val x = s.vals[v]
+    val (n, e) = s.m.lanes(x.ty)
+    val w = raw_bits(s.m, e)
+
+    if w == 0 then return None
+
+    if x.kind == K_CONST then return const_worth(s.m, ConstId(x.a))
+
+    if x.kind == K_UNION then return worth[usize(x.a)]
+
+    if x.kind == K_LEAF
+        var out: Buf[IVal] = buf()
+
+        for j in 0..<usize(n)
+            val one = s.sample(v + 5 * j, k, w)
+
+            out.push(if one.poison && s.x.sound[v] then int_val(w, zeros(w)) else one)
+
+        return Some(out)
+
+    if x.kind != K_NODE then return None
+
+    var args: Buf[Buf[IVal]] = buf()
+
+    for j in 0..<x.n
+        worth[usize(nth(x, j))] match
+            Some(ls) -> args.push(ls)
+            None -> return None
+
+    lanes_op(s.m, x.op, args, x.ty)
+end lanes_worth

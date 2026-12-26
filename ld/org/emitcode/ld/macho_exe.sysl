@@ -1,0 +1,661 @@
+module org.emitcode.ld
+
+import sysl.buf.{Buf, buf}
+import sysl.crypto.sha256
+import sysl.encoding.{push_u16_le, push_u32_le, push_u64_le, put_u32_le, put_u64_le}
+import sysl.fmt
+import sysl.math.max
+import sysl.slices.{align_up, contains, sort_by}
+import sysl.text.Text
+
+// The macOS executable `emit-ld` writes (`docs/toolchain.md § Mach-O executable`, D568, D569): segments on
+// 16 KiB pages, imports bound by chained fixups to libSystem, and an ad-hoc signature. `macho_plan` is the
+// layout, which the linker reads for its addresses and the writer for its file offsets.
+
+val EXE_BASE: u64 = 0x100000000
+val SEG_PAGE: u64 = 0x4000
+val CPU_ARM64: u32 = 0x0100000c
+val MH_EXECUTE: u32 = 2
+// `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE`.
+val MH_EXE_FLAGS: u32 = 0x00200085
+val LC_SEGMENT_64: u32 = 0x19
+val LC_SYMTAB: u32 = 0x2
+val LC_DYSYMTAB: u32 = 0xb
+val LC_LOAD_DYLIB: u32 = 0xc
+val LC_LOAD_DYLINKER: u32 = 0xe
+val LC_UUID: u32 = 0x1b
+val LC_CODE_SIGNATURE: u32 = 0x1d
+val LC_BUILD_VERSION: u32 = 0x32
+val LC_MAIN: u32 = 0x80000028
+val LC_DYLD_EXPORTS_TRIE: u32 = 0x80000033
+val LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034
+val SG_READ_ONLY: u32 = 0x10
+val S_ZEROFILL: u32 = 0x1
+val S_CSTRING_LITERALS: u32 = 0x2
+val S_MOD_INIT_FUNC_POINTERS: u32 = 0x9
+val S_THREAD_LOCAL_REGULAR: u32 = 0x11
+val S_THREAD_LOCAL_ZEROFILL: u32 = 0x12
+val S_THREAD_LOCAL_VARIABLES: u32 = 0x13
+val MH_HAS_TLV_DESCRIPTORS: u32 = 0x00800000
+val S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6
+val S_SYMBOL_STUBS: u32 = 0x8
+val S_CODE: u32 = 0x80000400
+val DYLD_PATH: string = "/usr/lib/dyld"
+// macOS 12.0, the first to read `DYLD_CHAINED_PTR_64_OFFSET` (D568).
+val MIN_OS: u32 = 0xc0000
+val DYLD_CHAINED_PTR_64_OFFSET: u16 = 6
+val DYLD_CHAINED_IMPORT: u32 = 1
+val INDIRECT_SYMBOL_LOCAL: u32 = 0x80000000
+val INDIRECT_SYMBOL_ABS: u32 = 0x40000000
+
+// A section of the executable: its segment and name, the output section it shows and the part of it
+// (from byte `start`, `size` bytes), its address, file offset (0 for zero fill), alignment, flags and
+// the two reserved words.
+struct MSect
+    seg: string
+    name: string
+    out: u32
+    start: u64
+    size: u64
+    addr: u64
+    fileoff: u64
+    align: u64
+    flags: u32
+    reserved1: u32
+    reserved2: u32
+
+// A segment: its name, place in memory and in the file, protections, flags, and its sections (indices
+// into the plan's).
+struct MSeg
+    name: string
+    vmaddr: u64
+    vmsize: u64
+    fileoff: u64
+    filesize: u64
+    prot: u32
+    flags: u32
+    sects: Buf[u32]
+
+struct MPlan
+    segs: Buf[MSeg]
+    sects: Buf[MSect]
+    header_size: u64
+
+private load_command_sizes(nsegs_with: Buf[u64], install_name: string) -> u64
+    var n: u64 = 0
+
+    for s in nsegs_with
+        n += 72 + 80 * s
+
+    // Chained fixups, exports trie, symtab, dysymtab, dylinker, uuid, build version, main, dylib, signature.
+    n + 16 + 16 + 24 + 80 + dylinker_size() + 24 + 24 + 24 + dylib_size(install_name) + 16
+
+private dylinker_size() -> u64 = align_up(12 + u64(DYLD_PATH.bytes.len) + 1, 8)
+
+private dylib_size(name: string) -> u64 = align_up(24 + u64(name.bytes.len) + 1, 8)
+
+// The executable's layout for output sections `outs` (one per `OUTS`), the stubs `nstubs` of `stub_size`
+// bytes at `stub_off` of the text, and a dylib of install name `install_name`.
+macho_plan(outs: Buf[OutSec], stub_off: u64, nstubs: u64, stub_size: u64, install_name: string) -> MPlan
+    var sects: Buf[MSect] = buf()
+    val text = outs[out_index(OText)]
+    val text_end = if nstubs > 0 then stub_off else text.size
+
+    // The sections there are, by segment, before any address.
+    if text_end > 0 then sects.push(MSect("__TEXT", "__text", u32(out_index(OText)), 0, text_end, 0, 0, text.align, S_CODE, 0, 0))
+
+    if nstubs > 0 then sects.push(MSect("__TEXT", "__stubs", u32(out_index(OText)), stub_off, nstubs * stub_size, 0, 0, 4, S_CODE | S_SYMBOL_STUBS, 0, u32(stub_size)))
+
+    add_sect(sects, outs, OConst, "__TEXT", "__const", 0)
+    add_sect(sects, outs, OCString, "__TEXT", "__cstring", S_CSTRING_LITERALS)
+    add_sect(sects, outs, OGot, "__DATA_CONST", "__got", S_NON_LAZY_SYMBOL_POINTERS)
+    add_sect(sects, outs, OConstRel, "__DATA_CONST", "__const", 0)
+    add_sect(sects, outs, OInit, "__DATA_CONST", "__mod_init_func", S_MOD_INIT_FUNC_POINTERS)
+    add_sect(sects, outs, OData, "__DATA", "__data", 0)
+
+    // Each named section (D834), in its own segment after the sections above and before any zeros.
+    for k in OUTS.len..<outs.len()
+        val x = outs[k]
+        val parts = x.name.split(",")
+
+        if x.size > 0 then sects.push(MSect(parts[0], parts[1], u32(k), 0, x.size, 0, 0, x.align, if x.kind == OCString then S_CSTRING_LITERALS else 0, 0, 0))
+
+    // The thread-locals as Apple's linker places them (D619): the descriptors, then the images' data and
+    // zeros, one after the other, which the loader copies per thread as one template.
+    add_sect(sects, outs, OTlv, "__DATA", "__thread_vars", S_THREAD_LOCAL_VARIABLES)
+    add_sect(sects, outs, OTData, "__DATA", "__thread_data", S_THREAD_LOCAL_REGULAR)
+    add_sect(sects, outs, OTZero, "__DATA", "__thread_bss", S_THREAD_LOCAL_ZEROFILL)
+    add_sect(sects, outs, OZero, "__DATA", "__bss", S_ZEROFILL)
+
+    // The three segments of their own, then each other one a named section asks for, writable, in the
+    // order first asked.
+    var names: Buf[string] = buf()
+
+    names.push("__TEXT")
+    names.push("__DATA_CONST")
+    names.push("__DATA")
+
+    for s in sects
+        if !contains(names.view(), s.seg) then names.push(s.seg)
+
+    var counts: Buf[u64] = buf()
+
+    // `__PAGEZERO`, each segment holding a section, and `__LINKEDIT`.
+    counts.push(0)
+
+    for n in names
+        val c = u64(sects.view().count_where((s) -> s.seg == n))
+
+        if c > 0 || n == "__TEXT" then counts.push(c)
+
+    counts.push(0)
+
+    val header = 32 + load_command_sizes(counts, install_name)
+    var segs: Buf[MSeg] = buf()
+
+    segs.push(MSeg("__PAGEZERO", 0, EXE_BASE, 0, 0, 0, 0, buf()))
+
+    var vm = EXE_BASE
+    var file: u64 = 0
+
+    for n in names
+        var idx: Buf[u32] = buf()
+
+        for k in 0..<sects.len()
+            if sects[k].seg == n then idx.push(u32(k))
+
+        if idx.len() == 0 && n != "__TEXT" then continue
+
+        // Each section at its alignment, the whole address aligned, so one above a page is kept too.
+        var at: u64 = if n == "__TEXT" then header else 0
+        var file_end = at
+
+        for k in idx
+            var s = sects[usize(k)]
+
+            // The stubs follow the text in the one output section, at the offset the plan chose.
+            if s.name == "__stubs"
+                s.addr = sects[usize(k) - 1].addr + stub_off
+                s.fileoff = file + (s.addr - vm)
+                at = s.addr - vm + s.size
+            else
+                at = align_up(vm + at, s.align) - vm
+                s.addr = vm + at
+                s.fileoff = if zerofill(s.flags) then 0 else file + at
+                at += s.size
+
+            if !zerofill(s.flags) then file_end = at
+
+            sects[usize(k)] = s
+
+        val vmsize = align_up(max(at, 1), SEG_PAGE)
+        val filesize = align_up(file_end, SEG_PAGE)
+        val prot: u32 = if n == "__TEXT" then 5 else 3
+
+        segs.push(MSeg(n, vm, vmsize, file, filesize, prot, if n == "__DATA_CONST" then SG_READ_ONLY else 0, idx))
+        vm += vmsize
+        file += filesize
+
+    segs.push(MSeg("__LINKEDIT", vm, 0, file, 0, 1, 0, buf()))
+    MPlan(segs, sects, header)
+end macho_plan
+
+// Whether a section of type `flags` has no bytes in the file.
+private zerofill(flags: u32) -> bool = flags == S_ZEROFILL || flags == S_THREAD_LOCAL_ZEROFILL
+
+private add_sect(sects: Buf[MSect], outs: Buf[OutSec], o: Out, seg: string, name: string, flags: u32)
+    val x = outs[out_index(o)]
+
+    if x.size > 0 then sects.push(MSect(seg, name, u32(out_index(o)), 0, x.size, 0, 0, x.align, flags, 0, 0))
+
+// Every output section given its address by the plan; an empty one, which the executable leaves out, the
+// address just past the section before it.
+layout_macho(outs: Buf[OutSec], stub_off: u64, nstubs: u64, stub_size: u64, install_name: string)
+    val p = macho_plan(outs, stub_off, nstubs, stub_size, install_name)
+    var last = EXE_BASE + p.header_size
+
+    for k in 0..<outs.len()
+        var x = outs[k]
+
+        p.sects.view().position((s) -> s.out == u32(k) && s.start == 0) match
+            Some(j) -> x.addr = p.sects[j].addr
+            None -> x.addr = last
+
+        last = x.addr + x.size
+        outs[k] = x
+end layout_macho
+
+// -- the link edit data ---------------------------------------------------------------------------------
+
+private pad8(b: Buf[u8])
+    while b.len() % 8 != 0
+        b.push(0)
+
+// The exports trie: `__mh_execute_header` at offset 0, the one name an executable exports here.
+exports_trie() -> Buf[u8]
+    var b: Buf[u8] = buf()
+    val name = "__mh_execute_header"
+
+    // The root: not terminal, one edge, to the node after it.
+    b.push(0)
+    b.push(1)
+    b.extend(name.bytes)
+    b.push(0)
+    b.push(u8(4 + name.bytes.len))
+    // The node: terminal, flags 0, address 0, no edges.
+    b.push(2)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    pad8(b)
+    b
+end exports_trie
+
+// The plan's segment holding address `a`, and its index.
+private seg_of(p: MPlan, a: u64) -> usize
+    for k in 0..<p.segs.len()
+        if a >= p.segs[k].vmaddr && a < p.segs[k].vmaddr + p.segs[k].vmsize then return k
+
+    0
+
+// The file offset of address `a`, in a section with file bytes.
+private file_of(p: MPlan, a: u64) -> u64
+    val s = p.segs[seg_of(p, a)]
+
+    s.fileoff + (a - s.vmaddr)
+
+// The chained fixups of image `img` laid out by `p` (D568): each pointer written into `file` as a link
+// of its page's chain, and the `LC_DYLD_CHAINED_FIXUPS` data. An address must fit 36 bits past the base.
+chained_fixups(img: Image, p: MPlan, file: Buf[u8]) -> Result[Buf[u8], string]
+    var order: Buf[u32] = buf()
+
+    for k in 0..<img.fixups.len()
+        order.push(u32(k))
+
+    val addr_of = (k: u32) -> img.outs[usize(img.fixups[usize(k)].out)].addr + img.fixups[usize(k)].off
+
+    sort_by(order.view_mut(), (a, b) -> addr_of(a) < addr_of(b))
+
+    // Each fixup's address, in address order.
+    var addrs: Buf[u64] = buf()
+
+    for k in order
+        addrs.push(addr_of(k))
+
+    var out: Buf[u8] = buf()
+
+    // The header, filled in once the offsets are known.
+    for _ in 0..<28
+        out.push(0)
+
+    pad8(out)
+
+    val starts = u64(out.len())
+    val nseg = u64(p.segs.len())
+
+    push_u32_le(out, u32(nseg))
+
+    for _ in 0..<nseg
+        push_u32_le(out, 0)
+
+    for k in 0..<p.segs.len()
+        val s = p.segs[k]
+
+        if !addrs.any((a) -> a >= s.vmaddr && a < s.vmaddr + s.vmsize) then continue
+
+        pad8(out)
+
+        val at = u64(out.len())
+        val pages = (s.vmsize + SEG_PAGE - 1) / SEG_PAGE
+
+        put_u32_le(out.view_mut()[usize(starts + 4 + 4 * u64(k))..], u32(at - starts))
+        push_u32_le(out, u32(22 + 2 * pages))
+        push_u16_le(out, u16(SEG_PAGE))
+        push_u16_le(out, DYLD_CHAINED_PTR_64_OFFSET)
+        push_u64_le(out, s.vmaddr - EXE_BASE)
+        push_u32_le(out, 0)
+        push_u16_le(out, u16(pages))
+
+        for pg in 0..<pages
+            val lo = s.vmaddr + pg * SEG_PAGE
+            val first = addrs.position((a) -> a >= lo && a < lo + SEG_PAGE)
+
+            push_u16_le(out, first match
+                Some(j) -> u16(addrs[j] - lo)
+                None -> 0xffff)
+
+    // Each pointer, with the distance to the next one of its page, in 4-byte strides.
+    for j in 0..<order.len()
+        val a = addrs[j]
+        val f = img.fixups[usize(order[j])]
+        val next: u64 = if j + 1 < order.len() && addrs[j + 1] / SEG_PAGE == a / SEG_PAGE then (addrs[j + 1] - a) / 4 else 0
+        var w: u64 = 0
+
+        if f.bind
+            w = u64(f.imp) | (u64(f.addend) << 24) | (u64(1) << 63)
+        else
+            val target = f.value - EXE_BASE
+
+            if f.value < EXE_BASE || target >= (u64(1) << 36) then return Err(s"a pointer to 0x${hex_text(f.value)} lies outside what a chained rebase reaches")
+
+            w = target
+
+        w |= next << 51
+        put_u64_le(file.view_mut()[usize(file_of(p, a))..], w)
+
+    pad8(out)
+
+    val imports_at = u64(out.len())
+
+    // The symbols' pool starts with an empty name, as Apple's linker writes it.
+    var pool: Buf[u8] = buf()
+
+    pool.push(0)
+
+    for m in img.imports
+        val off = u64(pool.len())
+
+        pool.push(u8('_'))
+        pool.extend(m.name.bytes)
+        pool.push(0)
+        push_u32_le(out, u32(1 | (if m.weak_ref then 0x100 else 0) | (off << 9)))
+
+    val symbols_at = u64(out.len())
+
+    out.extend(pool.view())
+    pad8(out)
+    put_u32_le(out.view_mut()[4..], u32(starts))
+    put_u32_le(out.view_mut()[8..], u32(imports_at))
+    put_u32_le(out.view_mut()[12..], u32(symbols_at))
+    put_u32_le(out.view_mut()[16..], u32(img.imports.len()))
+    put_u32_le(out.view_mut()[20..], DYLD_CHAINED_IMPORT)
+    Ok(out)
+end chained_fixups
+
+private hex_text(v: u64) -> string = fmt.hex(v)
+
+// -- the file -----------------------------------------------------------------------------------------------
+
+// What the writer is told beside the image: the identifier the signature carries, the dylib, and the
+// SDK version `LC_BUILD_VERSION` names.
+struct ExeOptions
+    ident: string
+    dylib: Dylib
+    sdk: u32
+
+// One `nlist_64` of `_name` into `syms`, its name into `strtab`.
+private put_sym(syms: Buf[u8], strtab: Buf[u8], name: string, typ: u8, sect: u8, desc: u16, value: u64)
+    push_u32_le(syms, u32(strtab.len()))
+    strtab.push(u8('_'))
+    strtab.extend(name.bytes)
+    strtab.push(0)
+    syms.push(typ)
+    syms.push(sect)
+    push_u16_le(syms, desc)
+    push_u64_le(syms, value)
+
+private put_name16(out: Buf[u8], s: string)
+    for k in 0..<16
+        out.push(if k < s.bytes.len then s.bytes[k] else 0)
+
+// Image `img` as the bytes of a signed macOS executable, or why it cannot be one.
+write_exe(img: Image, o: ExeOptions) -> Result[Buf[u8], string]
+    val p = macho_plan(img.outs, img.stub_off, u64(img.stubs.len()), img.stub_size, o.dylib.install_name)
+    var file: Buf[u8] = buf()
+    val linkedit = p.segs[p.segs.len() - 1]
+
+    file.resize(usize(linkedit.fileoff), 0)
+
+    // The sections' bytes.
+    for s in p.sects
+        if zerofill(s.flags) then continue
+
+        val src = img.outs[usize(s.out)].bytes
+
+        for k in 0..<s.size
+            file[usize(s.fileoff + k)] = src[usize(s.start + k)]
+
+    // The link edit data: chained fixups, the trie, the symbols, the indirect symbols, the strings.
+    var le: Buf[u8] = buf()
+    val fixups = chained_fixups(img, p, file)?
+    val fixups_at = linkedit.fileoff
+
+    le.extend(fixups.view())
+
+    val trie_at = linkedit.fileoff + u64(le.len())
+    val trie = exports_trie()
+
+    le.extend(trie.view())
+
+    // The symbols: locals, then the definitions by name, then the imports by name.
+    var strtab: Buf[u8] = buf()
+
+    strtab.push(u8(' '))
+    strtab.push(0)
+
+    val sect_of = (out: u32, a: u64) -> p.sects.view().position((s) -> s.out == out && a >= s.addr && a <= s.addr + s.size)
+    var locals: Buf[ExeSym] = buf()
+    var defs: Buf[ExeSym] = buf()
+
+    for y in img.symbols
+        if sect_of(y.out, y.addr).is_none() then continue
+
+        if y.global then defs.push(y) else locals.push(y)
+
+    sort_by(defs.view_mut(), (a, b) -> a.name < b.name)
+
+    var order: Buf[u32] = buf()
+
+    for k in 0..<img.imports.len()
+        order.push(u32(k))
+
+    sort_by(order.view_mut(), (a, b) -> img.imports[usize(a)].name < img.imports[usize(b)].name)
+
+    var syms: Buf[u8] = buf()
+
+    for y in locals
+        put_sym(syms, strtab, y.name, 0x0e, u8(sect_of(y.out, y.addr).unwrap() + 1), 0, y.addr)
+
+    // `__mh_execute_header`, referenced dynamically, at the base.
+    put_sym(syms, strtab, "_mh_execute_header", 0x0f, 1, 0x10, EXE_BASE)
+
+    for y in defs
+        put_sym(syms, strtab, y.name, 0x0f, u8(sect_of(y.out, y.addr).unwrap() + 1), 0, y.addr)
+
+    // Each import's place in the table, for the indirect symbols.
+    var import_sym: Buf[u32] = buf()
+
+    for _ in img.imports
+        import_sym.push(0)
+
+    val first_undef = u32(locals.len() + 1 + defs.len())
+
+    for j in 0..<order.len()
+        val m = img.imports[usize(order[j])]
+
+        import_sym[usize(order[j])] = first_undef + u32(j)
+        put_sym(syms, strtab, m.name, 0x01, 0, 0x100 | (if m.weak_ref then 0x40 else 0), 0)
+
+    val nsyms = u64(first_undef) + u64(order.len())
+    val sym_at = linkedit.fileoff + u64(le.len())
+
+    le.extend(syms.view())
+
+    // The indirect symbols: one per stub, then one per GOT entry.
+    val indirect_at = linkedit.fileoff + u64(le.len())
+    var nindirect: u64 = 0
+
+    for k in img.stubs
+        push_u32_le(le, import_sym[usize(k)])
+        nindirect += 1
+
+    for g in img.got
+        push_u32_le(le, g match
+            TgImport(k) -> import_sym[usize(k)]
+            TgZero -> INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS
+            _ -> INDIRECT_SYMBOL_LOCAL)
+        nindirect += 1
+
+    pad8(le)
+
+    val str_at = linkedit.fileoff + u64(le.len())
+
+    pad8(strtab)
+    le.extend(strtab.view())
+
+    // The signature, 16-aligned, last.
+    while le.len() % 16 != 0
+        le.push(0)
+
+    val sig_at = linkedit.fileoff + u64(le.len())
+    val sig_size = signature_size(o.ident, sig_at)
+    val linkedit_size = u64(le.len()) + sig_size
+
+    // The stubs' and the GOT's first indirect symbols.
+    var sects = p.sects
+
+    for k in 0..<sects.len()
+        var s = sects[k]
+
+        if s.name == "__stubs" then s.reserved1 = 0
+        if s.name == "__got" then s.reserved1 = u32(img.stubs.len())
+
+        sects[k] = s
+
+    // The header and the load commands.
+    var h: Buf[u8] = buf()
+    var ncmds: u32 = 0
+
+    push_u32_le(h, 0xfeedfacf)
+    push_u32_le(h, CPU_ARM64)
+    push_u32_le(h, 0)
+    push_u32_le(h, MH_EXECUTE)
+    push_u32_le(h, 0)
+    push_u32_le(h, 0)
+    push_u32_le(h, MH_EXE_FLAGS | (if img.outs[out_index(OTlv)].size > 0 then MH_HAS_TLV_DESCRIPTORS else 0))
+    push_u32_le(h, 0)
+
+    for s in p.segs
+        val le_seg = s.name == "__LINKEDIT"
+        val fsize = if le_seg then linkedit_size else s.filesize
+        val vsize = if le_seg then align_up(linkedit_size, SEG_PAGE) else s.vmsize
+        val maxprot: u32 = if s.name == "__PAGEZERO" then 0 else s.prot
+
+        push_u32_le(h, LC_SEGMENT_64)
+        push_u32_le(h, u32(72 + 80 * u64(s.sects.len())))
+        put_name16(h, s.name)
+        push_u64_le(h, s.vmaddr)
+        push_u64_le(h, vsize)
+        push_u64_le(h, s.fileoff)
+        push_u64_le(h, fsize)
+        push_u32_le(h, maxprot)
+        push_u32_le(h, maxprot)
+        push_u32_le(h, u32(s.sects.len()))
+        push_u32_le(h, s.flags)
+        ncmds += 1
+
+        for k in s.sects
+            val x = sects[usize(k)]
+
+            put_name16(h, x.name)
+            put_name16(h, x.seg)
+            push_u64_le(h, x.addr)
+            push_u64_le(h, x.size)
+            push_u32_le(h, u32(x.fileoff))
+            push_u32_le(h, u32(x.align.trailing_zeros()))
+            push_u32_le(h, 0)
+            push_u32_le(h, 0)
+            push_u32_le(h, x.flags)
+            push_u32_le(h, x.reserved1)
+            push_u32_le(h, x.reserved2)
+            push_u32_le(h, 0)
+
+    val linkedit_cmd = (cmd: u32, at: u64, size: u64) ->
+        push_u32_le(h, cmd)
+        push_u32_le(h, 16)
+        push_u32_le(h, u32(at))
+        push_u32_le(h, u32(size))
+
+    linkedit_cmd(LC_DYLD_CHAINED_FIXUPS, fixups_at, u64(fixups.len()))
+    linkedit_cmd(LC_DYLD_EXPORTS_TRIE, trie_at, u64(trie.len()))
+    push_u32_le(h, LC_SYMTAB)
+    push_u32_le(h, 24)
+    push_u32_le(h, u32(sym_at))
+    push_u32_le(h, u32(nsyms))
+    push_u32_le(h, u32(str_at))
+    push_u32_le(h, u32(strtab.len()))
+    push_u32_le(h, LC_DYSYMTAB)
+    push_u32_le(h, 80)
+    push_u32_le(h, 0)
+    push_u32_le(h, u32(locals.len()))
+    push_u32_le(h, u32(locals.len()))
+    push_u32_le(h, u32(defs.len() + 1))
+    push_u32_le(h, first_undef)
+    push_u32_le(h, u32(order.len()))
+
+    for _ in 0..<6
+        push_u32_le(h, 0)
+
+    push_u32_le(h, u32(indirect_at))
+    push_u32_le(h, u32(nindirect))
+
+    for _ in 0..<4
+        push_u32_le(h, 0)
+
+    push_u32_le(h, LC_LOAD_DYLINKER)
+    push_u32_le(h, u32(dylinker_size()))
+    push_u32_le(h, 12)
+    h.extend(DYLD_PATH.bytes)
+    pad8(h)
+    push_u32_le(h, LC_UUID)
+    push_u32_le(h, 24)
+
+    val uuid_at = u64(h.len())
+
+    for _ in 0..<16
+        h.push(0)
+
+    push_u32_le(h, LC_BUILD_VERSION)
+    push_u32_le(h, 24)
+    push_u32_le(h, 1)
+    push_u32_le(h, MIN_OS)
+    push_u32_le(h, o.sdk)
+    push_u32_le(h, 0)
+    push_u32_le(h, LC_MAIN)
+    push_u32_le(h, 24)
+    push_u64_le(h, img.entry - EXE_BASE)
+    push_u64_le(h, 0)
+    push_u32_le(h, LC_LOAD_DYLIB)
+    push_u32_le(h, u32(dylib_size(o.dylib.install_name)))
+    push_u32_le(h, 24)
+    push_u32_le(h, 2)
+    push_u32_le(h, o.dylib.version)
+    push_u32_le(h, 0x10000)
+    h.extend(o.dylib.install_name.bytes)
+    pad8(h)
+    linkedit_cmd(LC_CODE_SIGNATURE, sig_at, sig_size)
+    ncmds += 10
+    put_u32_le(h.view_mut()[16..], ncmds)
+    put_u32_le(h.view_mut()[20..], u32(u64(h.len()) - 32))
+
+    if u64(h.len()) != p.header_size then return Err(s"internal error: the load commands take ${h.len()} bytes, and the plan made room for ${p.header_size}")
+
+    for k in 0..<h.len()
+        file[k] = h[k]
+
+    file.extend(le.view())
+
+    // The UUID is a hash of the image, so equal links make equal files; then the signature covers it.
+    val digest = sha256(file.view())
+
+    for k in 0..<16
+        file[usize(uuid_at) + k] = digest[k]
+
+    file[usize(uuid_at) + 6] = (file[usize(uuid_at) + 6] & 0x0f) | 0x30
+    file[usize(uuid_at) + 8] = (file[usize(uuid_at) + 8] & 0x3f) | 0x80
+
+    val text_seg = p.segs[1]
+
+    file.extend(signature(file.view(), sig_at, o.ident, text_seg.fileoff, text_seg.filesize).view())
+    Ok(file)
+end write_exe

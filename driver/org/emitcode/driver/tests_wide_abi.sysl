@@ -1,0 +1,248 @@
+module org.emitcode.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import org.emitcode.ir.{parse_module}
+import org.emitcode.opt.{OptLevel, O0, O1}
+
+// Integers of 65 to 128 bits at a `cc c` boundary against the platform's compiler (`docs/aarch64.md § The
+// calling convention`, D1658, D1760–D1762): an IR unit, `e`, compiled by EMIT, and a C unit, `c`, compiled
+// by Apple clang (`-std=c23 -O2`), linked by the system's linker and run. Each side defines a function per
+// width (`i65`, `i100`, `i128`) and per register position 0–7 of the wide argument, with two `long`s after
+// it, and calls the other's; so EMIT's code reads what clang passes and returns, and clang's reads what
+// EMIT does, in registers and on the stack.
+//
+// The C side declares every EMIT parameter and result of 65 to 128 bits as `unsigned __int128`, so it hands
+// EMIT real garbage above the width (a `0xa5` pattern) and prints exactly what EMIT hands back: EMIT never
+// trusts the bits above the width and writes them zero (D98). `c_raw` returns garbage above the width the
+// same way, and `c_show` prints the raw bits EMIT passed it.
+
+private val WIDTHS: [3]u32 = [65, 100, 128]
+
+// The C type of an unsigned integer `n` bits wide.
+private c_type(n: u32) -> string = if n == 128 then "unsigned __int128" else s"unsigned _BitInt(${n})"
+
+// `p` IR parameters `%a0: i64, …`, each followed by ", ".
+private ir_longs(p: u32) -> string
+    var out = ""
+
+    for k in 0..<p
+        out = out + s"%a${k}: i64, "
+
+    out
+
+// `p` C parameters `long a0, …` (or, `named` false, the arguments `1, 2, …, p`), each followed by ", ".
+private c_longs(p: u32, named: bool) -> string
+    var out = ""
+
+    for k in 0..<p
+        out = out + (if named then s"long a${k}, " else s"${k + 1}, ")
+
+    out
+
+// The IR unit: per width and position, `@e_pos` (the wide value plus each `long`, plus `b`, minus `c`) and
+// `@e_call` (clang's `c_pos` called with `1, …, p`, the value, 1000 and −7); `@e_align` (eight `long`s, an
+// `int`, then the value, which lies 16-aligned past the `int` on the stack) and `@e_call_align`; and per
+// width below 128, the value read signed and unsigned, a result of clang's read both ways, a result of
+// all ones, and arguments of all ones in a register and on the stack.
+private ir_unit() -> string
+    var t = "emit 1\n"
+
+    for n in WIDTHS
+        val w = s"i${n}"
+
+        for p in 0..<8
+            var body = ""
+            var cur = "%w"
+
+            for k in 0..<p
+                body = body + s"    %x${k} = ext.s ${w}, %a${k}\n    %s${k} = add.wrap ${cur}, %x${k}\n"
+                cur = s"%s${k}"
+
+            t = t + s"func @e_pos${p}_${n}(${ir_longs(p)}%w: ${w}, %b: i64, %c: i64) -> ${w} export {\n${body}" +
+                s"    %xb = ext.s ${w}, %b\n    %sb = add.wrap ${cur}, %xb\n    %xc = ext.s ${w}, %c\n    %r = sub.wrap %sb, %xc\n    ret %r\n}\n"
+
+            var args = ""
+            var types = ""
+
+            for k in 0..<p
+                args = args + s"i64 ${k + 1}, "
+                types = types + "i64, "
+
+            t = t + s"decl @c_pos${p}_${n}(${types}${w}, i64, i64) -> ${w}\n" +
+                s"func @e_call${p}_${n}(%w: ${w}) -> ${w} export {\n    %r = call @c_pos${p}_${n}(${args}%w, i64 1000, i64 -7)\n    ret %r\n}\n"
+
+        t = t + s"func @e_align${n}(${ir_longs(8)}%i: i32, %w: ${w}) -> ${w} export {\n    %x = ext.s ${w}, %i\n    %r = add.wrap %w, %x\n    ret %r\n}\n" +
+            s"decl @c_align${n}(i64, i64, i64, i64, i64, i64, i64, i64, i32, ${w}) -> ${w}\n" +
+            s"func @e_call_align${n}(%w: ${w}) -> ${w} export {\n" +
+            s"    %r = call @c_align${n}(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i32 5, %w)\n    ret %r\n}\n"
+
+        if n == 128 then continue
+
+        t = t + s"func @e_sext${n}(%w: ${w}) -> i128 export {\n    %r = ext.s i128, %w\n    ret %r\n}\n" +
+            s"func @e_zext${n}(%w: ${w}) -> i128 export {\n    %r = ext.u i128, %w\n    ret %r\n}\n" +
+            s"decl @c_raw${n}() -> ${w}\n" +
+            s"func @e_from_c${n}s() -> i128 export {\n    %v = call @c_raw${n}()\n    %r = ext.s i128, %v\n    ret %r\n}\n" +
+            s"func @e_from_c${n}u() -> i128 export {\n    %v = call @c_raw${n}()\n    %r = ext.u i128, %v\n    ret %r\n}\n" +
+            s"func @e_ret${n}() -> ${w} export {\n    ret ${w} -1\n}\n" +
+            s"decl @c_show${n}(${w})\n" +
+            s"decl @c_show_stack${n}(i64, i64, i64, i64, i64, i64, i64, ${w}, i64)\n" +
+            s"func @e_show${n}() export {\n    call @c_show${n}(${w} -1)\n" +
+            s"    call @c_show_stack${n}(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, ${w} -1, i64 9)\n    ret\n}\n"
+
+    t
+end ir_unit
+
+// The C unit: clang's `c_pos`, `c_align`, `c_raw`, `c_show` and `c_show_stack`, the prototypes of EMIT's
+// functions with `unsigned __int128` (`R`) for every wide value, and `main`, which prints a line per case.
+private c_unit() -> string
+    var defs = ""
+    var calls = ""
+
+    for n in WIDTHS
+        val u = c_type(n)
+
+        for p in 0..<8
+            var sum = ""
+
+            for k in 0..<p
+                sum = sum + s" + a${k}"
+
+            defs = defs + s"${u} c_pos${p}_${n}(${c_longs(p, true)}${u} w, long b, long c) { return w${sum} + b - c; }\n" +
+                s"R e_pos${p}_${n}(${c_longs(p, true)}R w, long b, long c);\nR e_call${p}_${n}(R w);\n"
+            calls = calls + s"    printf(\"pos ${p} ${n}:\");\n    px(c_pos${p}_${n}(${c_longs(p, false)}W(${n}), 1000, -7));\n" +
+                s"    px(e_pos${p}_${n}(${c_longs(p, false)}W(${n}) | G(${n}), 1000, -7));\n    px(e_call${p}_${n}(W(${n}) | G(${n})));\n    printf(\"\\n\");\n"
+
+        defs = defs + s"${u} c_align${n}(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, int i, ${u} w) { return w + i; }\n" +
+            s"R e_align${n}(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, int i, R w);\nR e_call_align${n}(R w);\n"
+        calls = calls + s"    printf(\"align ${n}:\");\n    px(c_align${n}(0, 0, 0, 0, 0, 0, 0, 0, 5, W(${n})));\n" +
+            s"    px(e_align${n}(0, 0, 0, 0, 0, 0, 0, 0, 5, W(${n}) | G(${n})));\n    px(e_call_align${n}(W(${n}) | G(${n})));\n    printf(\"\\n\");\n"
+
+        if n == 128 then continue
+
+        defs = defs + s"R c_raw${n}(void) { return W(${n}) | G(${n}); }\n" +
+            s"void c_show${n}(R raw) { printf(\"show ${n}:\"); px(raw); printf(\"\\n\"); }\n" +
+            s"void c_show_stack${n}(long a0, long a1, long a2, long a3, long a4, long a5, long a6, R raw, long after) " +
+            s"{ printf(\"show stack ${n}:\"); px(raw); printf(\" %ld\\n\", after); }\n" +
+            s"__int128 e_sext${n}(R w);\nR e_zext${n}(R w);\n__int128 e_from_c${n}s(void);\nR e_from_c${n}u(void);\nR e_ret${n}(void);\nvoid e_show${n}(void);\n"
+        calls = calls + s"    printf(\"sent ${n}:\");\n    px(W(${n}) | G(${n}));\n    px(L | G(${n}));\n    printf(\"\\n\");\n" +
+            s"    printf(\"signed ${n}:\");\n    px((R)e_sext${n}(W(${n}) | G(${n})));\n    px((R)e_sext${n}(L | G(${n})));\n    printf(\"\\n\");\n" +
+            s"    printf(\"unsigned ${n}:\");\n    px(e_zext${n}(W(${n}) | G(${n})));\n    px(e_zext${n}(L | G(${n})));\n    printf(\"\\n\");\n" +
+            s"    printf(\"from clang ${n}:\");\n    px((R)e_from_c${n}s());\n    px(e_from_c${n}u());\n    printf(\"\\n\");\n" +
+            s"    printf(\"ones ${n}:\");\n    px(e_ret${n}());\n    printf(\"\\n\");\n    e_show${n}();\n"
+
+    "#include <stdio.h>\ntypedef unsigned __int128 R;\n" +
+        "static void px(R v) { printf(\" %016llx%016llx\", (unsigned long long)(v >> 64), (unsigned long long)v); }\n" +
+        "#define L ((R)0x0123456789abcdefULL)\n#define W(n) ((R)1 << ((n) - 1) | L)\n" +
+        "#define P (((R)0xa5a5a5a5a5a5a5a5ULL << 64) | 0xa5a5a5a5a5a5a5a5ULL)\n#define G(n) ((n) == 128 ? (R)0 : P << ((n) % 128))\n" +
+        defs + "int main(void) {\n" + calls + "    return 0;\n}\n"
+end c_unit
+
+// Both units built (EMIT's at `level`), linked and run: `exit N`, then what the program printed; or the step
+// that failed.
+private wide_built(level: OptLevel) -> string
+    val dir = temp_dir("emit-wide-").unwrap()
+    val m = parse_module(ir_unit(), 64) match
+        Ok(m) -> m
+        Err(d) -> return "parse: " + d.message
+
+    var got = write_object_at(m, dir + "/e.o", level) match
+        Ok(_) -> ""
+        Err(e) -> "emit: " + e
+
+    if got == ""
+        write_text(dir + "/c.c", c_unit()).unwrap()
+
+        val cc = run_tool("clang", ["-std=c23", "-arch", "arm64", "-O2", "-w", "-c", dir + "/c.c", "-o", dir + "/c.o"])
+
+        if cc != "exit 0\n" then got = "clang: " + cc
+
+    if got == ""
+        got = link([dir + "/c.o", dir + "/e.o"], dir + "/p") match
+            Ok(_) -> run_tool(dir + "/p", [])
+            Err(e) -> "link: " + e
+
+    remove_dir_all(dir).unwrap()
+    got
+end wide_built
+
+// What the program prints, worked by hand. Per width the value `W` has the width's top bit set and the low
+// limb 0x0123456789abcdef, so its high limb `H` is 1 (`i65`), 0x800000000 (`i100`) or 0x8000000000000000
+// (`i128`). A `pos` line is `W + 1 + … + p + 1000 + 7` three times — clang's own `c_pos`, EMIT's `e_pos`
+// handed `W` with garbage above the width, and EMIT's `e_call` through clang's `c_pos` — so the low limb
+// ends `d1de` (0xcdef + 0x3ef) plus `p(p+1)/2`, and nothing is set above the width. An `align` line is
+// `W + 5`. Then, below 128 bits:
+// - `sent`: what clang hands EMIT, `W` and `L` (top bit clear) with the `0xa5` pattern shifted above the
+//   width — the garbage EMIT ignores;
+// - `signed` and `unsigned`: EMIT's reading of those, extended to 128 bits by sign (all ones above `W`,
+//   zeros above `L`) and by zero;
+// - `from clang`: clang's garbage result read by EMIT, by sign and by zero;
+// - `ones`, `show`, `show stack`: EMIT's −1 as a result, a register argument and a stack argument (with
+//   the `long` 9 after it), zero above the width each time (D98).
+private wide_expected() -> string
+    val lows: [8]string = ["d1de", "d1df", "d1e1", "d1e4", "d1e8", "d1ed", "d1f3", "d1fa"]
+    var out = "exit 0\n"
+
+    for n in WIDTHS
+        val hi = if n == 65 then "0000000000000001" else if n == 100 then "0000000800000000" else "8000000000000000"
+
+        for p in 0..<8
+            val v = s" ${hi}0123456789ab${lows[p]}"
+
+            out = out + s"pos ${p} ${n}:${v}${v}${v}\n"
+
+        val a = s" ${hi}0123456789abcdf4"
+
+        out = out + s"align ${n}:${a}${a}${a}\n"
+
+    out
+end wide_expected
+
+// The lines below 128 bits, after each width's `align` line.
+private val EXTRA_65 = raw"""
+    sent 65: 4b4b4b4b4b4b4b4b0123456789abcdef 4b4b4b4b4b4b4b4a0123456789abcdef
+    signed 65: ffffffffffffffff0123456789abcdef 00000000000000000123456789abcdef
+    unsigned 65: 00000000000000010123456789abcdef 00000000000000000123456789abcdef
+    from clang 65: ffffffffffffffff0123456789abcdef 00000000000000010123456789abcdef
+    ones 65: 0000000000000001ffffffffffffffff
+    show 65: 0000000000000001ffffffffffffffff
+    show stack 65: 0000000000000001ffffffffffffffff 9
+    """
+
+private val EXTRA_100 = raw"""
+    sent 100: 5a5a5a58000000000123456789abcdef 5a5a5a50000000000123456789abcdef
+    signed 100: fffffff8000000000123456789abcdef 00000000000000000123456789abcdef
+    unsigned 100: 00000008000000000123456789abcdef 00000000000000000123456789abcdef
+    from clang 100: fffffff8000000000123456789abcdef 00000008000000000123456789abcdef
+    ones 100: 0000000fffffffffffffffffffffffff
+    show 100: 0000000fffffffffffffffffffffffff
+    show stack 100: 0000000fffffffffffffffffffffffff 9
+    """
+
+// The whole of what the program prints, `wide_expected`'s lines with the extra ones in their places.
+private expected() -> string
+    var out = ""
+
+    for l in wide_expected().split("\n")
+        if l == "" then continue
+
+        out = out + l + "\n"
+
+        if l.starts_with("align 65:") then out = out + EXTRA_65
+        if l.starts_with("align 100:") then out = out + EXTRA_100
+
+    out
+
+@test
+wide_abi_emit_and_clang_agree_both_ways()
+    assert_eq(wide_built(O0), expected())
+    assert_eq(wide_built(O1), expected())
+
+// One line checked by hand against the formula, so the generated expectation cannot drift with it: at
+// position 7 of an `i100` the low limb is 0x0123456789abcdef + 28 + 1007 = 0x0123456789abd1fa.
+@test
+wide_abi_the_expectation_holds_a_worked_line()
+    assert(expected().contains("\npos 7 100: 00000008000000000123456789abd1fa 00000008000000000123456789abd1fa 00000008000000000123456789abd1fa\n"))
+    assert(expected().starts_with("exit 0\npos 0 65: 00000000000000010123456789abd1de "))
+    assert(expected().ends_with("align 128: 80000000000000000123456789abcdf4 80000000000000000123456789abcdf4 80000000000000000123456789abcdf4\n"))

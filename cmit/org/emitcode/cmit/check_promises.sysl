@@ -1,0 +1,297 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.Span
+import org.emitcode.ir as ir
+
+// What a C program promises of a function (`docs/c23.md § 3.6`, D2625, D2630–D2633): GNU's `const`, `pure`,
+// `nonnull`, `returns_nonnull` and `malloc`, and C23's `[[unsequenced]]` and `[[reproducible]]` (§6.7.13.8).
+//
+// `const`, `pure`, `unsequenced` and `reproducible` become the `effects` of the IR function, which the
+// optimiser reads and the interpreter holds each call to; `nonnull` and `returns_nonnull` an `assume` where the
+// function is called. `malloc` is checked and does nothing.
+
+// What a list of attributes promises, as written.
+struct PromiseAsks
+    const_at: Option[Span] = None
+    pure_at: Option[Span] = None
+    returns_nonnull_at: Option[Span] = None
+    malloc_at: Option[Span] = None
+    // Each `nonnull`, its arguments with it.
+    nonnull: Buf[Attr] = buf()
+
+    // Both lists' together.
+    with(self, o: PromiseAsks) -> PromiseAsks
+        var all = self.nonnull.copy()
+
+        all.extend(o.nonnull.view())
+        PromiseAsks(latest(self.const_at, o.const_at), latest(self.pure_at, o.pure_at), latest(self.returns_nonnull_at, o.returns_nonnull_at),
+            latest(self.malloc_at, o.malloc_at), all)
+
+// What the declarations of a function promise of it. A function's composite type has `unsequenced` or
+// `reproducible` where either type has it (§6.7.13.8.1), so a promise once made stays made.
+struct Promised
+    is_const: bool = false
+    is_pure: bool = false
+    unsequenced: bool = false
+    reproducible: bool = false
+    returns_nonnull: bool = false
+    // Every pointer argument, and those whose parameters these are, counted from 0.
+    nonnull_all: bool = false
+    nonnull: Buf[usize] = buf()
+
+    // Whether argument `k`, a pointer, is promised not to be null.
+    needs(self, k: usize) -> bool = self.nonnull_all || self.nonnull.contains(k)
+
+    // What the declaration calls it where it may not write an object that outlives it, or "".
+    writes_nothing(self) -> string =
+        if self.is_const then "const" elif self.is_pure then "pure" elif self.unsequenced then "unsequenced" else ""
+end Promised
+
+// What an argument of `nonnull` names: a parameter, from 0; one that is no pointer; or none, an error.
+private enum NonnullArg
+    NnParam(index: usize)
+    NnNoPointer
+    NnRefused
+
+// The attributes written after the parameters of the function `d` declares: what appertains to that
+// function's type (§6.7.7.4). Those of a function it returns a pointer to are not among them.
+function_attrs(d: Decl) -> Buf[Attr] = d.kind match
+    DName(_) -> buf()
+    DPointer(_, inner) -> function_attrs(inner)
+    DArray(inner, _, _, _, _) -> function_attrs(inner)
+    DFunc(inner, _, _, _) -> if inner.kind is DName(_) then d.attrs else function_attrs(inner)
+
+// Whether `v` is a null pointer that can be told without running anything: a null pointer constant, or one cast
+// to a pointer type, `(int *)0`.
+private known_null(v: EInfo) -> bool = v.is_null || (!v.lvalue && v.place.is_some() && v.place.unwrap().is_zero())
+
+// Whether the standard attribute `name` is among `attrs`, in either of its spellings.
+private has_standard(attrs: Buf[Attr], name: string) -> bool
+    for a in attrs
+        if a.std_syntax && a.prefix == "" && attr_name(a.name) == name then return true
+
+    false
+
+// Functions of macOS that its headers declare `pure` and whose answer another thread may change between two
+// calls, which GNU says a `pure` function's may not (D2636): a loop that polls one of the first three would ask
+// once. Each looks at memory that others write under the library's own lock or atomically.
+private val WATCHED = ["dispatch_testcancel", "dispatch_source_testcancel", "dispatch_block_testcancel", "dispatch_source_get_data",
+    "dispatch_get_specific", "dispatch_queue_get_specific", "os_log_type_enabled", "os_signpost_enabled"]
+
+impl TypeTables
+    // Whether a value of `t` holds a pointer, in a member or an element of it too.
+    holds_pointer(self, t: CType) -> bool = t.kind match
+        TPtr(_) -> true
+        TArray(of, _, _) -> self.holds_pointer(of)
+        TRecord(id) ->
+            for m in self.records[id].members
+                if self.holds_pointer(m.ty) then return true
+
+            false
+        _ -> false
+
+    // Whether a function of type `t` may be given a pointer: one of its parameters holds one, or it says
+    // nothing of all it is given.
+    takes_pointer(self, t: CType) -> bool = t.kind match
+        TFunc(_, params, variadic, prototype) ->
+            for p in params
+                if self.holds_pointer(p) then return true
+
+            variadic || !prototype
+        _ -> true
+
+    // The effects of the function `s` as its declarations promise them (D2625): every one where they promise
+    // nothing. What a call writes to return a struct, and reads to pass one, is the call's.
+    //
+    // GNU's two promise that it returns; C23's two say only what its result depends on and what it leaves, so
+    // it may still trap or not return. A `const` one given a pointer may read what that points to: GNU says
+    // it does not, programs do it, and it costs a call no more than its place among the writes.
+    promised_effects(self, s: &Sym) -> ir.Effects
+        val p = s.promised
+        val given = self.takes_pointer(s.ty)
+        val looks = ir.EFF_READS | ir.EFF_EXPOSES
+        var e = ir.EFF_ALL
+
+        if p.is_const then e = e & (if given then looks else 0)
+
+        if p.is_pure then e = e & (if WATCHED.contains(s.name) then looks | ir.EFF_SYNC else looks)
+
+        // It may write through a pointer it is given (§6.7.13.8.3), and read an object nothing changes.
+        if p.unsequenced then e = e & (looks | ir.EFF_TRAPS | ir.EFF_CONTROL | (if given then ir.EFF_WRITES else 0))
+
+        // It may keep something of its own between calls (§6.7.13.8.2).
+        if p.reproducible then e = e & ~ir.EFF_SYNC
+
+        e
+    end promised_effects
+
+impl Checker
+    // What `asks`, on the declaration `d` of the function `s` with type `ty`, whose name is at `name`, promises
+    // of it, each misuse told of in clang's words and places.
+    make_promises(*self, s: &Sym, ty: CType, asks: AttrAsks, d: Decl, name: Span)
+        val (ret, params, variadic) = ty.kind match
+            TFunc(r, ps, v, _) if s.kind == SymKind.Function -> (r, ps, v)
+            _ -> return
+        val p = asks.promises
+        var out = s.promised
+        val none = is_void(ret)
+
+        p.const_at match
+            Some(_) ->
+                if none then self.promise_warned(name, "'const' attribute on function returning 'void'; attribute ignored")
+                else out.is_const = true
+            None -> ()
+
+        p.pure_at match
+            Some(_) ->
+                if none then self.promise_warned(name, "'pure' attribute on function returning 'void'; attribute ignored")
+                elif p.const_at.is_some() then self.promise_warned(name, "'const' attribute imposes more restrictions; 'pure' attribute ignored")
+                else out.is_pure = true
+            None -> ()
+
+        p.returns_nonnull_at match
+            Some(at) ->
+                if is_ptr(ret) then out.returns_nonnull = true
+                elif !is_error(ret) then self.promise_warned(at, "'returns_nonnull' attribute only applies to return values that are pointers")
+            None -> ()
+
+        p.malloc_at match
+            Some(at) ->
+                if !is_ptr(ret) && !is_error(ret) then self.promise_warned(at, "'malloc' attribute only applies to return values that are pointers")
+            None -> ()
+
+        var pointers = variadic
+
+        for t in params
+            if is_ptr(decayed(t)) then pointers = true
+
+        for a in p.nonnull
+            var all = out.nonnull.copy()
+            var refused = false
+
+            for k in 0..<a.values.len()
+                self.nonnull_argument(a, k, params, variadic) match
+                    NnParam(x) -> if !all.contains(x) then all.push(x)
+                    NnNoPointer -> ()
+                    NnRefused -> refused = true
+
+            out.nonnull = all
+
+            // One that names nothing it can be said of is told of that too.
+            if !pointers && !refused then
+                self.promise_warned(a.span, "'nonnull' attribute applied to function with no pointer arguments")
+            elif a.values.is_empty() then
+                out.nonnull_all = true
+
+        val own = function_attrs(d)
+
+        if has_standard(own, "unsequenced") then out.unsequenced = true
+
+        if has_standard(own, "reproducible") then out.reproducible = true
+
+        s.promised = out
+    end make_promises
+
+    // What argument `k` of the `nonnull` attribute `a` names, on a function of parameters `params`.
+    private nonnull_argument(*self, a: Attr, k: usize, params: Buf[CType], variadic: bool) -> NonnullArg
+        val e = a.values[k]
+        val n = self.typed_constant(e, "an argument of 'nonnull'", strict = true) match
+            Some((n, _)) -> n
+            None -> return NnRefused
+
+        if n < 1 || (n > i64(params.len()) && !variadic) then
+            self.err(a.span, s"'nonnull' attribute parameter ${k + 1} is out of bounds")
+            return NnRefused
+
+        val x = usize(n - 1)
+
+        if x < params.len() && !is_ptr(decayed(params[x])) then
+            self.promise_warned(a.span, "'nonnull' attribute only applies to pointer arguments")
+            return NnNoPointer
+
+        NnParam(x)
+    end nonnull_argument
+
+    // A misused promise of the unit's own: a header's is not this program's to mend.
+    private promise_warned(*self, at: Span, message: string)
+        if !self.in_header(at) then self.warn(at, message)
+
+    // Clang's warnings for the promises among `h` written on something that is no function.
+    misplaced_promises(*self, h: PromiseAsks)
+        for a in h.nonnull
+            self.promise_warned(a.span, "'nonnull' attribute only applies to functions, methods, and parameters")
+
+        h.returns_nonnull_at match
+            Some(at) -> self.promise_warned(at, "'returns_nonnull' attribute only applies to Objective-C methods and functions")
+            None -> ()
+
+        h.malloc_at match
+            Some(at) -> self.promise_warned(at, "'malloc' attribute only applies to functions")
+            None -> ()
+
+    // The promises among `h` written on a parameter of type `ty`: `nonnull` belongs there, where it says what the
+    // caller owes and nothing cmit uses.
+    parameter_promises(*self, h: PromiseAsks, ty: CType)
+        for a in h.nonnull
+            if !is_ptr(decayed(ty)) && !is_error(ty) then self.promise_warned(a.span, "'nonnull' attribute only applies to pointer arguments")
+
+        self.misplaced_promises(PromiseAsks(returns_nonnull_at = h.returns_nonnull_at, malloc_at = h.malloc_at))
+
+    // Argument `k` of a call of the function `s`, whose value is `v` at `at` and which is passed as a `to`: told of
+    // where it is the null pointer and the function is promised none.
+    null_argument(*self, s: Option[usize], k: usize, to: CType, v: EInfo, at: Span)
+        s match
+            Some(i) ->
+                if is_ptr(decayed(to)) && known_null(v) && self.syms[i].promised.needs(k) then
+                    self.warn(at, "null passed to a callee that requires a non-null argument")
+            None -> ()
+
+    // A `return` of the null pointer `v` at `at` from a function that is promised to return none.
+    null_return(*self, v: EInfo, at: Span)
+        self.func match
+            Some(f) ->
+                if f < self.syms.len() && self.syms[f].promised.returns_nonnull && known_null(v) then
+                    self.warn(at, "null returned from function that requires a non-null return value")
+            None -> ()
+
+    // An assignment at `at` to the object `v` names. One that outlives the call contradicts a function that is
+    // promised to write nothing, where the program can be told of it: clang says nothing here.
+    written_in_promise(*self, v: EInfo, at: Span)
+        val f = self.func match
+            Some(f) if f < self.syms.len() -> self.syms[f]
+            _ -> return
+        val what = f.promised.writes_nothing()
+
+        if what == "" then return
+
+        v.sym match
+            Some(i) ->
+                val o = self.syms[i]
+
+                // A compound literal has no name to tell it by.
+                if o.kind == SymKind.Object && o.is_static && o.name != "" then
+                    self.warn(at, s"function '${f.name}' is declared '${what}', and this changes '${o.name}', which outlives the call")
+            None -> ()
+end Checker
+
+impl Lowerer
+    // The effects a function's declarations promise, on the IR function `f` that is `s` (D2625). `here` says its
+    // body is in the unit: it is then declared with what cmit's own code for it may do as well.
+    promise_effects(*self, f: ir.FuncId, s: &Sym, here: bool)
+        val e = self.tables.promised_effects(s)
+        val g = self.m.func_at(f)
+
+        // Reading a pointer's bytes as a number exposes it, and a body may do that with a copy of its own.
+        g.effects = if here && e != ir.EFF_ALL then e | ir.EFF_EXPOSES else e
+
+    // The function whose body was just lowered makes a pointer of a number somewhere: that reads what is
+    // exposed (`docs/ir.md § Effects`), which no C attribute speaks of.
+    casts_to_pointer(*self)
+        if self.b.f.effects & ir.EFF_SYNC != 0 then return
+
+        for x in self.b.f.insts
+            if x.op is ir.OpPtrFromExposed(_) then self.b.f.effects = self.b.f.effects | ir.EFF_SYNC
+
+    // Assumes that pointer `p` is not null.
+    assume_nonnull(*self, p: ir.ValueId) = self.b.assume(self.b.cmp(ir.CcNe, p, self.b.null_ptr()))

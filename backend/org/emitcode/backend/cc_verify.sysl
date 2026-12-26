@@ -1,0 +1,404 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Module, new_module, TypeId, LayoutId, Layout, Field as LField, LeType, ShStruct, ShArray, PaNone, PaByval, PaSret, F16, BF16,
+    F32, F64, F128, TVec, type_text}
+
+// The checks of a target's calling conventions (`docs/backends.md § Checks on the description itself`,
+// the calling-convention row; D1270–D1279), part of `verify_target`: each convention named once, `c` among
+// them; its pools and rules well formed; what a call keeps and destroys of each bank it states a partition
+// of the bank's allocatable registers; and the convention **total**: every value a rule matches, at every
+// place up to past the last register, as a named argument, a variadic one and a result, is placed.
+
+// The defects of `t`'s conventions, onto `out`.
+check_conventions[F, C: Eq](t: TargetDesc[F, C], out: Buf[string])
+    var has_c = false
+
+    for i in 0..<t.conventions.len()
+        val cc = t.conventions[i]
+        var n = 0
+        var before = 0
+
+        for j in 0..<t.conventions.len()
+            if t.conventions[j].name == cc.name
+                n += 1
+
+                if j < i then before += 1
+
+        if cc.name == "c" then has_c = true
+
+        if cc.name == "" then out.push("a convention has no name")
+        else if n > 1 && before == 0 then out.push(s"convention `${cc.name}` is described ${n} times")
+
+        val start = out.len()
+
+        check_convention(t, cc, out)
+
+        if out.len() == start && n == 1 && cc.name != "" then check_total(t, cc, out)
+
+    if !t.conventions.is_empty() && !has_c then out.push("no convention is named `c`, the platform's C convention")
+
+private power_of_two(n: u32) -> bool = n != 0 && (n & (n - 1)) == 0
+
+// The defects of convention `cc` that need no classifying.
+private check_convention[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], out: Buf[string])
+    val p = s"convention `${cc.name}`"
+
+    if !power_of_two(cc.va_align) then out.push(s"${p}: the variadic area aligns to ${cc.va_align}, which is not a power of two")
+
+    if !power_of_two(cc.stack_align) then out.push(s"${p}: the stack bytes round to ${cc.stack_align}, which is not a power of two")
+
+    if cc.reversed && !cc.variadic.is_empty() then out.push(s"${p}: lays its stack arguments last first, and takes variadic arguments")
+
+    for i in 0..<cc.pools.len()
+        check_pool(t, cc, i, out)
+
+    check_rules(t, cc, cc.args, "the arguments", false, out)
+    check_rules(t, cc, cc.variadic, "the variadic arguments", false, out)
+    check_rules(t, cc, cc.results, "the results", true, out)
+
+    var over: Buf[u32] = buf()
+    var hidden = false
+
+    for r in cc.results
+        r.action match
+            CaInPlace(k) -> if !over.contains(k) then over.push(k)
+            CaHidden(_, _) -> hidden = true
+            _ -> ()
+
+    if over.len() > 1 then out.push(s"${p}: its results are written over arguments ${over[0]} and ${over[1]}")
+
+    if hidden && !over.is_empty() then out.push(s"${p}: its results go both through memory and over an argument")
+
+    for i in 0..<cc.banks.len()
+        check_cc_bank(t, cc, i, out)
+end check_convention
+
+private check_pool[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], i: usize, out: Buf[string])
+    val p = s"convention `${cc.name}`"
+    val pl = cc.pools[i]
+    var n = 0
+    var before = 0
+
+    for j in 0..<cc.pools.len()
+        if cc.pools[j].name == pl.name
+            n += 1
+
+            if j < i then before += 1
+
+    if pl.name == "" then out.push(s"${p}: a pool has no name")
+    else if n > 1 && before == 0 then out.push(s"${p}: pool `${pl.name}` is described ${n} times")
+
+    val q = s"${p}: pool `${pl.name}`"
+
+    if pl.regs.is_empty() then out.push(s"${q} has no registers")
+
+    dups(pl.regs, q, out)
+
+    var found = false
+
+    for c in t.classes
+        if c.class == pl.class
+            found = true
+
+            for r in pl.regs
+                if !c.regs.contains(r) then out.push(s"${q}: register ${r} is not in class '${c.name}'")
+
+    if !found then out.push(s"${q}: its class is not described")
+end check_pool
+
+// The widest member of a homogeneous aggregate `rules` place: a float, 128 bits where a rule places every
+// format, or a vector of 8 or 16 bytes; 0 where they place neither.
+private widest_member(rules: Buf[CcRule]) -> u32
+    var w: u32 = 0
+
+    for r in rules
+        if r.when.kind == CkVec
+            val n: u32 = if r.when.max_bytes >= 16 then 128 else if r.when.max_bytes >= 8 then 64 else 0
+
+            if n > w then w = n
+
+        if r.when.kind == CkFloat
+            if r.when.formats.is_empty() then return 128
+
+            for f in r.when.formats
+                if f > w then w = f
+
+    w
+
+// The bits of `t`'s class `c`, or 0 where it is not described.
+private class_bits[F, C: Eq](t: TargetDesc[F, C], c: C) -> u32
+    for d in t.classes
+        if d.class == c then return d.bits
+
+    0
+
+// Whether register `r` is in a class of `t` holding at least `bits`.
+private held_at[F, C](t: TargetDesc[F, C], r: PReg, bits: u32) -> bool
+    for d in t.classes
+        if d.regs.contains(r) && d.bits >= bits then return true
+
+    false
+
+private check_rules[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], rules: Buf[CcRule], list: string, results: bool, out: Buf[string])
+    for i in 0..<rules.len()
+        val w = rules[i].when
+        val q = s"convention `${cc.name}`, rule ${i} of ${list}"
+
+        if !w.formats.is_empty() && w.kind != CkFloat then out.push(s"${q}: lists float formats, and matches no float")
+
+        for f in w.formats
+            if f != 16 && f != 32 && f != 64 && f != 128 then out.push(s"${q}: f${f} is not a float format")
+
+        if w.min_bytes > w.max_bytes then out.push(s"${q}: matches no size, ${w.min_bytes} to ${w.max_bytes} bytes")
+
+        if w.first > w.last then out.push(s"${q}: matches no place, ${w.first} to ${w.last}")
+
+        if w.hfa != 0 && w.kind != CkStruct then out.push(s"${q}: asks for a homogeneous aggregate, and matches no struct")
+
+        check_action(t, cc, rules, w, rules[i].action, q, results, out)
+end check_rules
+
+private check_action[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], rules: Buf[CcRule], w: CcWhen, a: CcAction, q: string, results: bool,
+        out: Buf[string])
+    a match
+        CaRegs(pool, count, _) ->
+            var cls: Option[C] = None
+
+            for pl in cc.pools
+                if pl.name == pool then cls = Some(pl.class)
+
+            if cls.is_none() then out.push(s"${q}: pool `${pool}` is not described")
+
+            if count == CnMembers
+                if w.hfa == 0 then out.push(s"${q}: counts members, and matches structs that are not homogeneous aggregates")
+
+                val bits = if cls.is_some() then class_bits(t, cls.unwrap()) else 0
+                val wide = widest_member(rules)
+
+                if cls.is_some() && bits < wide then out.push(s"${q}: pool `${pool}` holds ${bits} bits, and a member may have ${wide}")
+        CaStack(round, lo, hi) ->
+            if results then out.push(s"${q}: puts a result on the stack, which only an argument is")
+
+            if !power_of_two(round) then out.push(s"${q}: rounds a slot to ${round} bytes, which is not a power of two")
+
+            if !power_of_two(lo) then out.push(s"${q}: aligns to at least ${lo}, which is not a power of two")
+
+            if hi != NO_ALIGN && !power_of_two(hi) then out.push(s"${q}: aligns to at most ${hi}, which is not a power of two")
+
+            if lo > hi then out.push(s"${q}: aligns to at least ${lo} and at most ${hi}")
+        CaIndirect ->
+            if results then out.push(s"${q}: passes a result by an address, which `hidden` does")
+            else if w.kind != CkStruct then out.push(s"${q}: passes by an address, and matches no struct")
+        CaHidden(reg, back) ->
+            if !results then out.push(s"${q}: places a result, and the rule is an argument's")
+
+            if reg != NOREG && !held_at(t, reg, t.addr_bits) then out.push(s"${q}: the address register ${reg} is in no class of ${t.addr_bits} bits")
+
+            if back != NOREG && !held_at(t, back, t.addr_bits) then out.push(s"${q}: the address comes back in register ${back}, which is in no class of ${t.addr_bits} bits")
+        CaInPlace(k) ->
+            if !results then out.push(s"${q}: places a result, and the rule is an argument's")
+
+            cc.max_args match
+                Some(n) -> if k >= n then out.push(s"${q}: writes over argument ${k}, and the convention takes ${n}")
+                None -> ()
+end check_action
+
+// What convention `cc` states of a bank: the bank described, stated once; its kept registers allocatable
+// and none destroyed too; every allocatable register kept or destroyed; every destroyed one in a class.
+private check_cc_bank[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], i: usize, out: Buf[string])
+    val cb = cc.banks[i]
+    val p = s"convention `${cc.name}`"
+    var before = 0
+
+    for j in 0..<i
+        if cc.banks[j].bank == cb.bank then before += 1
+
+    if before == 1 then out.push(s"${p}: bank '${cb.bank}' is stated twice")
+
+    if before > 0 then return
+
+    var bank: i32 = -1
+
+    for k in 0..<t.banks.len()
+        if t.banks[k].name == cb.bank then bank = i32(k)
+
+    if bank < 0
+        out.push(s"${p}: bank '${cb.bank}' is not described")
+        return
+
+    val b = t.banks[usize(bank)]
+    val q = s"${p}: bank '${cb.bank}'"
+
+    dups(cb.saved, s"${q} (kept)", out)
+    dups(cb.clobbered, s"${q} (destroyed)", out)
+
+    for r in cb.saved
+        if !b.allocatable.contains(r) then out.push(s"${q}: kept register ${r} is not allocatable")
+
+        if cb.clobbered.contains(r) then out.push(s"${q}: register ${r} is both kept and destroyed by a call")
+
+    for r in cb.clobbered
+        var held = false
+
+        for c in t.classes
+            if c.bank == u32(bank) && c.regs.contains(r) then held = true
+
+        if !held then out.push(s"${q}: destroyed register ${r} is in no class")
+
+    for r in b.allocatable
+        if !cb.saved.contains(r) && !cb.clobbered.contains(r) then out.push(s"${q}: allocatable register ${r} is neither kept nor destroyed by a call")
+end check_cc_bank
+
+// -- totality ------------------------------------------------------------------------------------------------
+
+// The values the totality check offers a convention: a layout, or a type.
+private struct Probe
+    ty: TypeId
+    layout: Option[LayoutId]
+    text: string
+
+private struct_layout(m: &Module, name: string, elems: []const TypeId, offs: []const u64, size: u64, align: u32) -> LayoutId
+    var fs: Buf[LField] = buf()
+
+    for i in 0..<elems.len
+        fs.push(LField(LeType(elems[i]), offs[i]))
+
+    m.layout(Layout(name, ShStruct(fs), size, align))
+
+// Integers of 1 to 128 bits, a pointer, every float format, a vector of 16 bytes and one of 8, and structs:
+// empty, of 1, 3, 12, 16, 17, 24 and 32 bytes, homogeneous aggregates of one and four `f32`s, four `f64`s,
+// two vectors of 16 bytes and four of 8, five `f32`s, and a `f64` beside an `i64`.
+private probes(m: &Module) -> Buf[Probe]
+    var out: Buf[Probe] = buf()
+
+    val widths: [6]u32 = [1, 8, 16, 32, 64, 128]
+
+    for bits in widths
+        out.push(Probe(m.int(bits), None, s"`i${bits}`"))
+
+    out.push(Probe(m.ptr(), None, "`ptr`"))
+
+    for f in [F16, BF16, F32, F64, F128]
+        val t = m.float(f)
+
+        out.push(Probe(t, None, s"`${type_text(m, t)}`"))
+
+    val v = m.ty(TVec(4, m.int(32)))
+
+    out.push(Probe(v, None, s"`${type_text(m, v)}`"))
+
+    val w = m.ty(TVec(2, m.int(32)))
+
+    out.push(Probe(w, None, s"`${type_text(m, w)}`"))
+
+    val i8 = m.int(8)
+    val i32 = m.int(32)
+    val i64 = m.int(64)
+    val f32 = m.float(F32)
+    val f64 = m.float(F64)
+    val ls = [
+        struct_layout(m, "empty", [], [], 0, 1),
+        struct_layout(m, "s1", [i8], [0], 1, 1),
+        struct_layout(m, "s3", [i8, i8, i8], [0, 1, 2], 3, 1),
+        struct_layout(m, "s12", [i32, i32, i32], [0, 4, 8], 12, 4),
+        struct_layout(m, "s16", [i64, i64], [0, 8], 16, 8),
+        m.layout(Layout("s17", ShArray(17, LeType(i8)), 17, 1)),
+        struct_layout(m, "s24", [i64, i64, i64], [0, 8, 16], 24, 8),
+        struct_layout(m, "s32", [i8], [0], 32, 32),
+        struct_layout(m, "f1", [f32], [0], 4, 4),
+        struct_layout(m, "f4", [f32, f32, f32, f32], [0, 4, 8, 12], 16, 4),
+        struct_layout(m, "d4", [f64, f64, f64, f64], [0, 8, 16, 24], 32, 8),
+        m.layout(Layout("f5", ShArray(5, LeType(f32)), 20, 4)),
+        struct_layout(m, "fd", [f64, i64], [0, 8], 16, 8),
+        struct_layout(m, "v2", [v, v], [0, 16], 32, 16),
+        struct_layout(m, "w4", [w, w, w, w], [0, 8, 16, 24], 32, 8)]
+
+    for l in ls
+        out.push(Probe(m.ptr(), Some(l), s"`%${m.layout_at(l).name}`"))
+
+    out
+end probes
+
+// Whether a rule of `rules` holds of probe `p` at place `pos`.
+private matched[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], m: &Module, rules: Buf[CcRule], p: Probe, pos: u32) -> bool
+    val c = classifier(t, cc, m)
+    val v = p.layout match
+        Some(l) -> c.struct_val(l)
+        None -> c.scalar_val(p.ty, PaNone)
+
+    for r in rules
+        if c.holds(rules, r.when, v, pos).is_some() then return true
+
+    false
+
+// The places the totality check reaches: one past every register of every pool, and past one more on the
+// stack, or as many as the convention takes.
+private reach[C](cc: CallConv[C]) -> u32
+    var n: u32 = 2
+
+    for pl in cc.pools
+        n += u32(pl.regs.len())
+
+    cc.max_args match
+        Some(k) -> if k < n then k else n
+        None -> n
+
+// `n` copies of probe `p` as arguments.
+private copies(p: Probe, n: u32) -> Buf[CcValue]
+    var vs: Buf[CcValue] = buf()
+
+    for _ in 0..<n
+        vs.push(CcValue(p.ty, p.layout match
+            Some(l) -> PaByval(l)
+            None -> PaNone))
+
+    vs
+
+// Every value a rule of `cc` matches is placed: as each argument up to `reach`, named and variadic, and
+// as a result (beside the arguments a result written over one needs).
+private check_total[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], out: Buf[string])
+    val m = new_module(t.addr_bits)
+    val p = s"convention `${cc.name}`"
+    val n = reach(cc)
+    var over: u32 = 0
+
+    for r in cc.results
+        r.action match
+            CaInPlace(k) -> if k + 1 > over then over = k + 1
+            _ -> ()
+
+    for pr in probes(m)
+        if pr.layout.is_none() || unplaced_why(cc.args, m, pr.layout.unwrap(), "") == ""
+            for k in 0..<n
+                if matched(t, cc, m, cc.args, pr, k)
+                    classify_values(t, cc.name, m, copies(pr, k + 1).view(), usize(k + 1), []) match
+                        Err(e) ->
+                            out.push(s"${p}: ${pr.text} as argument ${k} is placed nowhere: ${e}")
+                            break
+                        Ok(_) -> ()
+
+            if !cc.variadic.is_empty()
+                for k in 0..<n
+                    if matched(t, cc, m, cc.variadic, pr, k)
+                        classify_values(t, cc.name, m, copies(pr, k + 1).view(), 0, []) match
+                            Err(e) ->
+                                out.push(s"${p}: ${pr.text} as variadic argument ${k} is placed nowhere: ${e}")
+                                break
+                            Ok(_) -> ()
+
+        if matched(t, cc, m, cc.results, pr, 0)
+            pr.layout match
+                Some(l) ->
+                    if unplaced_why(cc.results, m, l, "") == ""
+                        classify_values(t, cc.name, m, [CcValue(m.ptr(), PaSret(l))], 1, []) match
+                            Err(e) -> out.push(s"${p}: ${pr.text} as a result is placed nowhere: ${e}")
+                            Ok(_) -> ()
+                None ->
+                    val args = copies(pr, over)
+
+                    if over == 0 || classify_values(t, cc.name, m, args.view(), usize(over), []).is_ok()
+                        classify_values(t, cc.name, m, args.view(), usize(over), [pr.ty]) match
+                            Err(e) -> out.push(s"${p}: ${pr.text} as a result is placed nowhere: ${e}")
+                            Ok(_) -> ()
+end check_total

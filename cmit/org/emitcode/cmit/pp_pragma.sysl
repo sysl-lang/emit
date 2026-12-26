@@ -1,0 +1,490 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.to_u64
+import sysl.text.Text
+import sh.sysl.parsing.{Span, error, warning}
+
+// The pragmas of clang's that change what a program means (D2490–D2494). Each is done as clang does it
+// or refused; one that only guides an optimiser or a diagnostic is dropped, with nothing said, as is one
+// clang does not know.
+//
+// **The words after a pragma's name are macro-expanded** before they are read, as clang expands them. A
+// malformed layout pragma is warned of in clang's words, at the word that is wrong, and changes nothing.
+
+// What the alignment pragmas last left.
+struct PackState
+    // The largest alignment a member may have, 0 for no cap.
+    cap: u64 = 0
+    // Whether nothing but the platform's own layout is asked for, which `#pragma align=reset` with
+    // nothing saved has nothing to do about.
+    native: bool = true
+
+// What one `push` saved, and the label it gave, `""` for none.
+struct PackSlot
+    label: string
+    state: PackState
+
+// A name `#pragma weak` gave, and where; and the one it is made another name of, "" for none (D2524).
+struct WeakName
+    name: string
+    span: Span
+    target: string = ""
+
+// What each change of the member alignment cap becomes for the parser, followed by the cap in decimal,
+// none for no cap, and `)` (D768): `#pragma pack(4)`, which is also what `-E` writes, whichever pragma
+// asked for it.
+val PACK_MARK = "#pragma pack("
+
+// What `#pragma ms_struct` becomes for the parser, followed by `on` or `off`.
+val MS_STRUCT_MARK = "#pragma ms_struct "
+
+// What `-E` writes for a `#pragma weak`, before its name. The parser drops it: the names are
+// `Preprocessed.weak_names`.
+val WEAK_MARK = "#pragma weak "
+
+impl Pp
+    private caution(*self, at: Span, message: string)
+        self.report.add(warning(at, message))
+
+    // The words of the pragma `line` from the `from`th on, macro-expanded.
+    private pragma_words(*self, line: Buf[Token], from: usize) -> Buf[Token]
+        var rest: Buf[Token] = buf()
+
+        for k in from..<line.len()
+            rest.push(line[k])
+
+        self.expand(rest)
+
+    // The cap in force made `next`, and the token that tells the parser.
+    private set_pack(*self, next: PackState, at: Span) -> Option[Token]
+        self.pack = next
+        Some(Token(Kind.Ident, s"${PACK_MARK}${if next.cap == 0 then "" else s"${next.cap}"})", at, true, false, ""))
+
+    // `#pragma pack` (D768, D2492): `pack(n)` caps each later record's members' alignments at `n`, one of
+    // 1, 2, 4, 8 and 16; `pack()` and `pack(0)` lift the cap; `pack(push)` saves the cap, under a label
+    // where one follows, before setting one, and `pack(pop)` takes the last saved back, or everything
+    // from the label on, before setting one; `pack(show)` tells the cap as a warning.
+    pack_pragma(*self, line: Buf[Token], after: Span) -> Option[Token]
+        val at = line[1].span
+        val w = self.pragma_words(line, 2)
+        val place = (k: usize) -> if k < w.len() then w[k].span else after
+        val comma = (k: usize) -> k < w.len() && w[k].is_punct(",")
+        val number = (k: usize) -> k < w.len() && w[k].kind == Kind.Number
+        val word = (k: usize) -> k < w.len() && w[k].kind == Kind.Ident
+
+        if w.is_empty() || !w[0].is_punct("(") then
+            self.caution(place(0), "missing '(' after '#pragma pack' - ignoring")
+            return None
+
+        var k: usize = 1
+        var value: Option[Token] = None
+        var label = ""
+        val action = if word(1) then w[1].text else ""
+
+        if number(1) then
+            value = Some(w[1])
+            k = 2
+        elif action == "show" then
+            k = 2
+        elif action == "push" || action == "pop" then
+            k = 2
+
+            if comma(2) then
+                if number(3) then
+                    value = Some(w[3])
+                    k = 4
+                elif word(3) then
+                    label = w[3].text
+                    k = 4
+
+                    if comma(4) then
+                        if !number(5) then
+                            self.caution(place(5), "expected integer or identifier in '#pragma pack' - ignored")
+                            return None
+
+                        value = Some(w[5])
+                        k = 6
+                else
+                    self.caution(place(3), "expected integer or identifier in '#pragma pack' - ignored")
+                    return None
+        elif action != "" then
+            self.caution(w[1].span, "unknown action for '#pragma pack' - ignored")
+            return None
+
+        if k >= w.len() || !w[k].is_punct(")") then
+            self.caution(place(k), "missing ')' after '#pragma pack' - ignoring")
+            return None
+
+        if k + 1 < w.len() then
+            self.caution(w[k + 1].span, "extra tokens at end of '#pragma pack' - ignored")
+            return None
+
+        val cap: Option[u64] = value match
+            None -> None
+            Some(v) ->
+                val n = parse_int(v.text, self.target.std) match
+                    Ok(x) -> if x.imaginary then None else to_u64(x.value)
+                    Err(_) -> None
+
+                n match
+                    Some(0) | Some(1) | Some(2) | Some(4) | Some(8) | Some(16) -> n
+                    _ ->
+                        self.caution(at, "expected #pragma pack parameter to be '1', '2', '4', '8', or '16'")
+                        return None
+
+        if action == "show" then
+            // Clang tells the platform's own rule as 8.
+            self.caution(at, s"value of #pragma pack(show) == ${if self.pack.cap == 0 then u64(8) else self.pack.cap}")
+            return None
+
+        // `pack()` alone.
+        if action == "" && cap.is_none() then return self.set_pack(PackState(), at)
+
+        var next = self.pack
+
+        if action == "push" then
+            self.pack_stack.push(PackSlot(label, self.pack))
+        elif action == "pop" then
+            if label != "" && cap.is_some() then self.caution(at, "specifying both a name and alignment to 'pop' is undefined")
+
+            if self.pack_stack.is_empty() then
+                self.caution(at, "#pragma pack(pop, ...) failed: stack empty")
+                if cap.is_none() then return None
+            elif label == "" then
+                next = self.pack_stack.pop().unwrap().state
+            else
+                next = self.pop_label(label)
+
+        cap match
+            Some(n) -> next = PackState(n, false)
+            None -> ()
+
+        self.set_pack(next, at)
+    end pack_pragma
+
+    // What the last `push` of `label` saved, it and every later one taken off; where there is none
+    // nothing is, and the answer is what is in force, clang saying nothing of it.
+    private pop_label(*self, label: string) -> PackState
+        var k = self.pack_stack.len()
+
+        while k > 0
+            k -= 1
+
+            if self.pack_stack[k].label == label then
+                val state = self.pack_stack[k].state
+
+                while self.pack_stack.len() > k
+                    self.pack_stack.pop()
+
+                return state
+
+        self.pack
+    end pop_label
+
+    // `#pragma options align=…` and `#pragma align=…` (D2492): each saves what is in force where
+    // `pack(push)` does and sets a rule, `natural`, `native` and `power` the platform's own and `packed`
+    // a cap of 1, but `reset`, which takes the last saved back. `mac68k` is a rule arm64 does not have.
+    align_pragma(*self, line: Buf[Token], after: Span) -> Option[Token]
+        val at = line[1].span
+        val options = line[1].text == "options"
+        val short = line[1].text
+        val shown = if options then "options align" else "align"
+        val w = self.pragma_words(line, 2)
+        val place = (k: usize) -> if k < w.len() then w[k].span else after
+        var k: usize = 0
+
+        if options then
+            if w.is_empty() || !w[0].is_ident("align") then
+                self.caution(place(0), "expected 'align' following '#pragma options' - ignored")
+                return None
+
+            k = 1
+
+        if k >= w.len() || !w[k].is_punct("=") then
+            self.caution(place(k), s"expected '=' following '#pragma ${shown}' - ignored")
+            return None
+
+        k += 1
+
+        if k >= w.len() || w[k].kind != Kind.Ident then
+            self.caution(place(k), s"expected identifier in '#pragma ${short}' - ignored")
+            return None
+
+        val rule = w[k].text
+
+        if rule != "natural" && rule != "native" && rule != "power" && rule != "packed" && rule != "mac68k" && rule != "reset" then
+            self.caution(w[k].span, s"invalid alignment option in '#pragma ${shown}' - ignored")
+            return None
+
+        if k + 1 < w.len() then
+            self.caution(w[k + 1].span, s"extra tokens at end of '#pragma ${short}' - ignored")
+            return None
+
+        if rule == "mac68k" then
+            self.fail(at, "mac68k alignment pragma is not supported on this target")
+            return None
+
+        if rule == "reset" then
+            if !self.pack_stack.is_empty() then return self.set_pack(self.pack_stack.pop().unwrap().state, at)
+
+            if self.pack.native then
+                self.caution(at, "#pragma options align=reset failed: stack empty")
+                return None
+
+            return self.set_pack(PackState(), at)
+
+        self.pack_stack.push(PackSlot("", self.pack))
+        self.set_pack(if rule == "packed" then PackState(1, false) else PackState(0, rule != "natural"), at)
+    end align_pragma
+
+    // `#pragma ms_struct on`, after which each record defined is laid out as `ms_struct` asks, and `off`
+    // or `reset`, after which none is (D2490).
+    ms_struct_pragma(*self, line: Buf[Token], after: Span) -> Option[Token]
+        val w = self.pragma_words(line, 2)
+
+        if w.is_empty() || !(w[0].is_ident("on") || w[0].is_ident("off") || w[0].is_ident("reset")) then
+            self.caution(if w.is_empty() then after else w[0].span, "incorrect use of '#pragma ms_struct on|off' - ignored")
+            return None
+
+        if w.len() > 1 then
+            self.caution(w[1].span, "extra tokens at end of '#pragma ms_struct' - ignored")
+            return None
+
+        Some(Token(Kind.Ident, s"${MS_STRUCT_MARK}${if w[0].text == "on" then "on" else "off"}", line[1].span, true, false, ""))
+    end ms_struct_pragma
+
+    // `#pragma weak name`, which makes the symbol `name` weak wherever in the unit it is declared
+    // (D2493). The second form, `#pragma weak name = other`, makes it a weak alias of `other` (D2524).
+    weak_pragma(*self, line: Buf[Token], after: Span) -> Option[Token]
+        val w = self.pragma_words(line, 2)
+        val place = (k: usize) -> if k < w.len() then w[k].span else after
+        val word = (k: usize) -> k < w.len() && w[k].kind == Kind.Ident
+
+        if !word(0) then
+            self.caution(place(0), "expected identifier in '#pragma weak' - ignored")
+            return None
+
+        val alias = w.len() > 1 && w[1].is_punct("=")
+
+        if alias && !word(2) then
+            self.caution(place(2), "expected identifier in '#pragma weak' - ignored")
+            return None
+
+        val last: usize = if alias then 3 else 1
+
+        if w.len() > last then
+            self.caution(w[last].span, "extra tokens at end of '#pragma weak' - ignored")
+            return None
+
+        val target = if alias then w[2].text else ""
+
+        self.weak_names.push(WeakName(w[0].text, w[0].span, target))
+        Some(Token(Kind.Ident, s"${WEAK_MARK}${w[0].text}${if alias then " = " + target else ""}", line[1].span, true, false, ""))
+    end weak_pragma
+
+    // The other pragmas that ask for more than a hint. `GCC` and `clang` open a family of them, named by
+    // the word after.
+    vendor_pragma(*self, line: Buf[Token], after: Span)
+        val family = line[1].text
+        val spaced = family == "GCC" || family == "clang"
+        val first: usize = if spaced then 2 else 1
+
+        if first >= line.len() || line[first].kind != Kind.Ident then return
+
+        val name = line[first].text
+        val at = line[first].span
+
+        if name == "message" && !spaced then
+            self.message_pragma("message", at, self.pragma_words(line, 2), after)
+        elif family == "GCC" && (name == "warning" || name == "error") then
+            self.message_pragma(name, at, self.pragma_words(line, 3), after)
+        elif name == "redefine_extname" && !spaced then
+            self.extname_pragma(at, self.pragma_words(line, 2), after)
+        elif name == "float_control" && !spaced then
+            self.float_control_pragma(at, self.pragma_words(line, 2))
+        elif family == "clang" then
+            name match
+                "attribute" -> self.attribute_pragma(at, self.pragma_words(line, 3))
+                "section" -> self.section_pragma(at, self.pragma_words(line, 3), after)
+                "fp" -> self.fp_pragma(at, self.pragma_words(line, 3), after)
+                "module" ->
+                    if line.len() > 3 && (line[3].is_ident("import") || line[3].is_ident("begin") || line[3].is_ident("build") || line[3].is_ident("load")) then
+                        self.fail(at, "'#pragma clang module' is not supported: cmit has no modules")
+                _ -> ()
+    end vendor_pragma
+
+    // `#pragma message`, `#pragma GCC warning` and `#pragma GCC error`, whose string literals, in
+    // parentheses or not, are a diagnostic.
+    private message_pragma(*self, kind: string, at: Span, w: Buf[Token], after: Span)
+        val malformed = s"pragma ${kind} requires parenthesized string"
+        val paren = !w.is_empty() && w[0].is_punct("(")
+        val from: usize = if paren then 1 else 0
+
+        if w.is_empty() || (!paren && w[0].kind != Kind.Str) then
+            self.fail(at, malformed)
+            return
+
+        var k = from
+        var strings: Buf[Token] = buf()
+
+        while k < w.len() && w[k].kind == Kind.Str
+            strings.push(w[k])
+            k += 1
+
+        if strings.is_empty() then
+            self.fail(if k < w.len() then w[k].span else after, s"expected string literal in pragma ${kind}")
+            return
+
+        if paren then
+            if k >= w.len() || !w[k].is_punct(")") then
+                self.fail(if k < w.len() then w[k].span else after, malformed)
+                return
+
+            k += 1
+
+        if k < w.len() then
+            self.fail(w[k].span, malformed)
+            return
+
+        message_text(strings) match
+            Some(text) -> if kind == "error" then self.fail(at, text) else self.caution(at, text)
+            None -> self.fail(strings[0].span, s"expected string literal in pragma ${kind}")
+    end message_pragma
+
+    // `#pragma redefine_extname old new`, Solaris's way to give a function another symbol.
+    private extname_pragma(*self, at: Span, w: Buf[Token], after: Span)
+        for k in usize(0)..<usize(2)
+            if k >= w.len() || w[k].kind != Kind.Ident then
+                self.caution(if k < w.len() then w[k].span else after, "expected identifier in '#pragma redefine_extname' - ignored")
+                return
+
+        if w.len() > 2 then
+            self.caution(w[2].span, "extra tokens at end of '#pragma redefine_extname' - ignored")
+            return
+
+        self.fail(at, s"'#pragma redefine_extname' is not supported: give '${w[0].text}' an assembler label")
+    end extname_pragma
+
+    // `#pragma float_control` (MSVC's): `precise` on or off lets an implementation do what cmit never
+    // does, and `except` on asks that floating exceptions be exact, which `FENV_ACCESS` says in C.
+    private float_control_pragma(*self, at: Span, w: Buf[Token])
+        val is = (k: usize, text: string) -> k < w.len() && (w[k].is_punct(text) || w[k].is_ident(text))
+        val alone = w.len() == 3 && is(0, "(") && (is(1, "push") || is(1, "pop")) && is(2, ")")
+        val switched = is(0, "(") && (is(1, "precise") || is(1, "except")) && is(2, ",") && (is(3, "on") || is(3, "off"))
+        val closed = (w.len() == 5 && is(4, ")")) || (w.len() == 7 && is(4, ",") && is(5, "push") && is(6, ")"))
+
+        if !alone && !(switched && closed) then
+            self.fail(at, "pragma float_control is malformed; use 'float_control({push|pop})' or 'float_control({precise|except}, {on|off} [,push])'")
+        elif switched && is(1, "except") && is(3, "on") then
+            self.fail(at, "'#pragma float_control(except, on)' is not supported: use '#pragma STDC FENV_ACCESS ON'")
+    end float_control_pragma
+
+    // `#pragma clang attribute push (attributes, apply_to = …)` puts attributes on every declaration of
+    // a kind until its `pop`. One cmit ignores wherever it stands is ignored here (the SDK pushes
+    // `availability`), one it does not know is warned of, and one that would change something is refused.
+    private attribute_pragma(*self, at: Span, w: Buf[Token])
+        var depth = 0
+        var k: usize = 0
+
+        while k < w.len()
+            val t = w[k]
+
+            if t.is_punct("(") || t.is_punct("[") then depth += 1
+
+            if t.is_punct(")") || t.is_punct("]") then depth -= 1
+
+            // What the attributes are put on follows them.
+            if depth == 1 && t.is_ident("apply_to") then return
+
+            // An attribute's name follows the inner `((` or `[[`, or a comma, three deep: inside the
+            // push's own parenthesis. A name before `::` is its prefix, `::` being two tokens before C23.
+            val opens = k > 0 && (w[k - 1].is_punct("(") || w[k - 1].is_punct("[") || w[k - 1].is_punct(",") || w[k - 1].is_punct("::") ||
+                w[k - 1].is_punct(":"))
+            val prefix = k + 1 < w.len() && (w[k + 1].is_punct("::") || w[k + 1].is_punct(":"))
+
+            if depth == 3 && opens && t.kind == Kind.Ident && !prefix
+                val shown = attr_name(t.text)
+
+                attr_use(t.text) match
+                    Ignored -> ()
+                    Unknown -> self.caution(t.span, s"unknown attribute '${shown}' ignored")
+                    Refused(why) -> self.fail(t.span, s"the '${shown}' attribute is not supported: ${why}")
+                    Honoured -> self.fail(t.span, s"'#pragma clang attribute' with the '${shown}' attribute is not supported: write it on each declaration")
+
+            k += 1
+    end attribute_pragma
+
+    // `#pragma clang section bss="…" data="…"`, which places what follows; an empty name ends that, and
+    // asks for nothing.
+    private section_pragma(*self, at: Span, w: Buf[Token], after: Span)
+        var k: usize = 0
+        var places = false
+
+        while k < w.len()
+            if !(w[k].is_ident("bss") || w[k].is_ident("data") || w[k].is_ident("rodata") || w[k].is_ident("text") || w[k].is_ident("relro")) then
+                self.fail(w[k].span, "expected one of [bss|data|rodata|text|relro] section kind in '#pragma clang section'")
+                return
+
+            if k + 1 >= w.len() || !w[k + 1].is_punct("=") then
+                self.fail(if k + 1 < w.len() then w[k + 1].span else after, "expected '=' following '#pragma clang section'")
+                return
+
+            if k + 2 >= w.len() || w[k + 2].kind != Kind.Str then
+                self.fail(if k + 2 < w.len() then w[k + 2].span else after, "expected string literal in '#pragma clang section'")
+                return
+
+            if w[k + 2].text != "\"\"" then places = true
+
+            k += 3
+
+        if places then self.fail(at, "'#pragma clang section' is not supported: give each object a 'section' attribute")
+    end section_pragma
+
+    // `#pragma clang fp option(value)…`: `contract`, `reassociate` and `reciprocal` permit what cmit does
+    // not do, and are nothing to it. `exceptions` and `eval_method` may ask for another meaning, which is
+    // refused.
+    private fp_pragma(*self, at: Span, w: Buf[Token], after: Span)
+        val options = "expected 'contract', 'reassociate', 'reciprocal', or 'exceptions'"
+        val place = (k: usize) -> if k < w.len() then w[k].span else after
+        var k: usize = 0
+
+        if w.is_empty() then
+            self.fail(after, s"missing option; ${options}")
+            return
+
+        while k < w.len()
+            val name = w[k].text
+            val allowed = name match
+                "contract" -> "'fast' or 'on' or 'off'"
+                "reassociate" | "reciprocal" -> "'on' or 'off'"
+                "exceptions" -> "'ignore', 'maytrap' or 'strict'"
+                "eval_method" -> "'source', 'double' or 'extended'"
+                _ -> ""
+
+            if allowed == "" then
+                self.fail(w[k].span, s"invalid option '${name}'; ${options}")
+                return
+
+            if k + 1 >= w.len() || !w[k + 1].is_punct("(") then
+                self.fail(place(k + 1), "expected '('")
+                return
+
+            val value = if k + 2 < w.len() then w[k + 2].text else ""
+
+            if value == "" || !allowed.contains(s"'${value}'") then
+                self.fail(place(k + 2), s"unexpected argument '${value}' to '#pragma clang fp ${name}'; expected ${allowed}")
+                return
+
+            if k + 3 >= w.len() || !w[k + 3].is_punct(")") then
+                self.fail(place(k + 3), "expected ')'")
+                return
+
+            if name == "exceptions" && value != "ignore" then
+                self.fail(w[k].span, s"'#pragma clang fp exceptions(${value})' is not supported: use '#pragma STDC FENV_ACCESS ON'")
+            elif name == "eval_method" && value != "source" then
+                self.fail(w[k].span, s"'#pragma clang fp eval_method(${value})' is not supported: cmit evaluates each operation in its own type")
+
+            k += 4
+    end fp_pragma
+end Pp

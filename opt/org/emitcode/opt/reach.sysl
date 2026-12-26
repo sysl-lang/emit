@@ -1,0 +1,207 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+import org.emitcode.interp.{IVal, same}
+
+// Thread-local addresses in the back session (`docs/optimizer.md § Two placements of one engine`,
+// D2285–D2290). `@x` of a thread-local is a constant of the IR, and on some targets reaching it is a
+// computation: a call through a descriptor on Darwin. For such a target the session gives each
+// thread-local address its function names a **reach node**, written `ptr.add @x, i64 0`, and an address at
+// an offset the sum of that node and the offset. The graph itself still holds the constant, so every rule,
+// fact and alias judgment reads the address it always read; extraction resolves the constant to the node,
+// and the node is placed as any other is: once, where it dominates its uses, at the latest such point in
+// the fewest loops.
+//
+// **Why one node is enough.** A function runs on one thread from entry to return, and what it calls runs
+// on that thread too, so the address is one value for the whole activation, across calls as well (D612).
+// What would break that is an activation resumed on another thread after a suspension: a coroutine or a
+// fiber that migrates. EMIT's IR has no suspension point, and starting a thread runs another activation,
+// which reaches its own copy.
+
+// A reach node: the address of the thread-local constant `a` names, computed. It has no operands.
+val K_REACH: u8 = 5
+
+// The thread-local and the offset constant `c` of `m` is the address of, or `None`.
+thread_address(m: &Module, c: ConstId) -> Option[(GlobalId, i64)] = m.const_at(c) match
+    CAddr(_, SymGlobal(g), off) -> if m.globals[g.ix()].thread_local then Some((g, off)) else None
+    _ -> None
+
+// Address `c` of `m` as the graph's text shows it: `@x`.
+shown_address(m: &Module, c: ConstId) -> string = thread_address(m, c) match
+    Some((g, _)) -> s"@${m.globals[g.ix()].name}"
+    None -> "?"
+
+// The constant `c` of `m`, an address, at offset 0.
+private at_start(m: &Module, c: ConstId) -> ConstId = m.const_at(c) match
+    CAddr(t, sym, _) -> m.constant(CAddr(t, sym, 0))
+    _ -> c
+
+// Gives each thread-local address of `s`'s graph the node that computes it, where the target computes
+// one: a reach node for the variable itself, and for an offset into it that node plus the offset.
+reach_nodes(s: *Session)
+    if s.thread_local_cost() == 0 then return
+
+    for v in 0..<s.vals.len()
+        val x = s.vals[v]
+
+        if x.kind == K_CONST then thread_address(s.m, ConstId(x.a)) match
+            Some((_, off)) ->
+                val base = s.constant(at_start(s.m, ConstId(x.a)))
+
+                if s.reached.get(base).is_none() then s.reached.put(base, s.push(GVal(K_REACH, x.ty, OpNot, s.vals[usize(base)].a, NONE, NONE, 0, NOWHERE)))
+
+                if off != 0
+                    val by = s.const_int(s.m.int(s.m.ptr_bits), off)
+
+                    s.reached.put(u32(v), s.push(GVal(K_NODE, x.ty, OpPtrAdd(false), base, by, NONE, 2, NOWHERE)))
+            None -> ()
+end reach_nodes
+
+// What graph value `r`, which stands for a thread-local address, costs, free where the last round needed
+// it: the target's forms for a reach and one form for an offset, weighed as every price is (D2366) where
+// there are machine rules, and one a node where there are none. It runs once an activation at most, so no
+// loop weighs it. The offset's own machine nodes are not asked: extraction meets the constant before
+// them, and their operands are not resolved yet.
+reach_price(s: *Session, r: u32, needed: Buf[bool]) -> u64
+    val x = s.vals[usize(r)]
+
+    if x.kind == K_NODE
+        val sum = if needed[usize(r)] then 0 else if s.mtable.is_some() then weighed(s.mtable.unwrap().unit, 1) else 1
+
+        return sum + reach_price(s, s.reached.get(x.a).unwrap(), needed)
+
+    if needed[usize(r)] then 0 else if s.mtable.is_some() then weighed(Price(s.thread_local_cost(), 0), 1) else 1
+
+// Reach node `r` written where `s` is writing: `ptr.add @x, i64 0`.
+reach_emit(s: *Session, r: u32) -> ValueId
+    val x = s.vals[usize(r)]
+    val t = s.m.int(s.m.ptr_bits)
+
+    s.g.inst_at(s.g.inst(s.at, OpPtrAdd(false), [s.g.constant(ConstId(x.a), x.ty), s.g.constant(s.m.const_int(t, 0), t)], [x.ty], [], 0, "", s.wloc[usize(r)])).result(0)
+
+// Whether value `r` of `s` computes thread-local address `v`: a reach node of the variable, or the
+// variable's own address, which a reach node gives, plus the offset.
+private reaches(s: *Session, v: u32, r: u32) -> bool
+    val c = s.vals[usize(v)]
+    val x = s.vals[usize(r)]
+
+    if c.kind != K_CONST || x.ty != c.ty then return false
+
+    thread_address(s.m, ConstId(c.a)) match
+        Some((_, off)) ->
+            val start = at_start(s.m, ConstId(c.a))
+
+            if off == 0 then return x.kind == K_REACH && ConstId(x.a) == start
+
+            if x.kind != K_NODE || x.op != OpPtrAdd(false) || s.vals[usize(x.a)].kind != K_CONST || ConstId(s.vals[usize(x.a)].a) != start then return false
+
+            s.reached.get(x.a).is_some() && s.vals[usize(x.b)].kind == K_CONST && ConstId(s.vals[usize(x.b)].a) == s.m.const_int(s.m.int(s.m.ptr_bits), off)
+        None -> false
+end reaches
+
+// Why a node standing for a thread-local address of `s` is not that address computed, or "" (D2288).
+reach_audit(s: *Session) -> string
+    for v in 0..<u32(s.vals.len())
+        s.reached.get(v) match
+            Some(r) -> if !reaches(s, v, r) then return s"g${r} does not compute the thread-local address g${v}"
+            None -> ()
+
+    ""
+
+// Why a node standing for a thread-local address gives another number than the address on sample `k`,
+// whose values `known` and `got` hold, or "" (D2288).
+reach_sampled(s: *Session, k: u32, known: Buf[bool], got: Buf[IVal]) -> string
+    for v in 0..<known.len()
+        s.reached.get(u32(v)) match
+            Some(r) ->
+                val i = usize(r)
+
+                if !known[i] || got[i].poison || !same(got[i].w, got[v].w) then return s"g${r} is not the thread-local address g${v} on sample ${k}"
+            None -> ()
+
+    ""
+
+// `f`, a function of `m` no session takes (it has a cycle that is no natural loop, D282), written again
+// with each thread-local address a path reaches computed once, at its entry (D2289); `None` where it names
+// none. "Out of a loop" has no meaning in such a cycle, and the entry is outside every one.
+reach_at_entry(m: &Module, f: &Function, flow: Flow, dom: DomTree) -> Option[&Function]
+    var named: Buf[ValueId] = buf()
+    var stands: Buf[u32] = buf_filled(f.values.len(), NONE)
+
+    for n in dom.order
+        val node = flow.nodes[usize(n)]
+        val is = f.block_at(node.block).insts
+
+        for k in usize(node.first)..usize(node.last)
+            for v in f.args(is[k])
+                note_address(m, f, v, stands, named)
+
+            for j in 0..<f.inst_at(is[k]).succ_len
+                for v in f.succ_args(f.succ(is[k], j))
+                    note_address(m, f, v, stands, named)
+
+    if named.is_empty() then return None
+
+    val g = new_function(f.name, f.sig, f.linkage, [])
+
+    g.inherit(f)
+    g.values = f.values.copy()
+    g.blocks = f.blocks.copy()
+    g.insts = f.insts.copy()
+    g.regions = f.regions.copy()
+    g.slots = f.slots.copy()
+    g.operands = f.operands.copy()
+    g.succs = f.succs.copy()
+
+    for v in 0..<f.values.len()
+        f.values[v].def match
+            DConst(c) -> g.const_values.put(c, ValueId(u32(v)))
+            _ -> ()
+
+    // The new operations are made in the entry, then what the entry held is put after them.
+    val e = f.entry().ix()
+    var entry = g.blocks[e]
+
+    entry.insts = buf()
+    g.blocks[e] = entry
+
+    val t = m.int(m.ptr_bits)
+    var starts: Map[ConstId, ValueId] = map()
+
+    for v in named
+        val c = f.value_at(v).def match
+            DConst(c) -> c
+            _ -> panic(s"@${f.name}: a thread-local's address is a constant")
+        val (_, off) = thread_address(m, c).unwrap()
+        val start = at_start(m, c)
+        val ty = f.type_of(v)
+
+        if starts.get(start).is_none()
+            starts.put(start, g.inst_at(g.inst(f.entry(), OpPtrAdd(false), [g.constant(start, ty), g.constant(m.const_int(t, 0), t)], [ty], [], 0, "", NOWHERE)).result(0))
+
+        val base = starts.get(start).unwrap()
+
+        stands[v.ix()] = u32(if off == 0 then base
+            else g.inst_at(g.inst(f.entry(), OpPtrAdd(false), [base, g.constant(m.const_int(t, off), t)], [ty], [], 0, "", NOWHERE)).result(0))
+
+    g.blocks[e].insts.extend(f.blocks[e].insts.view())
+
+    for k in 0..<f.operands.len()
+        val s = stands[f.operands[k].ix()]
+
+        if s != NONE then g.operands[k] = ValueId(s)
+
+    Some(g)
+end reach_at_entry
+
+// Lists value `v` of `f` in `named` where it is a thread-local's address met for the first time, which
+// `stands` marks.
+private note_address(m: &Module, f: &Function, v: ValueId, stands: Buf[u32], named: Buf[ValueId])
+    f.value_at(v).def match
+        DConst(c) ->
+            if stands[v.ix()] == NONE && thread_address(m, c).is_some()
+                stands[v.ix()] = 0
+                named.push(v)
+        _ -> ()

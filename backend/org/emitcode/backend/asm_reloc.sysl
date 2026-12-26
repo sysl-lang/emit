@@ -1,0 +1,174 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.obj.{FmAbs, FmPcRel, TargetDesc as LinkDesc}
+
+// Which relocation kind of a format writes an operand an encoding holds (D161, D1494), derived rather than
+// listed. An address `x` reaches an instruction's bits through the operand's part of it (a symbol role's
+// `shift` and `bits`), the field's bias and scale, and the pattern's letters; a relocation kind of the
+// format's link description reaches the bits of the bytes it patches through its scale and its fields.
+// Where the two send every bit of `x` to the same bit of the instruction, the kind writes the operand, and
+// it is the first such kind, at the first byte it fits. The addend absorbs the field's bias and, for a
+// PC-relative kind, how far into the instruction the patched bytes start. An encoding no kind fits is
+// local: a reference through it is resolved in the function or not at all.
+
+// A kind that writes an operand: its number in the link description, the byte of the instruction its
+// bytes start at, and what is added to the reference's addend.
+struct RelocFit derives Eq
+    kind: u16
+    at: u32
+    delta: i64
+
+// log₂ of `v`, or -1 where `v` is no power of two.
+private log2_of(v: i64) -> i64
+    if v <= 0 || (v & (v - 1)) != 0 then return -1
+
+    var n: i64 = 0
+
+    while (i64(1) << n) < v
+        n += 1
+
+    n
+
+// The pairs `(value bit << 32) | instruction bit` an encoding writes of operand `oi` of `d`, the operand
+// holding the bits of `x` from `shift` up (`bits` of them, or all where it is 0); with the bias the fields
+// take off and the scale they divide by (log₂); `None` where a field complements its part, scales by no
+// power of two, or the parts disagree on bias or scale, or a part of `x` is biased.
+private operand_pairs[C](d: Desc[C], e: Encoding, oi: usize, shift: u32, bits: u32) -> Option[(Buf[u64], i64, i64)]
+    val name = d.operands[oi].name
+    var pairs: Buf[u64] = buf()
+    var bias: Option[i64] = None
+    var scale: Option[i64] = None
+    val n = e.pattern.bytes.len
+
+    for b in e.binds
+        val p = field_part(b.src) match
+            Some(p) -> p
+            None -> continue
+
+        if p.name != name then continue
+
+        if p.invert then return None
+
+        val sc = log2_of(part_scale(p, d.operands[oi]))
+
+        if sc < 0 then return None
+
+        if (bias.is_some() && bias != Some(p.bias)) || (scale.is_some() && scale != Some(sc)) then return None
+
+        bias = Some(p.bias)
+        scale = Some(sc)
+
+        // The field's bits from its lowest: pattern character `i` is instruction bit `n − 1 − i`.
+        var j: u32 = 0
+
+        for k in 0..<n
+            val i = n - 1 - k
+
+            if e.pattern[i..<i + 1] == b.letter
+                val held = u32(p.lo) + j + u32(sc)
+
+                if bits == 0 || held < bits then pairs.push((u64(held + shift) << 32) | u64(k))
+
+                j += 1
+
+    val bs = bias.unwrap_or(0)
+
+    if shift != 0 && bs != 0 then return None
+
+    pairs.sort_stable()
+    Some((pairs, bs, scale.unwrap_or(0)))
+
+// The kind of `link` that writes operand `name` of `d` as encoding `e` holds it, with the address or (where
+// `pcrel` says) distance in its bits from `shift` up (`bits` of them, 0 for all), if one does.
+fit_reloc[C](link: LinkDesc, d: Desc[C], e: Encoding, name: string, pcrel: bool, shift: u32, bits: u32) -> Option[RelocFit]
+    var oi: Option[usize] = None
+
+    for i in 0..<d.operands.len()
+        if d.operands[i].name == name then oi = Some(i)
+
+    val (mine, bias, scale) = oi match
+        Some(i) ->
+            operand_pairs(d, e, i, shift, bits) match
+                Some(x) -> x
+                None -> return None
+        None -> return None
+
+    if mine.is_empty() then return None
+
+    val width = u32(e.pattern.bytes.len / 8)
+
+    for k in 0..<link.hows.len()
+        val h = link.hows[k]
+
+        if h.tls || h.formula != (if pcrel then FmPcRel else FmAbs) then continue
+
+        // A whole address keeps the field's alignment check; a part is taken as the bits it is.
+        if i64(h.scale) != (if shift == 0 then scale else 0) then continue
+
+        if u32(h.bytes) > width then continue
+
+        for at in 0..<width - u32(h.bytes) + 1
+            var theirs: Buf[u64] = buf()
+
+            for f in h.fields
+                for i in 0..<u32(f.width)
+                    theirs.push((u64(u32(h.scale) + u32(f.from) + i) << 32) | u64(8 * at + u32(f.to) + i))
+
+            theirs.sort_stable()
+
+            if theirs == mine then return Some(RelocFit(u16(k), at, -bias + (if pcrel then i64(at) else 0)))
+
+    None
+end fit_reloc
+
+// The encodings of `final` a reference through symbol role `r` may be written with, shortest first and the
+// first among equals, and the kind writing each: every encoding whose guards do not read the operand and
+// which a kind of `link` fits.
+sym_encodings[F, C](link: LinkDesc, t: TargetDesc[F, C], r: SymRole[F]) -> Buf[(usize, RelocFit)]
+    val d = desc_of(t, r.final)
+    var out: Buf[(usize, RelocFit)] = buf()
+
+    for k in 0..<d.encodings.len()
+        val e = d.encodings[k]
+
+        if guarded_on(e, r.operand) then continue
+
+        fit_reloc(link, d, e, r.operand, r.pcrel, r.shift, r.bits) match
+            Some(f) -> out.push((k, f))
+            None -> ()
+
+    out.sort_stable_by_key((x) -> d.encodings[x.0].pattern.bytes.len)
+    out
+
+// The kind each symbol role and each relaxation step holding an address writes with in `link`, one line
+// each — `BCallS: 'nn' of BCall (encoding 1) by abs16 at byte 1, addend + 0` — and a line for each that
+// none writes, which is a defect of the description for that format (D161).
+reloc_table[F, C](link: LinkDesc, t: TargetDesc[F, C]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for r in t.roles.symbols
+        val es = sym_encodings(link, t, r)
+        val who = s"${form_name(r.form)}: '${r.operand}' of ${form_name(r.final)}"
+
+        if es.is_empty() then out.push(s"${who}: no relocation of ${link.name} writes it")
+
+        for (k, f) in es
+            out.push(s"${who} (encoding ${k + 1}) by ${link.hows[usize(f.kind)].name} at byte ${f.at}, addend ${if f.delta < 0 then "-" else "+"} ${if f.delta < 0 then -f.delta else f.delta}")
+
+    for r in t.relaxes
+        for i in 0..<r.steps.len()
+            val s = r.steps[i]
+            val d = desc_of(t, s.form)
+
+            if !(operand_named(d, s.operand).unwrap().kind is OkImm(_)) then continue
+
+            val k = step_encoding(d, s.operand).unwrap()
+            val who = s"relaxation of ${form_name(r.form)}, step ${i + 1}: '${s.operand}' of ${form_name(s.form)}"
+
+            fit_reloc(link, d, d.encodings[k], s.operand, false, 0, 0) match
+                Some(f) -> out.push(s"${who} (encoding ${k + 1}) by ${link.hows[usize(f.kind)].name} at byte ${f.at}, addend ${if f.delta < 0 then "-" else "+"} ${if f.delta < 0 then -f.delta else f.delta}")
+                None -> out.push(s"${who}: no relocation of ${link.name} writes it")
+
+    out
+end reloc_table

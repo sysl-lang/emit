@@ -1,0 +1,389 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+
+// Unrolling (`docs/optimizer.md § (c) Loops`, D2543): a `loop` inside another, which goes round a small known
+// number of times and calls a function that only computes on what each trip is, is written a trip at a time,
+// where every one of those calls then leaves the loop around it.
+//
+//     loop 'o (...) {                            loop 'o (...) {
+//         %r = loop 'l (%n = i32 4) -> T {           %r = block 'l -> T {
+//             %x = call @f(%n)                           %x = call @f(i32 4)
+//             ...                                        ...
+//             if %c { break 'l %y }           =>         %x1 = call @f(i32 5)
+//             continue 'l %m                             ...
+//         }                                              %y3 = loop 'l (%n = i32 6) -> T { as it was }
+//         ...                                            break 'l %y3
+//     }                                              }
+//
+// **How it is written.** The first trips are copied before the loop, each on what the one before it carried,
+// and the loop stands after them for the rest. That is the same program however often the loop goes round, so
+// nothing is wrong where the count is; where it is right the session finds that the last copy leaves, and the
+// loop after it goes.
+//
+// **Which loops.** The body is one block that ends in the loop's `continue`, and its trips are counted by
+// running what of it is constant, `budget.trips` of them at most and no more than `budget.copied` operations
+// in all. Each call in that block, or in a `block` of it, of a function that only computes (`EFF_COMPUTES`) is
+// given, on each trip, constants and what the loop around does not change, and one of them something the
+// loop does.
+//
+// **Judged by trial** (as D266 judges a body): the session is run over the function so written, and it stands
+// where each copied call was moved out of the loop around or found made already. So code grows only where a
+// call that ran every time round runs once.
+
+// The loop being counted: what is known of the values of its body on the trip being run.
+private struct Trip
+    m: &Module
+    f: &Function
+    // By value defined in the loop: the constant it is on this trip, or `NONE`.
+    known: Map[u32, u32]
+
+    // The constant `v` is, or `NONE`.
+    of(self, v: ValueId) -> u32 = self.f.value_at(v).def match
+        DConst(c) -> u32(c)
+        _ -> self.known.get(u32(v)) match
+            Some(c) -> c
+            None -> NONE
+
+    // Runs pure operation `i`, or a `block` whose body was run, or forgets what any other gives.
+    run(*self, i: InstId)
+        val x = self.f.inst_at(i)
+        var cs: Buf[ConstId] = buf()
+
+        if x.op == OpBlock
+            val given = falls_through(self.f, i)
+
+            for k in 0..<x.nresults
+                self.known.put(u32(x.result(k)), if given.is_some() then self.of(self.f.arg(given.unwrap(), k)) else NONE)
+
+            return
+
+        if pure_op(self.m, self.f, i)
+            for a in self.f.args(i)
+                if self.of(a) != NONE then cs.push(ConstId(self.of(a)))
+
+            if cs.len() == usize(x.args_len)
+                folded(self.m, x.op, cs, self.f.type_of(x.result(0))) match
+                    Some(c) ->
+                        self.known.put(u32(x.result(0)), u32(c))
+                        return
+                    None -> ()
+
+        for k in 0..<x.nresults
+            self.known.put(u32(x.result(k)), NONE)
+    end run
+end Trip
+
+// Whether operation `i` of `f`, or one inside it, is a `break` out of region `r`.
+private breaks(f: &Function, i: InstId, r: RegionId) -> bool
+    val x = f.inst_at(i)
+
+    if x.op == OpBreak(r) then return true
+
+    for k in 0..<x.nregions
+        for b in f.region_at(x.region(k)).blocks
+            for j in f.block_at(b).insts
+                if breaks(f, j, r) then return true
+
+    false
+
+// The `yield` that alone gives the results of `block` operation `i` of `f`: its first block ends in it, and nothing
+// breaks out of it.
+private falls_through(f: &Function, i: InstId) -> Option[InstId]
+    val r = f.inst_at(i).region(0)
+
+    if breaks(f, i, r) then return None
+
+    f.last(f.region_at(r).entry()) match
+        Some(y) -> if f.inst_at(y).op == OpYield then Some(y) else None
+        None -> None
+
+// The operations of block `b` of `f` in the order they run, each `block` among them after the operations of its
+// first block, which is how a front end writes the body of a `for`.
+private steps_of(f: &Function, b: BlockId, out: *Buf[InstId])
+    for i in f.block_at(b).insts
+        if f.inst_at(i).op == OpBlock then steps_of(f, f.region_at(f.inst_at(i).region(0)).entry(), out)
+
+        out.push(i)
+
+// The condition of operation `i` of the body of `loop` region `r`, where it is an `if` that leaves the loop
+// where the condition holds and does nothing else where it does not.
+leaves_on(f: &Function, i: InstId, r: RegionId) -> Option[ValueId]
+    val x = f.inst_at(i)
+
+    if x.op != OpIf || x.nregions != 1 then return None
+
+    val arm = f.region_at(x.region(0))
+
+    if arm.blocks.len() != 1 then return None
+
+    f.last(arm.entry()) match
+        Some(b) -> if f.inst_at(b).op == OpBreak(r) then Some(f.arg(i, 0)) else None
+        None -> None
+
+// How many operations operation `i` of `f` is, those inside it with it.
+whole_size(f: &Function, i: InstId) -> usize
+    val x = f.inst_at(i)
+    var n: usize = 1
+
+    for k in 0..<x.nregions
+        for b in f.region_at(x.region(k)).blocks
+            for j in f.block_at(b).insts
+                n += whole_size(f, j)
+
+    n
+
+// Whether an operation inside one of the body of `loop` operation `i` of `f` goes round the loop.
+goes_round_early(f: &Function, i: InstId) -> bool
+    val r = f.inst_at(i).region(0)
+
+    for b in f.region_at(r).blocks
+        for j in f.block_at(b).insts
+            for k in 0..<f.inst_at(j).nregions
+                for c in f.region_at(f.inst_at(j).region(k)).blocks
+                    if goes_round(f, c, r) then return true
+
+    false
+
+// Whether an operation of block `b` of `f`, or one inside it, goes round the loop of region `r`.
+private goes_round(f: &Function, b: BlockId, r: RegionId) -> bool
+    for j in f.block_at(b).insts
+        if f.inst_at(j).op == OpContinue(r) then return true
+
+        for k in 0..<f.inst_at(j).nregions
+            for c in f.region_at(f.inst_at(j).region(k)).blocks
+                if goes_round(f, c, r) then return true
+
+    false
+
+// The trip on which `loop` operation `i` of `f` leaves at the latest, the first being 1, found by running what of its
+// body is constant, or 0 where that does not tell or it is past `most`. The body is one block that ends in
+// the loop's one `continue`.
+known_trips(m: &Module, f: &Function, i: InstId, most: u32) -> u32
+    val r = f.inst_at(i).region(0)
+    val entry = f.region_at(r).entry()
+    val body = f.block_at(entry)
+    val last = body.insts[body.insts.len() - 1]
+    var steps: Buf[InstId] = buf()
+    var t = Trip(m, f, map())
+
+    steps_of(f, entry, &steps)
+
+    for k in 0..<body.nparams
+        t.known.put(u32(body.param(k)), t.of(f.arg(i, k)))
+
+    for n in 1..most
+        for j in steps
+            // Only a test of the body itself is come to on every trip.
+            if f.inst_at(j).block == entry
+                leaves_on(f, j, r) match
+                    Some(c) ->
+                        if t.of(c) != NONE
+                            m.const_at(ConstId(t.of(c))) match
+                                CInt(_, w) -> if w[0] != 0 then return n
+                                _ -> return 0
+                    None -> ()
+
+            if j != last then t.run(j)
+
+        var next: Buf[u32] = buf()
+
+        for a in f.args(last)
+            next.push(t.of(a))
+
+        for k in 0..<body.nparams
+            t.known.put(u32(body.param(k)), next[usize(k)])
+
+    0
+end known_trips
+
+// Whether operation `i` of `f` calls a function that only computes, for a result.
+private computes(m: &Module, f: &Function, i: InstId) -> bool =
+    f.inst_at(i).op is OpCall(_) && f.inst_at(i).nresults != 0 && m.inst_effects(f, i) & ~EFF_COMPUTES == 0
+
+// How many trips of `loop` operation `i` of `f` are worth copying, all it makes, or 0 where it is not a loop this
+// pass takes. `outside` says whether a value is one the loop around does not change.
+trips_worth(m: &Module, f: &Function, i: InstId, budget: Budget, outside: &Fn(ValueId) -> bool) -> u32
+    val r = f.inst_at(i).region(0)
+
+    if f.region_at(r).blocks.len() != 1 then return 0
+
+    val body = f.block_at(f.region_at(r).entry())
+    val last = body.insts[body.insts.len() - 1]
+
+    // A copy that goes round before its end has nowhere to go: the next copy does not begin in one place.
+    if f.inst_at(last).op != OpContinue(r) || goes_round_early(f, i) then return 0
+
+    var size: usize = 0
+    var any = false
+
+    var steps: Buf[InstId] = buf()
+
+    steps_of(f, f.region_at(r).entry(), &steps)
+
+    for j in body.insts
+        size += whole_size(f, j)
+
+    for j in steps
+        if computes(m, f, j) then any = true
+
+    if !any || size > budget.copied then return 0
+
+    var t = Trip(m, f, map())
+    // Whether some call is given something the loop changes.
+    var varies = false
+
+    for k in 0..<body.nparams
+        t.known.put(u32(body.param(k)), t.of(f.arg(i, k)))
+
+    for n in 1..budget.trips
+        if usize(n) * size > budget.copied then return 0
+
+        for j in steps
+            if computes(m, f, j)
+                for a in f.args(j)
+                    if t.of(a) == NONE && !outside(a) then return 0
+
+                    if !(f.value_at(a).def is DConst(_)) && !outside(a) then varies = true
+
+            leaves_on(f, j, r) match
+                Some(c) ->
+                    if t.of(c) != NONE
+                        m.const_at(ConstId(t.of(c))) match
+                            CInt(_, w) -> if w[0] != 0 then return if varies then n else 0
+                            _ -> return 0
+                None -> ()
+
+            if j != last then t.run(j)
+
+        var next: Buf[u32] = buf()
+
+        for a in f.args(last)
+            next.push(t.of(a))
+
+        for k in 0..<body.nparams
+            t.known.put(u32(body.param(k)), next[usize(k)])
+
+    0
+end trips_worth
+
+// The calls every trip of `loop` operation `i` of `f` comes to, but for one that leaves early, by operation.
+private calls_in(f: &Function, i: InstId) -> Buf[bool]
+    var out: Buf[bool] = buf_filled(f.insts.len(), false)
+    var steps: Buf[InstId] = buf()
+
+    steps_of(f, f.region_at(f.inst_at(i).region(0)).entry(), &steps)
+
+    for j in steps
+        if f.inst_at(j).op is OpCall(_) then out[j.ix()] = true
+
+    out
+
+// Whether every call in `copied` left the loop they were copied into: `s`, the session over the function so
+// written, moved it out, or found a call that gave what it would. A copy is in no loop inside that one, so one
+// that was moved at all has left it.
+private all_left(s: &Session, copied: Buf[InstId]) -> bool
+    for i in copied
+        if !s.dropped[i.ix()] then return false
+
+    true
+
+// Function `k` of `pm`'s module with each `loop` this pass takes written a trip at a time, or `None` where it
+// has none. `globals` is which globals escape.
+unroll_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[&Function]
+    val m = pm.m
+    var f = pm.func(k)
+    var any = false
+
+    for x in f.insts
+        // A region-holding operation this pass does not know could hold a `continue` it cannot see.
+        if x.nregions != 0 && !is_structured(x.op) then return None
+
+        if x.op == OpLoop then any = true
+
+    if !any then return None
+
+    any = false
+
+    for j in 0..<f.insts.len()
+        if computes(m, f, InstId(u32(j))) then any = true
+
+    if !any then return None
+
+    var flow = pm.flow(k)
+    var dom = pm.dom(k)
+    var forest = pm.forest(k)
+    var changed = false
+    var i: usize = 0
+
+    while i < f.insts.len()
+        val at = if f.insts[i].op == OpLoop then flow.op_node[i] else NONE
+
+        i += 1
+
+        if at == NONE || !dom.reached(at) || forest.innermost[usize(at)] == NONE then continue
+
+        val round = forest.loops[usize(forest.innermost[usize(at)])]
+        val held = f
+        val held_flow = flow
+        val outside = (v: ValueId) -> !round.nodes.contains(defined_in(held, held_flow, v))
+        val n = trips_worth(m, f, InstId(u32(i - 1)), pm.budget, outside)
+
+        if n == 0 then continue
+
+        val (g, copied) = peeled_copy(m, f, InstId(u32(i - 1)), n, calls_in(f, InstId(u32(i - 1))))
+        val gf = flow_of(g)
+        val gd = dominators(gf)
+        val gl = loop_forest(gf, gd)
+
+        if !session_takes(g, gl) then continue
+
+        val s = session_on(m, g, gf, gd, gl, pm.rules, pm.budget, pm.costs, globals, false, None)
+
+        if !all_left(s, copied) then continue
+
+        // Its operations are numbered again; what was not taken before is not taken now.
+        f = g
+        flow = gf
+        dom = gd
+        forest = gl
+        i = 0
+        changed = true
+        pm.unrolled += 1
+
+    if changed then Some(f) else None
+end unroll_func
+
+// The flow node value `v` of `f` is defined in, `NONE` for a constant.
+defined_in(f: &Function, flow: Flow, v: ValueId) -> u32 = f.value_at(v).def match
+    DConst(_) -> NONE
+    DParam(b, _) -> flow.first_node[b.ix()]
+    DResult(i, _) ->
+        if flow.op_node[i.ix()] != NONE then flow.op_node[i.ix()] + 1
+        else
+            val b = f.inst_at(i).block
+            var n = flow.first_node[b.ix()]
+            var k: u32 = 0
+
+            for j in f.block_at(b).insts
+                if j == i then break
+
+                k += 1
+
+            while flow.nodes[usize(n)].last < k
+                n += 1
+
+            n
+
+// Every function of `m` with its loops unrolled where that is worth it, in place, each rewrite validated
+// (D1380); a refusal is a bug in EMIT and stops the program with its message.
+unroll(m: &Module)
+    val pm = manager(m)
+
+    pm.validation = validation_on()
+
+    val e = run_pass(pm, "unroll")
+
+    if e != "" then panic(e)

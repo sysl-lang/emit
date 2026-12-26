@@ -15,9 +15,9 @@ and each working for every target the format describes (D561):
 
 | member | module | commands | what |
 |---|---|---|---|
-| `obj/` | `sh.sysl.emit.obj` | — | the object model, the Mach-O writer, the EMIT format (writer, reader, verifier), the small machines' formats and archives, and the relocation engine |
-| `ld/` | `sh.sysl.emit.ld` | `emit-ld` | the linker: EMIT objects to a macOS/arm64 executable, or a small machine's objects and archives to a flat image |
-| `objdump/` | `sh.sysl.emit.objdump` | `emit-objdump`, `emit-nm`, `emit-size` | the dumper |
+| `obj/` | `org.emitcode.obj` | — | the object model, the Mach-O writer, the EMIT format (writer, reader, verifier), the small machines' formats and archives, and the relocation engine |
+| `ld/` | `org.emitcode.ld` | `emit-ld` | the linker: EMIT objects to a macOS/arm64 executable, or a small machine's objects and archives to a flat image |
+| `objdump/` | `org.emitcode.objdump` | `emit-objdump`, `emit-nm`, `emit-size` | the dumper |
 
 There is no archiver command yet. A macOS program links libSystem alone, and that is a dylib (D561). The small machines' archives are read and written by `obj/` and searched by `emit-ld` (§ Flat images).
 `cmit` reaches both through two options (D572): `--obj=emit` writes EMIT objects, `--ld=emit` links

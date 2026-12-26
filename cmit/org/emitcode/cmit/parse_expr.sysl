@@ -1,0 +1,399 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.{Power, Span, left_assoc, pratt, right_assoc}
+
+// Expressions (C99 §6.5), by binding power.
+//
+// The table below is C's precedence, one level per row of §6.5's grammar: comma lowest, then
+// assignment and the conditional (both grouping to the right), the binary operators from `||` up to
+// `* / %`, the prefix operators and casts, and the postfix operators highest. A cast, `sizeof` and a
+// compound literal begin with `(` and a type name, which only the typedef scope can tell from a
+// parenthesised expression.
+
+// How strongly a token pulls the expression on its left, and the level its right side is read at.
+private power_of(t: CTok) -> Power
+    if t.kind != CKind.Punct then return left_assoc(0)
+
+    t.text match
+        "," -> left_assoc(1)
+        "=" | "*=" | "/=" | "%=" | "+=" | "-=" | "<<=" | ">>=" | "&=" | "^=" | "|=" -> right_assoc(2)
+        "?" -> right_assoc(3)
+        "||" -> left_assoc(4)
+        "&&" -> left_assoc(5)
+        "|" -> left_assoc(6)
+        "^" -> left_assoc(7)
+        "&" -> left_assoc(8)
+        "==" | "!=" -> left_assoc(9)
+        "<" | ">" | "<=" | ">=" -> left_assoc(10)
+        "<<" | ">>" -> left_assoc(11)
+        "+" | "-" -> left_assoc(12)
+        "*" | "/" | "%" -> left_assoc(13)
+        "(" | "[" | "." | "->" | "++" | "--" -> left_assoc(15)
+        _ -> left_assoc(0)
+end power_of
+
+// The level a prefix operator's operand, and a cast's, is read at: above every binary operator,
+// below the postfix ones.
+private val prefix_power: u16 = 14
+
+// The level that stops before a comma: an assignment expression.
+private val assignment_power: u16 = 1
+
+// The level that stops before an assignment: a conditional expression, which is what a constant
+// expression is.
+private val conditional_power: u16 = 2
+
+private binding(t: CTok) -> u16 = power_of(t).left
+
+private bad_expr(at: Span) -> Expr = expr(at, ExprKind.Bad)
+
+// An expression read at level `power`, or a reported error where there is none.
+private at_power(p: *Parser, power: u16) -> Expr
+    pratt(p, power, operand, operator, binding) match
+        Some(e) -> e
+        None ->
+            p.fail(p.here(), s"expected an expression, found ${p.peek().shown()}")
+            bad_expr(p.here())
+end at_power
+
+// A full expression, commas included.
+expression(p: *Parser) -> Expr = at_power(p, 0)
+
+// An assignment expression: an argument, an initializer.
+assignment_expression(p: *Parser) -> Expr = at_power(p, assignment_power)
+
+// A constant expression: a `case` label, an array size, a bit-field width, an enumerator's value.
+constant_expression(p: *Parser) -> Expr = at_power(p, conditional_power)
+
+// What a token in prefix position begins.
+private operand(t: CTok, p: *Parser) -> Expr
+    t.kind match
+        Ident ->
+            if t.text == "__builtin_offsetof" && p.is("(") then return offsetof_operand(t, p)
+
+            if t.text == "__builtin_va_arg" && p.is("(") then return va_arg_operand(t, p)
+
+            expr(t.span, Name(t.text))
+        // The token keeps 64 bits of the value; the constant's own is read again, at any width.
+        Int -> expr(t.span, IntLit(t.text, int_constant_value(t.text, p.std)))
+        Float -> expr(t.span, FloatLit(t.text))
+        Char -> expr(t.span, CharLit(t.text, t.value))
+        Str -> expr(t.span, StrLit(t.bytes, t.enc))
+        Keyword ->
+            if t.text == "sizeof" then return sizeof_operand(t, p)
+
+            if t.text == "_Alignof" then return alignof_operand(t, p)
+
+            if t.text == "_Generic" then return generic_selection(t, p)
+
+            // C23's predefined constants (§6.4.4.6), keywords under C23 alone.
+            if t.text == "true" || t.text == "false" then return expr(t.span, BoolLit(t.text == "true"))
+
+            if t.text == "nullptr" then return expr(t.span, NullptrLit)
+
+            // GNU's operators on a complex number's parts, which bind as every prefix operator does.
+            if t.text == "__real__" || t.text == "__imag__" then
+                val e = at_power(p, prefix_power)
+
+                return expr(t.span.to(e.span), Unary(t.text, e))
+
+            missing(t, p)
+        Punct ->
+            t.text match
+                "(" -> paren(t, p)
+                "-" | "+" | "!" | "~" | "*" | "&" | "++" | "--" ->
+                    val e = at_power(p, prefix_power)
+
+                    expr(t.span.to(e.span), Unary(t.text, e))
+                "&&" -> label_addr(t, p)
+                _ -> missing(t, p)
+        _ -> missing(t, p)
+end operand
+
+// After a prefix `&&`: GNU's `&&label`. The operator that joins two operands is read between them, so one
+// where an operand begins is always this, `a && &&l` and `a &&&&l` among them. Kept out of line for the
+// frame, as `stmt_expr` is.
+@noinline
+private label_addr(t: CTok, p: *Parser) -> Expr
+    val name = p.peek()
+
+    if name.kind != CKind.Ident then
+        p.fail(name.span, s"expected a label after '&&', found ${name.shown()}")
+        return bad_expr(t.span)
+
+    p.bump()
+    expr(t.span.to(name.span), LabelAddr(name.text, name.span))
+end label_addr
+
+// A token that cannot begin an expression: reported, and left where it is for the statement to
+// recover from.
+private missing(t: CTok, p: *Parser) -> Expr
+    p.at -= 1
+    p.fail(t.span, s"expected an expression, found ${t.shown()}")
+    bad_expr(t.span)
+end missing
+
+// After `(`: a cast, a compound literal, a statement expression, or a parenthesised expression.
+private paren(open: CTok, p: *Parser) -> Expr
+    if p.is("{") then return stmt_expr(open, p)
+
+    if starts_literal_storage_at(p, 0) then return storage_paren(open, p)
+
+    if starts_type_name_at(p, 0) then
+        val ty = parse_type_name(p)
+
+        p.expect(")", "to close the type name")
+
+        if p.is("{") then
+            val init = parse_init_list(p)
+
+            return expr(open.span.to(init.span), CompoundLit(ty, init))
+
+        val e = at_power(p, prefix_power)
+
+        return expr(open.span.to(e.span), Cast(ty, e))
+
+    val inner = expression(p)
+
+    p.expect(")", "to close the parenthesis")
+
+    if p.is("(") then
+        inner.kind match
+            Name(_) -> p.plain_callees.put(inner.kind, true)
+            _ -> ()
+
+    inner
+end paren
+
+// After `(` and before a storage-class specifier (C23 §6.5.3.6): a compound literal, or the refusal of
+// a cast that names one. Kept out of line for `paren`'s frame, as `stmt_expr` is.
+@noinline
+private storage_paren(open: CTok, p: *Parser) -> Expr
+    val first = p.peek()
+    val ty = parse_literal_type(p)
+
+    p.expect(")", "to close the type name")
+
+    if p.is("{") then
+        val init = parse_init_list(p)
+
+        return expr(open.span.to(init.span), CompoundLit(ty, init))
+
+    p.fail(first.span, s"'${first.text}' cannot appear in a type name")
+
+    val e = at_power(p, prefix_power)
+
+    expr(open.span.to(e.span), Cast(ty, e))
+end storage_paren
+
+// GNU's `({ … })` after its `(` (D830), read wherever an expression is; the checker says where it may
+// stand. Kept out of line so that `paren`, which a deep nest of parentheses recurses through, keeps
+// its small frame.
+@noinline
+private stmt_expr(open: CTok, p: *Parser) -> Expr
+    val body = parse_compound(p)
+
+    p.expect(")", "to close the statement expression")
+    expr(open.span.to(p.previous()), StmtExpr(body))
+
+// After `sizeof`: `sizeof (type)`, `sizeof (type){…}…`, or `sizeof` of a unary expression. Kept out of
+// line for the frame a long chain of prefix operators recurses through.
+@noinline
+private sizeof_operand(kw: CTok, p: *Parser) -> Expr
+    if p.is("(") && (starts_type_name_at(p, 1) || starts_literal_storage_at(p, 1)) then
+        p.bump()
+
+        val first = p.peek()
+        val stored = starts_literal_storage_at(p, 0)
+        val ty = if stored then parse_literal_type(p) else parse_type_name(p)
+
+        p.expect(")", "to close the type name")
+
+        if !p.is("{") then
+            if stored then p.fail(first.span, s"'${first.text}' cannot appear in a type name")
+
+            return expr(kw.span.to(p.previous()), SizeofType(ty))
+
+        val init = parse_init_list(p)
+        var e = expr(ty.span.to(init.span), CompoundLit(ty, init))
+
+        // A compound literal is a postfix expression, so what follows it applies to it, not to the
+        // `sizeof`.
+        loop
+            val t = p.peek()
+
+            if t.kind != CKind.Punct || binding(t) != 15 then break
+
+            p.bump()
+            e = operator(e, t, p)
+
+        return expr(kw.span.to(e.span), SizeofExpr(e))
+
+    val e = at_power(p, prefix_power)
+
+    expr(kw.span.to(e.span), SizeofExpr(e))
+end sizeof_operand
+
+// After `_Alignof`: `_Alignof (type)` (C11 §6.5.3.4p1). Of an expression it is GNU's form, which
+// clang's `-pedantic-errors` refuses too.
+private alignof_operand(kw: CTok, p: *Parser) -> Expr
+    if p.is("(") && starts_type_name_at(p, 1) then
+        p.bump()
+
+        val ty = parse_type_name(p)
+
+        p.expect(")", "to close the type name")
+        return expr(kw.span.to(p.previous()), AlignofType(ty))
+
+    p.fail(kw.span, "'_Alignof' applied to an expression is a GNU extension")
+
+    val e = at_power(p, prefix_power)
+
+    bad_expr(kw.span.to(e.span))
+end alignof_operand
+
+// After `_Generic`: `(assignment-expression, generic-assoc-list)` (C11 §6.5.1.1p1), each association
+// `type-name : assignment-expression` or `default : assignment-expression`, at least one. Which
+// association is chosen, and the constraints of p2, are the checker's.
+private generic_selection(kw: CTok, p: *Parser) -> Expr
+    var assocs: Buf[GenericAssoc] = buf()
+
+    p.expect("(", "after '_Generic'")
+
+    val control = assignment_expression(p)
+
+    loop
+        p.expect(",", "in '_Generic'")
+
+        val at = p.peek()
+        var ty: Option[TypeName] = None
+
+        if at.is("default") then
+            p.bump()
+        // `__auto_type` is read as a type name here, to be refused by name.
+        elif starts_type_name_at(p, 0) || at.is("__auto_type") then
+            ty = Some(parse_type_name(p))
+        else
+            p.fail(at.span, s"expected a type name or 'default' in '_Generic', found ${at.shown()}")
+            return bad_expr(kw.span.to(at.span))
+
+        val span = at.span.to(p.previous())
+
+        p.expect(":", "after the association's type in '_Generic'")
+        assocs.push(GenericAssoc(span, ty, assignment_expression(p)))
+
+        if !p.is(",") then break
+
+    p.expect(")", "to close '_Generic'")
+    expr(kw.span.to(p.previous()), Generic(control, assocs))
+end generic_selection
+
+// After `__builtin_offsetof`: `(type, member-designator)`, where the designator is a member name
+// followed by any `.name` and `[index]` (C99 §7.17p3).
+private offsetof_operand(kw: CTok, p: *Parser) -> Expr
+    var path: Buf[Designator] = buf()
+
+    p.bump()
+
+    val ty = parse_type_name(p)
+
+    p.expect(",", "after the type name of '__builtin_offsetof'")
+
+    loop
+        val name = p.peek()
+
+        if name.kind != CKind.Ident then
+            p.fail(name.span, s"expected a member name in '__builtin_offsetof', found ${name.shown()}")
+            return bad_expr(name.span)
+
+        p.bump()
+        path.push(Field(name.text, name.span))
+
+        loop
+            if !p.accept("[") then break
+
+            path.push(At(expression(p)))
+            p.expect("]", "to close the subscript")
+
+        if !p.accept(".") then break
+
+    p.expect(")", "to close '__builtin_offsetof'")
+    expr(kw.span.to(p.previous()), Offsetof(ty, path))
+end offsetof_operand
+
+// After `__builtin_va_arg`: `(ap, type)` (C99 §7.15.1.1).
+private va_arg_operand(kw: CTok, p: *Parser) -> Expr
+    p.bump()
+
+    val ap = assignment_expression(p)
+
+    p.expect(",", "after the first argument of '__builtin_va_arg'")
+
+    val ty = parse_type_name(p)
+
+    p.expect(")", "to close '__builtin_va_arg'")
+    expr(kw.span.to(p.previous()), VaArg(ap, ty))
+end va_arg_operand
+
+// What a token in infix position does to `left`.
+private operator(left: Expr, t: CTok, p: *Parser) -> Expr
+    val right_power = power_of(t).right
+
+    t.text match
+        "?" ->
+            // GNU's conditional without its middle operand.
+            if p.accept(":") then
+                val colon = p.previous()
+                val rest = at_power(p, right_power)
+
+                return expr(left.span.to(rest.span), CondOmitted(left, rest, colon))
+
+            val mid = expression(p)
+
+            p.expect(":", "in the conditional expression")
+
+            val other = at_power(p, right_power)
+
+            expr(left.span.to(other.span), Cond(left, mid, other))
+        "=" | "*=" | "/=" | "%=" | "+=" | "-=" | "<<=" | ">>=" | "&=" | "^=" | "|=" ->
+            val value = at_power(p, right_power)
+
+            expr(left.span.to(value.span), Assign(t.text, left, value))
+        "(" ->
+            var args: Buf[Expr] = buf()
+
+            if !p.accept(")") then
+                loop
+                    args.push(assignment_expression(p))
+
+                    if p.accept(",") then continue
+
+                    p.expect(")", "to close the argument list")
+                    break
+
+            expr(left.span.to(p.previous()), Call(left, args))
+        "[" ->
+            val index = expression(p)
+
+            p.expect("]", "to close the subscript")
+            expr(left.span.to(p.previous()), Index(left, index))
+        "." | "->" ->
+            val name = p.peek()
+
+            if name.kind != CKind.Ident then
+                p.fail(name.span, s"expected a member name after '${t.text}', found ${name.shown()}")
+                return bad_expr(name.span)
+
+            p.bump()
+            expr(left.span.to(name.span), Member(left, name.text, t.text == "->"))
+        "++" | "--" -> expr(left.span.to(t.span), Postfix(t.text, left))
+        _ ->
+            val right = pratt(p, right_power, operand, operator, binding) match
+                Some(e) -> e
+                None ->
+                    p.fail(p.here(), s"expected an expression after '${t.text}', found ${p.peek().shown()}")
+                    bad_expr(p.here())
+
+            expr(left.span.to(right.span), Binary(t.text, left, right))
+end operator

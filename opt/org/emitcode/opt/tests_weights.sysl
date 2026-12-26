@@ -1,0 +1,193 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+
+// What each pass does with the weights of a branch it writes again (`docs/optimizer.md § Weights`, D2624): a branch that is
+// still there has the weights it had, and one that is decided or becomes a value takes them with it. A test for each
+// pass, on the lines that have any.
+
+// The lines of `text` that have weights, each trimmed, joined by `; `. What is no module is itself.
+private weighed(text: string) -> string
+    if !text.starts_with("emit 1") then return text
+
+    var out: Buf[string] = buf()
+
+    for line in text.split("\n")
+        if line.contains(" weights(") then out.push(line.trim())
+
+    out.join("; ")
+
+// `text` after pass `name` alone, verified.
+private passed(name: string, text: string) -> string
+    val m = parsed(text)
+    val before = verify_text(m)
+
+    if before != "" then return s"verify before: ${before}"
+
+    val e = run_pass(manager(m), name)
+
+    if e != "" then return e
+
+    val v = verify_text(m)
+
+    if v != "" then s"verify: ${v}\n${print_module(m)}" else print_module(m)
+
+// `text` after the module phase at `-O1`, verified.
+private phased(text: string) -> string
+    val m = parsed(text)
+
+    module_phase(m, O1)
+
+    val v = verify_text(m)
+
+    if v != "" then s"verify: ${v}\n${print_module(m)}" else print_module(m)
+
+// -- the module phase -----------------------------------------------------------------------------------------
+
+@test
+weights_are_kept_where_a_global_is_folded()
+    val out = phased("emit 1\n\nglobal @k : i32 = i32 7, align 4\n\nfunc @main(%c: i1, %x: i32) -> i32 export {\n    if %c weights(1, 9) {\n        yield\n    }\n" +
+        "    %v = load i32, @k, align 4\n    switch %x, ^a [3: ^b, 4: ^a] weights(1, 2, 3)\n^a:\n    ret %v\n^b:\n    br.if %c, ^a, ^d weights(4, 5)\n^d:\n    ret i32 0\n}\n")
+
+    assert(!out.contains("load"))
+    assert_eq(weighed(out), "if %c weights(1, 9) {; switch %x, ^a [3: ^b, 4: ^a] weights(1, 2, 3); br.if %c, ^a, ^d weights(4, 5)")
+
+// A callee's branches bring theirs with them, into a function that has its own.
+@test
+weights_are_kept_where_a_call_is_inlined()
+    val out = phased("emit 1\n\ndecl @g(i32)\n\nfunc @pick(%c: i1, %d: i1) -> i32 inline.always {\n    br.if %c, ^one, ^two weights(3, 4)\n^one:\n    ret i32 7\n^two:\n    if %d weights(1, 0) {\n        call @g(i32 1)\n        yield\n    }\n    ret i32 9\n}\n\n" +
+        "func @main(%c: i1, %a: i1, %d: i1) -> i32 export {\n    br.if %c, ^go, ^no weights(5, 6)\n^go:\n    %x = call @pick(%a, %d)\n    ret %x\n^no:\n    ret i32 0\n}\n")
+
+    assert(!out.contains("call @pick"))
+    assert_eq(weighed(out), "br.if %c, ^go, ^no weights(5, 6); br.if %a, ^one, ^two weights(3, 4); if %d weights(1, 0) {")
+
+// -- slots made values -----------------------------------------------------------------------------------------
+
+private val SLOT = "    slot $x : 4 align 4\n\n    %p = addr $x\n    store i32 1, %p, align 4\n"
+
+@test
+weights_are_kept_where_a_slot_becomes_a_value()
+    assert_eq(weighed(promoted("emit 1\n\nfunc @main(%c: i1) -> i32 {\n" + SLOT +
+        "    br.if %c, ^set, ^done weights(1, 9)\n^set:\n    store i32 2, %p, align 4\n    br ^done\n^done:\n    %v = load i32, %p, align 4\n    ret %v\n}\n")),
+        "br.if %c, ^set, ^done(i32 1) weights(1, 9)")
+
+// An `if` that gains an `else` had two ways already.
+@test
+weights_are_kept_where_an_if_gains_an_else()
+    val out = promoted("emit 1\n\nfunc @main(%c: i1) -> i32 {\n" + SLOT +
+        "    if %c weights(1, 9) {\n        store i32 2, %p, align 4\n        yield\n    }\n    %v = load i32, %p, align 4\n    ret %v\n}\n")
+
+    assert(out.contains("} else {"))
+    assert_eq(weighed(out), "%x = if %c -> i32 weights(1, 9) {")
+
+// -- loops -------------------------------------------------------------------------------------------------------
+
+// The guard and the test each `continue` makes are the test the loop had, and leave by their first arms as it did.
+@test
+weights_of_a_loop_s_test_are_its_guard_s_and_each_latch_s()
+    val out = rotated_text("emit 1\n\nfunc @main(%n: i32, %e: i1) -> i32 {\n    %s = loop 'sum (%i = i32 0, %s.1 = i32 0) -> i32 {\n        %c = cmp.sge %i, %n\n        if %c weights(1, 99) {\n            break 'sum %s.1\n        }\n" +
+        "        if %e weights(3, 4) {\n            yield\n        }\n        %t = add.wrap %s.1, %i\n        %j = add.wrap %i, i32 1\n        continue 'sum %j, %t\n    }\n    br.if %e, ^a, ^b weights(5, 6)\n^a:\n    ret %s\n^b:\n    ret i32 0\n}\n")
+
+    assert_eq(weighed(out), "%s = if %0 -> i32 weights(1, 99) {; if %e weights(3, 4) {; if %2 weights(1, 99) {; br.if %e, ^a, ^b weights(5, 6)")
+
+@test
+weights_are_kept_in_each_trip_written_before_a_loop()
+    val out = passed("unroll", "emit 1\n\ndecl @f(i32) -> i32 effects(control)\n\nfunc @main(%n: i32) -> i32 {\n    loop 'o (%o = i32 0) {\n        loop 'i (%i = i32 4) {\n            %x = call @f(%i)\n            %j = add.wrap %i, i32 1\n" +
+        "            %c = cmp.sgt %j, i32 5\n            if %c weights(1, 9) {\n                break 'i\n            }\n            continue 'i %j\n        }\n        %p = add.wrap %o, i32 1\n        %d = cmp.sge %p, %n\n        if %d weights(2, 8) {\n            break 'o\n        }\n        continue 'o %p\n    }\n    ret %n\n}\n")
+
+    assert_eq(weighed(out), "if %c weights(1, 9) {; if %c.1 weights(1, 9) {; if %c.2 weights(1, 9) {; if %d weights(2, 8) {")
+
+@test
+weights_are_kept_where_a_location_is_carried()
+    val out = passed("carry", "emit 1\n\nfunc @main(%p: ptr, %n: i32) -> i32 {\n    %e = cmp.sle %n, i32 0\n    if %e weights(1, 99) {\n        yield\n    } else {\n        loop 'l (%i = i32 0) {\n            %x = load i32, %p, align 4\n            %y = add.wrap %x, %i\n            store %y, %p, align 4\n" +
+        "            %j = add.wrap %i, i32 1\n            %c = cmp.eq %j, %n\n            if %c weights(2, 98) {\n                break 'l\n            }\n            continue 'l %j\n        }\n        yield\n    }\n    ret i32 0\n}\n")
+
+    assert(out.contains("loop 'l (%i = i32 0, "))
+    assert_eq(weighed(out), "if %e weights(1, 99) {; if %c weights(2, 98) {")
+
+// The flag a store under a condition is kept by is tested where the loop ends, and nothing is known of that test.
+@test
+weights_are_none_on_a_test_a_pass_invents()
+    val out = passed("carry", "emit 1\n\nfunc @main(%p: ptr, %n: i32) -> i32 {\n    %e = cmp.sle %n, i32 0\n    if %e weights(1, 99) {\n        yield\n    } else {\n        loop 'l (%i = i32 0) {\n            %w = load i32, %p, align 4\n            %d = cmp.sgt %i, i32 3\n            if %d weights(3, 4) {\n" +
+        "                %x = load i32, %p, align 4\n                %y = add.wrap %x, %i\n                store %y, %p, align 4\n                yield\n            }\n            %j = add.wrap %i, i32 1\n            %c = cmp.eq %j, %n\n            if %c weights(2, 98) {\n" +
+        "                break 'l\n            }\n            continue 'l %j\n        }\n        yield\n    }\n    ret i32 0\n}\n")
+
+    assert(out.split("if %").len > 4, out)
+    assert_eq(weighed(out), "if %e weights(1, 99) {; %3, %4 = if %d -> (i32, i1) weights(3, 4) {; if %c weights(2, 98) {")
+
+// A function that calls itself last is a loop, and the branches of its body are the ones it had.
+@test
+weights_are_kept_where_a_self_call_becomes_a_loop()
+    val out = passed("selfcalls", "emit 1\n\nfunc @main(%n: i32, %a: i32) -> i32 {\n    %c = cmp.sle %n, i32 0\n    if %c weights(1, 99) {\n        ret %a\n    }\n    %m = sub.wrap %n, i32 1\n    %o = and %m, i32 1\n    %d = cmp.eq %o, i32 0\n" +
+        "    br.if %d, ^x, ^y weights(3, 4)\n^x:\n    %s = call @main(%m, %a)\n    ret %s\n^y:\n    %b = mul.wrap %a, i32 3\n    %t = call @main(%m, %b)\n    ret %t\n}\n")
+
+    assert(out.contains("loop 'self") && !out.contains("call @main"))
+    assert_eq(weighed(out), "if %c weights(1, 99) {; br.if %d, ^x, ^y weights(3, 4)")
+
+// -- the graph ----------------------------------------------------------------------------------------------------
+
+private val CALLS = "emit 1\n\ndecl @g(i32)\n\nfunc @main(%c: i1, %d: i1, %x: i32) {\n"
+
+@test
+weights_are_kept_by_a_session()
+    assert_eq(weighed(rewritten(CALLS + "    if %c weights(1, 9) {\n        call @g(i32 1)\n        yield\n    }\n    br.if %d, ^a, ^b weights(2, 8)\n^a:\n    switch %x, ^b [3: ^d, 5: ^b] weights(6, 5, 4)\n^b:\n    ret\n^d:\n    call @g(i32 2)\n    ret\n}\n")),
+        "if %c weights(1, 9) {; br.if %d, ^a, ^b weights(2, 8); switch %x, ^b [3: ^d, 5: ^b] weights(6, 5, 4)")
+
+// A branch that is decided has one way, and an `if` whose sides are only values is a `select`, which has none.
+@test
+weights_go_with_a_branch_that_goes()
+    assert_eq(weighed(rewritten(CALLS + "    br.if i1 1, ^a, ^b weights(1, 9)\n^a:\n    ret\n^b:\n    call @g(i32 2)\n    ret\n}\n")), "")
+    assert_eq(weighed(rewritten(CALLS + "    if i1 0 weights(1, 9) {\n        call @g(i32 1)\n        yield\n    }\n    ret\n}\n")), "")
+    // One that does nothing whichever way it goes.
+    assert_eq(weighed(rewritten(CALLS + "    if %c weights(1, 9) {\n        yield\n    }\n    ret\n}\n")), "")
+
+    var c = unit_costs()
+
+    c.choose = 4
+
+    val out = rewritten_for("emit 1\n\nfunc @main(%a: i32, %b: i32, %x: i32, %y: i32) -> i32 {\n    %c = cmp.slt %a, %b\n    %r = if %c -> i32 weights(1, 9) {\n        yield %x\n    } else {\n        yield %y\n    }\n    ret %r\n}\n", c)
+
+    assert(out.contains("= select "))
+    assert_eq(weighed(out), "")
+
+// -- the back passes ------------------------------------------------------------------------------------------------
+
+@test
+weights_are_kept_where_slots_share_a_place()
+    val out = passed("share", "emit 1\n\ndecl @use(ptr)\n\nfunc @f(%c: i1) {\n    slot $a : 16 align 8\n    slot $b : 16 align 8\n\n    %a = addr $a\n    %b = addr $b\n    call @use(%a)\n    slot.end $a\n    call @use(%b)\n    slot.end $b\n    br.if %c, ^x, ^y weights(1, 9)\n^x:\n    ret\n^y:\n    ret\n}\n")
+
+    assert(!out.contains("slot $b"))
+    assert_eq(weighed(out), "br.if %c, ^x, ^y weights(1, 9)")
+
+// `^x` and `^y` enter one cycle from outside, so no session writes the function.
+@test
+weights_are_kept_where_an_address_is_computed_at_the_entry()
+    val m = parsed("emit 1\n\nglobal @t : i32 = i32 5, align 4, thread_local\n\nfunc @main(%a: i1) {\n    br.if %a, ^x, ^y weights(1, 9)\n^x:\n    store i32 1, @t, align 4\n    br ^y\n^y:\n    store i32 2, @t, align 4\n    br ^x\n}\n")
+    val g = flow_of(subject(m))
+
+    m.funcs[m.funcs.len() - 1] = reach_at_entry(m, subject(m), g, dominators(g)).unwrap()
+    assert(print_module(m).contains("ptr.add @t, i64 0"))
+    assert_eq(weighed(print_module(m)), "br.if %a, ^x, ^y weights(1, 9)")
+
+// -- they are a hint --------------------------------------------------------------------------------------------------
+
+// The passes make the same of a function whether its branches have weights or not, and it does what it did.
+@test
+weights_change_nothing_else()
+    val text = (a: string, b: string) -> "emit 1\n\nfunc @main(%n: i32) -> i32 export {\n    slot $x : 4 align 4\n\n    %p = addr $x\n    store i32 0, %p, align 4\n    loop 'l (%i = i32 0) {\n        %c = cmp.sge %i, %n\n" +
+        s"        if %c${a} {\n            break 'l\n        }\n        %o = and %i, i32 1\n        %d = cmp.eq %o, i32 0\n        if %d${b} {\n" +
+        "            %v = load i32, %p, align 4\n            %w = add.wrap %v, %i\n            store %w, %p, align 4\n            yield\n        }\n        %j = add.wrap %i, i32 1\n        continue 'l %j\n    }\n    %r = load i32, %p, align 4\n    ret %r\n}\n"
+    val made = (t: string) ->
+        val m = parsed(t)
+
+        assert_eq(optimise(m, O2, (name: string) -> verify_text(m)), "")
+        print_module(m)
+    val plain = made(text("", ""))
+    var stripped = made(text(" weights(1, 99)", " weights(0, 7)"))
+
+    assert(stripped != plain)
+    stripped = stripped.replace_all(" weights(1, 99)", "").replace_all(" weights(0, 7)", "")
+    assert_eq(stripped, plain)
+    assert_eq(agree(text(" weights(1, 99)", " weights(0, 7)"), [[0], [1], [7], [-3]]), "ret i32 0\nret i32 0\nret i32 12\nret i32 0")

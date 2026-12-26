@@ -1,0 +1,280 @@
+module org.emitcode.a64
+
+import org.emitcode.ir.*
+
+// Selection's rules for scalar floating point (`docs/aarch64.md § Selection`, D363–D369): `f32` in the `s`
+// view of a floating-point register and `f64` in the `d` view, each IR operation the instruction that
+// computes exactly what `docs/ir.md § Floating point` says, or the shortest sequence that does where no
+// one instruction is exact.
+//
+// What rounds — `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma`, `ftrunc`, `itof` — rounds by the mode in
+// force when it runs, which is `dyn` exactly, and `rne ignore` wherever a program leaves the mode alone,
+// as it may assume it does (D545). Any other static mode named on the operation reaches selection as
+// `dyn` inside the mode set around it (`place_modes`, D2752); one that did not is refused by name. `observe`
+// of a `dyn` operation, `nnan`, `ninf`, `nsz` and the four permissions select the same instruction: the status flags are
+// the machine's own, and a value an assumption makes poison may be anything. A signalling comparison
+// is `fcmpe`.
+
+// The refusal of IR operation `i`, which rounds, for the mode `env` names, or "".
+private rounding(c: *Selector, i: InstId, env: FpEnv) -> string
+    if (env.round == RnNearestEven && !env.observe) || env.round == RnDynamic then return ""
+
+    val mode = round_name(env.round) + (if env.observe then ".observe" else "")
+
+    c.refuse(i, s"rounds `${mode}`, and selection computes only `rne.ignore` (to nearest, ties to even) and `dyn` (the mode in force at run time); a static mode is set around the flat code before it")
+
+// `v`, in register `r`, with a signalling NaN made quiet and every other value as it is: `fminnm r, r`
+// (or `fmaxnm`). A constant that is not a signalling NaN needs nothing.
+private quietened(c: *Selector, v: ValueId, r: ValueId, k: FAlu, z: Fz) -> ValueId
+    c.fimm(v) match
+        Some(bits) -> if !fp_is_snan(z, bits) then return r
+        None -> ()
+
+    c.emit1(MFAlu(k, z), [r, r], fclass_of(z))
+
+// `fadd`, `fsub`, `fmul`, `fdiv` are their instructions. `fmin` and `fmax` are `fmin` and `fmax`, which
+// are IEEE 754-2019's `minimum` and `maximum` exactly: a NaN operand gives a NaN, −0 is below +0.
+// `fminnum` and `fmaxnum` are `fminnm` and `fmaxnm` on operands made quiet first (D368): the
+// instructions are the 2008 `minNum`, which answers a NaN for a signalling NaN beside a number, where
+// the IR's `minimumNumber` answers the number.
+s_fbin(c: *Selector, i: InstId) -> string
+    val (k, env) = c.src.inst_at(i).op match
+        OpFBin(k, e) -> (k, e)
+        _ -> (FbAdd, fp_default())
+    val z = c.fz(c.aty(i, 0))
+
+    if k == FbRem then return c.refuse(i, "is the C library's `fmod`, a call legalisation makes; no instruction computes it")
+
+    val number = k == FbMinNum || k == FbMaxNum
+
+    if !(number || k == FbMin || k == FbMax)
+        val e = rounding(c, i, env)
+
+        if e != "" then return e
+
+    val op = k match
+        FbAdd -> FaAdd
+        FbSub -> FaSub
+        FbMul -> FaMul
+        FbDiv -> FaDiv
+        FbMin -> FaMin
+        FbMax -> FaMax
+        FbMinNum -> FaMinNm
+        _ -> FaMaxNm
+    val (a, b) = both_regs(c, i)
+    val x = if number then quietened(c, c.arg(i, 0), a, op, z) else a
+    val y = if number then quietened(c, c.arg(i, 1), b, op, z) else b
+
+    c.bind_result(i, 0, c.emit1(MFAlu(op, z), [x, y], fclass_of(z)))
+    ""
+end s_fbin
+
+// The registers of operands 0 and 1. A lane the operation copies out itself is asked for last: the other operand may still
+// be waiting, and read the vector the lane is in (D2732).
+private both_regs(c: *Selector, i: InstId) -> (ValueId, ValueId)
+    if c.late[c.arg(i, 0).ix()]
+        val b = c.reg(c.arg(i, 1))
+
+        return (c.reg(c.arg(i, 0)), b)
+
+    val a = c.reg(c.arg(i, 0))
+
+    (a, c.reg(c.arg(i, 1)))
+
+// `fneg` and `fabs` change the sign bit alone, a NaN's included; `fsqrt` rounds.
+s_fun(c: *Selector, i: InstId) -> string
+    val (k, env) = c.src.inst_at(i).op match
+        OpFUn(k, e) -> (k, e)
+        _ -> (FuNeg, fp_default())
+    val z = c.fz(c.aty(i, 0))
+
+    if k == FuSqrt
+        val e = rounding(c, i, env)
+
+        if e != "" then return e
+
+    val op = k match
+        FuNeg -> FnNeg
+        FuAbs -> FnAbs
+        FuSqrt -> FnSqrt
+
+    c.bind_result(i, 0, c.emit1(MFUn(op, z), [c.reg(c.arg(i, 0))], fclass_of(z)))
+    ""
+
+// `fma %a, %b, %c` is `fmadd`: a × b + c, rounded once.
+s_fma(c: *Selector, i: InstId) -> string
+    val env = c.src.inst_at(i).op match
+        OpFma(e) -> e
+        _ -> fp_default()
+    val e = rounding(c, i, env)
+
+    if e != "" then return e
+
+    val z = c.fz(c.aty(i, 0))
+    val a = c.reg(c.arg(i, 0))
+    val b = c.reg(c.arg(i, 1))
+    val d = c.reg(c.arg(i, 2))
+
+    c.bind_result(i, 0, c.emit1(MFMadd(z), [a, b, d], fclass_of(z)))
+    ""
+
+// A float comparison whose value is wanted in a register: `fcmp` and `cset`.
+s_fcmp(c: *Selector, i: InstId) -> string
+    val cond = c.fcompare(i)
+
+    c.bind_result(i, 0, c.emit1(MCset(cond, SzW), [], RcGpr32))
+    ""
+
+// `fext` and `ftrunc` are `fcvt`; widening is exact, narrowing rounds.
+s_fconv(c: *Selector, i: InstId) -> string
+    val (to, env, rounds) = c.src.inst_at(i).op match
+        OpFExt(t, e) -> (t, e, false)
+        OpFTrunc(t, e) -> (t, e, true)
+        _ -> (c.rty(i, 0), fp_default(), false)
+
+    if rounds
+        val e = rounding(c, i, env)
+
+        if e != "" then return e
+
+    val a = c.reg(c.arg(i, 0))
+    val z = c.fz(to)
+
+    c.bind_result(i, 0, if z == c.fz(c.aty(i, 0)) then a else c.emit1(MFCvt(z), [a], fclass_of(z)))
+    ""
+
+// `itof` is `scvtf` or `ucvtf` from the `w` or the `x` register the integer is in; legalisation has
+// brought a narrower integer to one (D360).
+s_itof(c: *Selector, i: InstId) -> string
+    val (signed, to, env) = c.src.inst_at(i).op match
+        OpIToF(s, t, e) -> (s, t, e)
+        _ -> (false, c.rty(i, 0), fp_default())
+    val e = rounding(c, i, env)
+
+    if e != "" then return e
+
+    val z = c.fz(to)
+
+    c.bind_result(i, 0, c.emit1(MIToF(signed, c.sz(c.aty(i, 0)), z), [c.reg(c.arg(i, 0))], fclass_of(z)))
+    ""
+
+// The bits of ±2^e at format `z`.
+private pow2(z: Fz, e: u64, minus: bool) -> u64 =
+    if z == FzD then ((1023 + e) << 52) | (if minus then u64(1) << 63 else 0) else ((127 + e) << 23) | (if minus then u64(1) << 31 else 0)
+
+// The bits of the lower bound of `ftoi`'s range to an `m`-bit integer, from format `z`, and whether the
+// bound itself is outside it. Unsigned, a value is in range above −1. Signed, it is in range above
+// −2^(m−1) − 1, which an `f64` holds for `m` = 32; in every other case no float lies strictly between
+// that and −2^(m−1), so the bound is −2^(m−1), itself in range.
+private ftoi_low(signed: bool, z: Fz, m: u32) -> (u64, bool)
+    if !signed then return (pow2(z, 0, true), true)
+
+    if z == FzD && m == 32 then return (pow2(z, 31, true) | (u64(1) << 21), true)
+
+    (pow2(z, u64(m - 1), true), false)
+
+// `ftoi` is `fcvtzs` or `fcvtzu` into the `w` or the `x` register, which truncate toward zero, saturate
+// at the ends of the range and give 0 for a NaN: the `sat` mode exactly, and one of `poison`'s outcomes.
+// The `trap` mode checks the range first (D369): `fcmp` with the lower bound, `fccmp` with the upper
+// one where that held, and one branch to a trap block — taken for a NaN too, which fails the first.
+s_ftoi(c: *Selector, i: InstId) -> string
+    val (signed, mode, to) = c.src.inst_at(i).op match
+        OpFToI(s, m, t, _) -> (s, m, t)
+        _ -> (false, FiSat, c.rty(i, 0))
+
+    if !(c.cls(to) == ScW || c.cls(to) == ScX)
+        return c.refuse(i, s"converts to ${type_text(c.m, to)}, and selection converts to `i32` and `i64`, which legalisation brings every conversion to")
+
+    val z = c.fz(c.aty(i, 0))
+    val sz = c.sz(to)
+    val m = sz_bits(sz)
+    val a = c.reg(c.arg(i, 0))
+
+    if mode == FiTrap
+        val (lo, strict) = ftoi_low(signed, z, m)
+        val low_r = c.float_const(lo, z)
+        val high_r = c.float_const(pow2(z, u64(if signed then m - 1 else m), false), z)
+
+        c.emit0(MFCmp(z), [a, low_r])
+        // Where the value is above the lower bound, N says it is below the upper one; elsewhere N is clear.
+        c.emit0(MFCcmp(if strict then CoGt else CoGe, 0, z), [a, high_r])
+        c.trap_on(OaCond(CoPl), BRK_CONVERSION)
+
+    c.bind_result(i, 0, c.emit1(MFToI(signed, z, sz), [a], class_of(sz)))
+    ""
+end s_ftoi
+
+// The environment's operations (D548), on `FPCR.RMode` (bits 22 and 23, the IR's codes in its own
+// order) and the five flags at the bottom of `FPSR` (the IR's bits in its own order). A reading is
+// `mrs` and the field taken out; a writing is `mrs`, the field cleared, the operand's low bits put in,
+// `msr` — the register's other bits, flush-to-zero and the trap enables among them, left as they were. A
+// constant operand, as a static mode's is, goes in as an immediate, and nothing goes in for zeros.
+s_fenv(c: *Selector, i: InstId) -> string
+    val op = c.src.inst_at(i).op
+    val (sr, lsb, width) = op match
+        OpFenvRound -> (SrFpcr, 22, 2)
+        OpFenvSetRound -> (SrFpcr, 22, 2)
+        _ -> (SrFpsr, 0, 5)
+    val field = ((u64(1) << u64(width)) - 1) << u64(lsb)
+
+    if op == OpFenvRound || op == OpFenvFlags
+        val x = c.emit1(MMrs(sr), [], RcGpr64)
+        val v = c.emit1(MBfx(false, SzX, u8(lsb), u8(width)), [x], RcGpr64)
+
+        c.bind_result(i, 0, c.emit1(MCopy, [v], RcGpr32))
+        return ""
+
+    c.imm(c.arg(i, 0)) match
+        Some(k) ->
+            val bits = (k << u64(lsb)) & field
+
+            if bits == 0 || is_logical_imm(bits, 64)
+                val old = c.emit1(MMrs(sr), [], RcGpr64)
+                val cleared = if bits == field then old else c.emit1(MAluI(AlAnd, SzX, ~field), [old], RcGpr64)
+
+                c.emit0(MMsr(sr), [if bits == 0 then cleared else c.emit1(MAluI(AlOrr, SzX, bits), [cleared], RcGpr64)])
+                return ""
+        None -> ()
+
+    val low = c.emit1(MBfx(false, SzX, 0, u8(width)), [c.reg(c.arg(i, 0))], RcGpr64)
+    val old = c.emit1(MMrs(sr), [], RcGpr64)
+    val cleared = c.emit1(MAluI(AlAnd, SzX, ~field), [old], RcGpr64)
+    val new = c.emit1(MAlu(AlOrr, SzX, SkLsl, u8(lsb)), [cleared, low], RcGpr64)
+
+    c.emit0(MMsr(sr), [new])
+    ""
+end s_fenv
+
+// `bitcast` between an integer and a float of one width is `fmov` between the register files; within
+// a file it is its operand's register. A constant is made in the file it ends in.
+s_bitcast(c: *Selector, i: InstId) -> string
+    val to = c.src.inst_at(i).op match
+        OpBitcast(t) -> t
+        _ -> c.rty(i, 0)
+    val v = c.arg(i, 0)
+    val from = c.aty(i, 0)
+
+    if c.cls(to) == ScOther then return c.refuse(i, s"casts to ${type_text(c.m, to)}, which selection does not hold")
+
+    if c.is_float(from) == c.is_float(to)
+        c.bind_result(i, 0, c.reg(v))
+        c.zext[c.result(i, 0).ix()] = c.zext[v.ix()]
+        return ""
+
+    if c.is_float(to)
+        val z = c.fz(to)
+        val r = c.imm(v) match
+            Some(bits) -> c.float_const(bits, z)
+            None -> c.emit1(MFFromG(z), [c.reg(v)], fclass_of(z))
+
+        c.bind_result(i, 0, r)
+        return ""
+
+    val z = c.fz(from)
+    val r = c.fimm(v) match
+        Some(bits) -> c.materialise(bits, fz_sz(z))
+        None -> c.emit1(MGFromF(z), [c.reg(v)], class_of(fz_sz(z)))
+
+    c.bind_result(i, 0, r)
+    ""
+end s_bitcast

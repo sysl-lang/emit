@@ -1,0 +1,640 @@
+module org.emitcode.obj
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.encoding.{push_u16_le, push_u32_le, get_u16_le, get_u32_le}
+import sysl.text.from_utf8_lossy
+
+// The object and archive formats of the small machines (`docs/toolchain.md § Small machines' formats`,
+// D1130): Bitty8's `.b8o` and `.b8a`, the 48K's `.k48o` and `.k48a`. The two are one layout at two field
+// widths, so each is a `SmallFormat` value and one reader and one writer serve both. A format carries the
+// target description its relocations are applied by (D1004), so an object read from one is an `EmitFile`
+// like any other.
+//
+// An object is a header, the sections with their contents, the symbols, the relocations and a string table
+// of NUL-terminated names, every number little-endian:
+//
+//     header      magic, version 1, u16 sections, then symbols, relocations and string bytes, each wide
+//     section     name (wide), kind (u8), [log₂ alignment (u8)], size (wide), contents (none for bss)
+//     symbol      name (wide), section (index), binding (u8), value (wide)
+//     relocation  section (index), type (u8), offset (wide), symbol (wide), addend (wide, signed)
+//
+// A section index of all ones is an import and one less an absolute symbol. An archive is a header (magic,
+// version, members and index entries, each wide), the index (name, member), the members (name, size,
+// bytes), and a string table running to the end of the file.
+
+// A relocation type of a format: its number in the file, the target's kind it is, and the bias the file's
+// addend takes to become the model's (D1133): Bitty8's REL8 measures from the byte after the patched one,
+// which is a PC-relative kind with an addend one less.
+struct SmallReloc derives Eq
+    code: u8
+    kind: u16
+    bias: i64
+
+// A small machine's object format as data.
+struct SmallFormat derives Eq
+    // The machine, for messages: `Bitty8`, `48K`.
+    name: string
+    // The object's and the archive's magic, before the version byte.
+    magic: string
+    archive_magic: string
+    // The bytes of a wide field: every name, size, value, offset, symbol number, addend and count but the
+    // sections', which is two bytes in both.
+    wide: u8
+    // The bytes of a section index.
+    sec_index: u8
+    // Whether a section entry carries the log₂ of its alignment, and the largest that may be.
+    align_byte: bool
+    max_align_log2: u8
+    // Whether binding 2, a weak import, exists.
+    weak_imports: bool
+    // A section kind the linker reads rather than places, which the reader leaves out, or 255.
+    unplaced: u8
+    relocs: Buf[SmallReloc]
+    target: TargetDesc
+
+    // The marker of an import's section index, and of an absolute symbol's.
+    undefined(self) -> u64 = (u64(1) << u64(8 * self.sec_index)) - 1
+
+    absolute(self) -> u64 = self.undefined() - 1
+
+    // The largest number a wide field holds.
+    wide_max(self) -> u64 = (u64(1) << u64(8 * self.wide)) - 1
+
+    // The type `code` of the file, if it is one.
+    reloc_of(self, code: u8) -> Option[SmallReloc]
+        for r in self.relocs
+            if r.code == code then return Some(r)
+
+        None
+    end reloc_of
+
+    // The type of kind `kind` of the target, if the format has one.
+    reloc_kind(self, kind: u32) -> Option[SmallReloc]
+        for r in self.relocs
+            if u32(r.kind) == kind then return Some(r)
+
+        None
+    end reloc_kind
+end SmallFormat
+
+// The section kinds of both formats in their numbers, and their names: a section of kind `k` is named
+// `.` and its kind's name unless it says otherwise.
+val SMALL_KINDS: [4]SecKind = [SkText, SkConst, SkData, SkZero]
+
+val SMALL_KIND_NAMES: [4]string = ["text", "rodata", "data", "bss"]
+
+private field(from: u8, width: u8, to: u8) -> Buf[BitField]
+    var b: Buf[BitField] = buf()
+
+    b.push(BitField(from, width, to))
+    b
+end field
+
+// Bitty8's relocations (`bitty8/docs/object-format.md § Relocation types`) through D565's formulas.
+bitty8_target() -> TargetDesc
+    var hows: Buf[RelocHow] = buf()
+
+    hows.push(RelocHow("abs16", FmAbs, 2, 0, 16, CkNone, false, field(0, 16, 0)))
+    hows.push(RelocHow("lo8", FmAbs, 1, 0, 16, CkNone, false, field(0, 8, 0)))
+    hows.push(RelocHow("hi8", FmAbs, 1, 0, 16, CkNone, false, field(8, 8, 0)))
+    hows.push(RelocHow("rel8", FmPcRel, 1, 0, 8, CkSigned, false, field(0, 8, 0)))
+    TargetDesc("bitty8-none", 1, 0, 0, hows, buf())
+end bitty8_target
+
+// The 48K's relocations (`isa79/docs/object-format.md § Relocation types`) through D565's formulas.
+k48_link_target() -> TargetDesc
+    var hows: Buf[RelocHow] = buf()
+
+    hows.push(RelocHow("abs32", FmAbs, 4, 0, 32, CkNone, false, field(0, 32, 0)))
+    hows.push(RelocHow("hi21", FmAbs, 4, 0, 32, CkNone, false, field(11, 21, 11)))
+    hows.push(RelocHow("lo11", FmAbs, 4, 0, 32, CkNone, false, field(0, 11, 15)))
+    hows.push(RelocHow("pchi21", FmPcRel, 4, 0, 32, CkNone, false, field(11, 21, 11)))
+    hows.push(RelocHow("pclo11", FmPcRel, 4, 0, 32, CkNone, false, field(0, 11, 15)))
+    hows.push(RelocHow("pcrel17", FmPcRel, 4, 0, 17, CkSigned, false, field(0, 17, 15)))
+    hows.push(RelocHow("b21", FmPcRel, 4, 1, 21, CkSigned, true, field(0, 21, 11)))
+    TargetDesc("k48-none", 2, 0, 0, hows, buf())
+end k48_link_target
+
+// `.b8o` and `.b8a`: 16-bit fields, one-byte section indices, no alignment, weak imports, and a debug kind
+// (4) the linker reads rather than places.
+bitty8_format() -> SmallFormat
+    var r: Buf[SmallReloc] = buf()
+
+    r.push(SmallReloc(1, 0, 0))
+    r.push(SmallReloc(2, 1, 0))
+    r.push(SmallReloc(3, 2, 0))
+    r.push(SmallReloc(4, 3, -1))
+    SmallFormat("Bitty8", "B8O", "B8A", 2, 1, false, 0, true, 4, r, bitty8_target())
+end bitty8_format
+
+// `.k48o` and `.k48a`: 32-bit fields, two-byte section indices, alignment up to 2^12, no weak imports.
+k48_format() -> SmallFormat
+    var r: Buf[SmallReloc] = buf()
+
+    for k in 0..<7
+        r.push(SmallReloc(u8(k + 1), u16(k), 0))
+
+    SmallFormat("48K", "K48O", "K48A", 4, 2, true, 12, false, 255, r, k48_link_target())
+end k48_format
+
+// Every small format, Bitty8's first.
+small_formats() -> Buf[SmallFormat]
+    var b: Buf[SmallFormat] = buf()
+
+    b.push(bitty8_format())
+    b.push(k48_format())
+    b
+end small_formats
+
+private starts_with(b: []const u8, magic: string) -> bool
+    if b.len < magic.bytes.len then return false
+
+    for k in 0..<magic.bytes.len
+        if b[k] != magic.bytes[k] then return false
+
+    true
+end starts_with
+
+// The small format whose object (`false`) or archive (`true`) `b` begins as, if any.
+small_kind_of(b: []const u8) -> Option[(SmallFormat, bool)]
+    for f in small_formats()
+        if starts_with(b, f.magic) then return Some((f, false))
+
+        if starts_with(b, f.archive_magic) then return Some((f, true))
+
+    None
+end small_kind_of
+
+// -- reading -------------------------------------------------------------------------------------------------
+
+// A cursor over a file's bytes that refuses to read past the end.
+private struct Cursor
+    b: []const u8
+    at: usize
+
+    need(self, n: usize, what: string) -> Result[unit, ReadError] =
+        if self.b.len - self.at < n then Err(ReadError(u64(self.at), s"the file ends inside ${what}")) else Ok(())
+
+    // The `n`-byte little-endian number at the cursor, which moves past it.
+    num(*self, n: u8, what: string) -> Result[u64, ReadError]
+        self.need(usize(n), what)?
+
+        val s = self.b[self.at..<self.at + usize(n)]
+        val v = if n == 1 then u64(s[0]) elif n == 2 then u64(get_u16_le(s).unwrap()) else u64(get_u32_le(s).unwrap())
+
+        self.at += usize(n)
+        Ok(v)
+    end num
+end Cursor
+
+// `v`, a field of `n` bytes, read as two's complement.
+private signed(v: u64, n: u8) -> i64
+    val bits = u64(8 * n)
+
+    if v >= u64(1) << (bits - 1) then i64.wrap(v) - i64.wrap(u64(1) << bits) else i64.wrap(v)
+end signed
+
+// The name at `offset` of string table `table`, which starts at file offset `base`.
+private name_at(table: []const u8, base: usize, offset: u64, what: string) -> Result[string, ReadError]
+    if offset >= u64(table.len) then return Err(ReadError(u64(base), s"${what} names string offset ${offset}, past the end of the ${table.len}-byte string table"))
+
+    val start = usize(offset)
+    var stop = start
+
+    while stop < table.len && table[stop] != 0
+        stop += 1
+
+    if stop == table.len then return Err(ReadError(u64(base + start), s"${what}'s name at string offset ${offset} has no NUL before the table ends"))
+
+    Ok(from_utf8_lossy(table[start..<stop]))
+end name_at
+
+// The magic and the version byte: what both of a format's files begin with.
+private check_magic(f: SmallFormat, b: []const u8, magic: string, what: string) -> Result[usize, ReadError]
+    if !starts_with(b, magic) then return Err(ReadError(0, s"not a ${f.name} ${what}: the file does not begin with '${magic}'"))
+
+    val v = magic.bytes.len
+
+    if b.len <= v then return Err(ReadError(u64(b.len), "the file ends inside the header"))
+
+    if b[v] != 1 then return Err(ReadError(u64(v), s"${what} format version ${b[v]}; this reader knows version 1"))
+
+    Ok(v + 1)
+end check_magic
+
+// The kinds a format's message lists: `0 text, 1 rodata, 2 data, 3 bss`, and the unplaced one.
+private kinds_text(f: SmallFormat) -> string
+    var s = "0 text, 1 rodata, 2 data, 3 bss"
+
+    if f.unplaced != 255 then s = s + s", ${f.unplaced} debug"
+
+    s
+end kinds_text
+
+// The object a file of format `f` holds, as an EMIT file of the format's target, or why it is not one
+// (D1130). A section of the unplaced kind is left out, and the indices after it close up: it holds no
+// symbol and no relocation patches it, which the reader checks.
+read_small(f: SmallFormat, b: []const u8) -> Result[EmitFile, ReadError]
+    var r = Cursor(b, check_magic(f, b, f.magic, "object")?)
+    val nsec = r.num(2, "the header")?
+    val nsym = r.num(f.wide, "the header")?
+    val nrel = r.num(f.wide, "the header")?
+    val nstr = r.num(f.wide, "the header")?
+
+    if nsec >= f.absolute() then return Err(ReadError(u64(f.magic.bytes.len + 1), s"the header counts ${nsec} sections; ${f.absolute()} and ${f.undefined()} are the absolute and undefined markers"))
+
+    var o = new_object()
+    var sec_names: Buf[u64] = buf()
+    // Each file section's index in the object, or none for one left out.
+    var index_of: Buf[Option[u32]] = buf()
+    var kinds: Buf[u8] = buf()
+
+    for i in 0..<nsec
+        val at = r.at
+        val name = r.num(f.wide, "a section entry")?
+        val code = r.num(1, "a section entry")?
+        val al = if f.align_byte then r.num(1, "a section entry")? else u64(0)
+        val size = r.num(f.wide, "a section entry")?
+
+        if code >= 4 && code != u64(f.unplaced) then return Err(ReadError(u64(at) + u64(f.wide), s"section ${i} has kind ${code}; the kinds are ${kinds_text(f)}"))
+
+        if al > u64(f.max_align_log2) then return Err(ReadError(u64(at) + u64(f.wide) + 1, s"section ${i} asks for alignment 2^${al}; the largest is 2^${f.max_align_log2}"))
+
+        val kind = if code < 4 then SMALL_KINDS[usize(code)] else SkData
+        var x = new_section(kind, u64(1) << al)
+
+        x.size = size
+
+        if code != 3
+            r.need(usize(size), s"the contents of section ${i}")?
+            x.bytes.extend(b[r.at..<r.at + usize(size)])
+            r.at += usize(size)
+
+        kinds.push(u8(code))
+        sec_names.push(name)
+
+        if code == u64(f.unplaced)
+            index_of.push(None)
+        else
+            index_of.push(Some(u32(o.sections.len())))
+            o.sections.push(x)
+
+    var sym_names: Buf[u64] = buf()
+
+    for i in 0..<nsym
+        val at = u64(r.at)
+        val name = r.num(f.wide, "a symbol entry")?
+        val sec = r.num(f.sec_index, "a symbol entry")?
+        val bind = r.num(1, "a symbol entry")?
+        val value = r.num(f.wide, "a symbol entry")?
+        val sat = at + u64(f.wide)
+        val bat = sat + u64(f.sec_index)
+        val most: u64 = if f.weak_imports then 2 else 1
+
+        if sec != f.undefined() && sec != f.absolute() && sec >= nsec then return Err(ReadError(sat, s"symbol ${i} is in section ${sec}, and the object has ${nsec}"))
+
+        if bind > most then return Err(ReadError(bat, s"symbol ${i} has binding ${bind}; a binding is ${if f.weak_imports then "0 local, 1 global or 2 weak" else "0 local or 1 global"}"))
+
+        if bind == 2 && sec != f.undefined() then return Err(ReadError(bat, s"symbol ${i} is weak and defined; only an import is weak"))
+
+        if bind == 0 && sec == f.undefined() then return Err(ReadError(bat, s"symbol ${i} is undefined and local; an import is global"))
+
+        var def = DfUndefined
+
+        if sec == f.absolute()
+            def = DfAbs(value)
+        elif sec != f.undefined()
+            index_of[usize(sec)] match
+                Some(k) -> def = DfSection(k, value, 0)
+                None -> return Err(ReadError(sat, s"symbol ${i} is in section ${sec}, which is debug and holds no symbols"))
+
+        val bd = if bind == 0 then BdLocal elif bind == 1 then BdGlobal else BdWeak
+
+        sym_names.push(name)
+        o.symbols.push(Symbol("", def, bd))
+
+    for i in 0..<nrel
+        val at = u64(r.at)
+        val sec = r.num(f.sec_index, "a relocation entry")?
+        val code = r.num(1, "a relocation entry")?
+        val off = r.num(f.wide, "a relocation entry")?
+        val sym = r.num(f.wide, "a relocation entry")?
+        val addend = signed(r.num(f.wide, "a relocation entry")?, f.wide)
+        val oat = at + u64(f.sec_index) + 1
+        val t = f.reloc_of(u8(code)) match
+            Some(t) -> t
+            None -> return Err(ReadError(at + u64(f.sec_index), s"relocation ${i} has type ${code}; the types are 1 to ${f.relocs.len()}"))
+
+        if sec >= nsec then return Err(ReadError(at, s"relocation ${i} patches section ${sec}, and the object has ${nsec}"))
+
+        if kinds[usize(sec)] == 3 then return Err(ReadError(at, s"relocation ${i} patches a bss section, which has no contents"))
+
+        val k = index_of[usize(sec)] match
+            Some(k) -> k
+            None -> return Err(ReadError(at, s"relocation ${i} patches a debug section, whose places are sections and offsets"))
+        val h = f.target.hows[usize(t.kind)]
+
+        if off + u64(h.bytes) > o.sections[usize(k)].size then return Err(ReadError(oat, s"relocation ${i} patches offset ${off}, outside its ${o.sections[usize(k)].size}-byte section"))
+
+        if sym >= nsym then return Err(ReadError(oat + u64(f.wide), s"relocation ${i} names symbol ${sym}, and the object has ${nsym}"))
+
+        o.sections[usize(k)].relocs.push(Reloc(off, u32(sym), emit_reloc_type(f.target, t.kind), addend + t.bias))
+
+    val base = r.at
+
+    r.need(usize(nstr), "the string table")?
+
+    val table = b[base..<base + usize(nstr)]
+
+    if base + usize(nstr) != b.len then return Err(ReadError(u64(base) + nstr, s"${u64(b.len) - u64(base) - nstr} bytes follow the string table"))
+
+    for i in 0..<sec_names.len()
+        val name = name_at(table, base, sec_names[i], s"section ${i}")?
+
+        index_of[i] match
+            Some(k) -> o.sections[usize(k)].name = if name == "." + SMALL_KIND_NAMES[usize(kinds[i])] then "" else name
+            None -> ()
+
+    for i in 0..<sym_names.len()
+        o.symbols[i].name = name_at(table, base, sym_names[i], s"symbol ${i}")?
+
+    Ok(EmitFile(o, f.target))
+end read_small
+
+// -- writing -------------------------------------------------------------------------------------------------
+
+// The string table being built, each distinct name once, in the order first asked for.
+private struct SmallStrings
+    bytes: Buf[u8]
+    seen: Map[string, u64]
+
+    offset_of(*self, name: string) -> u64
+        self.seen.get(name) match
+            Some(at) -> return at
+            None -> ()
+
+        val at = u64(self.bytes.len())
+
+        self.bytes.extend(name.bytes)
+        self.bytes.push(0)
+        self.seen.put(name, at)
+        at
+    end offset_of
+end SmallStrings
+
+// `v` as an `n`-byte little-endian field.
+private put(out: Buf[u8], n: u8, v: u64)
+    if n == 1
+        out.push(u8.wrap(v))
+    elif n == 2
+        push_u16_le(out, u16.wrap(v))
+    else
+        push_u32_le(out, u32.wrap(v))
+end put
+
+// The kind number of a section of kind `k`, or none for a kind the formats cannot hold.
+private small_code(k: SecKind) -> Option[u64] = k match
+    SkText -> Some(0)
+    SkConst -> Some(1)
+    SkCString -> Some(1)
+    SkData -> Some(2)
+    SkConstRel -> Some(2)
+    SkZero -> Some(3)
+    _ -> None
+
+// The section of kind `k` a small machine's linker places an unnamed section of that kind in, `.` and the
+// format's name of the kind, or "" for a kind the formats cannot hold.
+small_kind_section(k: SecKind) -> string = small_code(k) match
+    Some(c) -> "." + SMALL_KIND_NAMES[usize(c)]
+    None -> ""
+
+// The name section `x` has in a small machine's object: its own, or its kind's.
+small_section_name(x: Section) -> string = if x.name != "" then x.name else small_kind_section(x.kind)
+
+// Object `o` as the bytes of a file of format `f`, or why the format cannot hold it (D1130). Relocations are
+// written section by section, in the object's order.
+write_small(f: SmallFormat, o: Object) -> Result[Buf[u8], string]
+    var strings = SmallStrings(buf(), map())
+    var body: Buf[u8] = buf()
+    val wmax = f.wide_max()
+    val where = s"a ${f.name} object"
+
+    if u64(o.sections.len()) >= f.absolute() then return Err(s"${o.sections.len()} sections are more than ${where} holds")
+
+    if u64(o.symbols.len()) > wmax then return Err(s"${o.symbols.len()} symbols are more than ${where} holds")
+
+    for x in o.sections
+        val label = sec_label(x)
+        val code = small_code(x.kind) match
+            Some(c) -> c
+            None ->
+                val what = if x.kind == SkInit then "functions run before the program" else "thread-local data"
+
+                return Err(s"section ${label} holds ${what}, which ${where} cannot hold")
+        val name = if x.name == "" then "." + SMALL_KIND_NAMES[usize(code)] else x.name
+        val al = u64(x.align.trailing_zeros())
+
+        if x.size > wmax then return Err(s"section ${label} is ${x.size} bytes, more than ${where} holds")
+
+        if f.align_byte && al > u64(f.max_align_log2) then return Err(s"section ${label} asks for alignment ${x.align}; ${where} reaches 2^${f.max_align_log2}")
+
+        if !f.align_byte && x.align != 1 then return Err(s"section ${label} asks for alignment ${x.align}, and ${where} has none")
+
+        put(body, f.wide, strings.offset_of(name))
+        put(body, 1, code)
+
+        if f.align_byte then put(body, 1, al)
+
+        put(body, f.wide, x.size)
+
+        if code != 3 then body.extend(x.bytes.view())
+
+    for y in o.symbols
+        if y.tls then return Err(s"symbol ${y.name} is thread-local, which ${where} cannot hold")
+
+        val (sec, value) = y.def match
+            DfSection(k, off, _) -> (u64(k), off)
+            DfUndefined -> (f.undefined(), u64(0))
+            DfAbs(v) -> (f.absolute(), v)
+            DfCommon(_, _) -> return Err(s"symbol ${y.name} is common, which ${where} cannot hold")
+        val undefined = sec == f.undefined()
+        val bind = y.bind match
+            BdLocal -> if undefined then return Err(s"symbol ${y.name} is undefined and local") else u64(0)
+            BdGlobal -> u64(1)
+            BdWeak ->
+                if !undefined then return Err(s"symbol ${y.name} is a weak definition, which ${where} cannot hold")
+
+                if !f.weak_imports then return Err(s"symbol ${y.name} is a weak import, which ${where} cannot hold")
+
+                u64(2)
+
+        if value > wmax then return Err(s"symbol ${y.name} has value ${value}, more than ${where} holds")
+
+        put(body, f.wide, strings.offset_of(y.name))
+        put(body, f.sec_index, sec)
+        put(body, 1, bind)
+        put(body, f.wide, value)
+
+    var nrel: u64 = 0
+    val lo = -(i64(1) << i64(8 * f.wide - 1))
+    val hi = (i64(1) << i64(8 * f.wide - 1)) - 1
+
+    for k in 0..<o.sections.len()
+        val x = o.sections[k]
+
+        for r in x.relocs
+            val at = s"section ${sec_label(x)}: relocation ${r.rel.name} at ${r.at}"
+            val t = f.reloc_kind(r.rel.kind) match
+                Some(t) -> t
+                None -> return Err(s"${at} is no type of ${where}")
+            val addend = r.addend - t.bias
+
+            if sec_is_zero(x.kind) then return Err(s"${at}: a bss section has no bytes to relocate")
+
+            if r.at + u64(f.target.hows[usize(t.kind)].bytes) > x.size then return Err(s"${at} writes past its ${x.size} bytes")
+
+            if usize(r.sym) >= o.symbols.len() then return Err(s"${at} names symbol ${r.sym}, and there are ${o.symbols.len()}")
+
+            if addend < lo || addend > hi then return Err(s"${at} has addend ${r.addend}, more than ${where} holds")
+
+            put(body, f.sec_index, u64(k))
+            put(body, 1, u64(t.code))
+            put(body, f.wide, r.at)
+            put(body, f.wide, u64(r.sym))
+            put(body, f.wide, u64.wrap(addend))
+            nrel += 1
+
+    if nrel > wmax then return Err(s"${nrel} relocations are more than ${where} holds")
+
+    if u64(strings.bytes.len()) > wmax then return Err(s"${strings.bytes.len()} bytes of names are more than ${where} holds")
+
+    var out: Buf[u8] = buf()
+
+    out.extend(f.magic.bytes)
+    out.push(1)
+    put(out, 2, u64(o.sections.len()))
+    put(out, f.wide, u64(o.symbols.len()))
+    put(out, f.wide, nrel)
+    put(out, f.wide, u64(strings.bytes.len()))
+    out.extend(body.view())
+    out.extend(strings.bytes.view())
+    Ok(out)
+end write_small
+
+// -- archives ------------------------------------------------------------------------------------------------
+
+// A member of an archive: an object file's bytes, stored under its name without the directory.
+struct ArMember derives Eq
+    name: string
+    bytes: Buf[u8]
+
+// An entry of an archive's index: member `member` defines global `name`.
+struct ArEntry derives Eq
+    name: string
+    member: u32
+
+// An archive: its members, and the index of every global each defines (absolute ones included, imports
+// not), in member order and within a member in symbol order.
+struct Archive derives Eq
+    members: Buf[ArMember]
+    index: Buf[ArEntry]
+
+// The archive of `members` of format `f`, in that order, with the index read off each one's symbols, or
+// why it cannot be one: a member that is not an object, or two of one name.
+small_archive_of(f: SmallFormat, members: Buf[ArMember]) -> Result[Archive, string]
+    var index: Buf[ArEntry] = buf()
+
+    for m in 0..<members.len()
+        val x = members[m]
+
+        for j in 0..<m
+            if members[j].name == x.name then return Err(s"two members are named '${x.name}'")
+
+        val file = read_small(f, x.bytes.view()) match
+            Ok(e) -> e
+            Err(e) -> return Err(s"member '${x.name}': ${e.text()}")
+
+        for y in file.obj.symbols
+            if y.bind == BdGlobal && y.def != DfUndefined then index.push(ArEntry(y.name, u32(m)))
+
+    Ok(Archive(members, index))
+end small_archive_of
+
+// Archive `a` as the bytes of a file of format `f`, or why the format cannot hold it.
+write_small_archive(f: SmallFormat, a: Archive) -> Result[Buf[u8], string]
+    var strings = SmallStrings(buf(), map())
+    var body: Buf[u8] = buf()
+    val wmax = f.wide_max()
+
+    for e in a.index
+        put(body, f.wide, strings.offset_of(e.name))
+        put(body, f.wide, u64(e.member))
+
+    for m in a.members
+        if u64(m.bytes.len()) > wmax then return Err(s"member '${m.name}' is ${m.bytes.len()} bytes, more than a ${f.name} archive holds")
+
+        put(body, f.wide, strings.offset_of(m.name))
+        put(body, f.wide, u64(m.bytes.len()))
+        body.extend(m.bytes.view())
+
+    if u64(a.members.len()) > wmax || u64(a.index.len()) > wmax || u64(strings.bytes.len()) > wmax then return Err(s"the archive's counts are more than a ${f.name} archive holds")
+
+    var out: Buf[u8] = buf()
+
+    out.extend(f.archive_magic.bytes)
+    out.push(1)
+    put(out, f.wide, u64(a.members.len()))
+    put(out, f.wide, u64(a.index.len()))
+    out.extend(body.view())
+    out.extend(strings.bytes.view())
+    Ok(out)
+end write_small_archive
+
+// The archive a file of format `f` holds, or why it is not one. Its members are not read as objects here: a
+// linker reads only the ones it pulls in.
+read_small_archive(f: SmallFormat, b: []const u8) -> Result[Archive, ReadError]
+    var r = Cursor(b, check_magic(f, b, f.archive_magic, "archive")?)
+    val nmem = r.num(f.wide, "the header")?
+    val nidx = r.num(f.wide, "the header")?
+    var idx_names: Buf[u64] = buf()
+    var idx_members: Buf[u64] = buf()
+
+    for i in 0..<nidx
+        val name = r.num(f.wide, "an index entry")?
+        val at = u64(r.at)
+        val member = r.num(f.wide, "an index entry")?
+
+        if member >= nmem then return Err(ReadError(at, s"index entry ${i} names member ${member}, and the archive has ${nmem}"))
+
+        idx_names.push(name)
+        idx_members.push(member)
+
+    var mem_names: Buf[u64] = buf()
+    var contents: Buf[Buf[u8]] = buf()
+
+    for i in 0..<nmem
+        val name = r.num(f.wide, "a member entry")?
+        val size = r.num(f.wide, "a member entry")?
+
+        r.need(usize(size), s"the contents of member ${i}")?
+
+        var c: Buf[u8] = buf()
+
+        c.extend(b[r.at..<r.at + usize(size)])
+        r.at += usize(size)
+        mem_names.push(name)
+        contents.push(c)
+
+    val base = r.at
+    val table = b[base..]
+    var a = Archive(buf(), buf())
+
+    for i in 0..<mem_names.len()
+        a.members.push(ArMember(name_at(table, base, mem_names[i], s"member ${i}")?, contents[i]))
+
+    for i in 0..<idx_names.len()
+        a.index.push(ArEntry(name_at(table, base, idx_names[i], s"index entry ${i}")?, u32(idx_members[i])))
+
+    Ok(a)
+end read_small_archive

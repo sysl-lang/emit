@@ -1,0 +1,435 @@
+module org.emitcode.driver
+@tests
+
+// Atomics on the machine itself (D484–D486): IR programs using every atomic operation at every width
+// and ordering, built at -O0 and -O1, linked by the system's linker and run, their output held to the IR
+// interpreter's — every value written as the sixteen hex digits of its bits; atomics shared with a
+// clang-compiled C unit through `__atomic_*` on the same objects, a 32-byte one among them, so both
+// sides take libSystem's lock; and four threads contending through pthreads.
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{remove_dir_all, temp_dir}
+import org.emitcode.ir.{parse_module, RMW_OPS, rmw_name, rmw_float}
+import org.emitcode.interp.{run_func, default_options, EReturned}
+import org.emitcode.opt.{OptLevel, O0, O1}
+
+// `@hex(i64)` writes a value's bits as sixteen hex digits and a newline through `putchar`.
+private val PRELUDE = raw"""
+    emit 1
+    decl @putchar(i32) -> i32
+
+    func @hex(%v: i64) {
+        br ^h(i64 60)
+        ^h(%s: i64):
+        %n = shr.u.mod %v, %s
+        %d = and %n, i64 15
+        %c = cmp.ult %d, i64 10
+        %a = add.wrap %d, i64 48
+        %b = add.wrap %d, i64 87
+        %ch = select %c, %a, %b
+        %c32 = trunc.wrap i32, %ch
+        %x = call @putchar(%c32)
+        %z = cmp.eq %s, i64 0
+        br.if %z, ^done, ^next
+        ^next:
+        %s2 = sub.wrap %s, i64 4
+        br ^h(%s2)
+        ^done:
+        %y = call @putchar(i32 10)
+        ret
+    }
+
+    """
+
+private val ORDERS: [5]string = ["relaxed", "acquire", "release", "acq_rel", "seq_cst"]
+
+// The lines of one function's body, each named value fresh.
+private struct Gen
+    lines: Buf[string]
+    k: u32
+
+    fresh(*self) -> string
+        self.k += 1
+        s"%t${self.k}"
+
+    line(*self, l: string) = self.lines.push("    " + l)
+
+    // Writes value `v` of type `ty`, `bits` wide: an integer zero-extended, or limb by limb; a float
+    // as its bits.
+    show(*self, v: string, ty: string, bits: u32)
+        if ty.starts_with("f")
+            val b = self.fresh()
+
+            self.line(s"${b} = bitcast i${bits}, ${v}")
+            self.show(b, s"i${bits}", bits)
+            return
+
+        if bits == 64
+            self.line(s"call @hex(${v})")
+            return
+
+        if bits < 64
+            val w = self.fresh()
+
+            self.line(s"${w} = ext.u i64, ${v}")
+            self.line(s"call @hex(${w})")
+            return
+
+        for j in 0..<bits / 64
+            val s = self.fresh()
+            val t = self.fresh()
+
+            self.line(s"${s} = shr.u.mod ${v}, ${ty} ${64 * j}")
+            self.line(s"${t} = trunc.wrap i64, ${s}")
+            self.line(s"call @hex(${t})")
+
+    // `rmw.op o` of `b` on a slot holding `a`: the old value and what the slot then holds.
+    rmw(*self, op: string, o: string, ty: string, bits: u32, a: string, b: string)
+        val x = self.fresh()
+        val y = self.fresh()
+
+        self.line(s"store ${ty} ${a}, %s, align 32")
+        self.line(s"${x} = rmw.${op} ${o} %s, ${ty} ${b}, align 32")
+        self.line(s"${y} = load ${ty}, %s, align 32")
+        self.show(x, ty, bits)
+        self.show(y, ty, bits)
+
+    // `cmpxchg ok fail` of `e` for `n` on a slot holding `a`: the old value, whether it stored, and
+    // what the slot then holds.
+    cas(*self, ok: string, fail: string, spurious: bool, ty: string, bits: u32, a: string, e: string, n: string)
+        val x = self.fresh()
+        val k = self.fresh()
+        val y = self.fresh()
+
+        self.line(s"store ${ty} ${a}, %s, align 32")
+        self.line(s"${x}, ${k} = cmpxchg${if spurious then ".weak" else ""} ${ok} ${fail} %s, ${ty} ${e}, ${ty} ${n}, align 32")
+        self.line(s"${y} = load ${ty}, %s, align 32")
+        self.show(x, ty, bits)
+        self.show(k, "i1", 1)
+        self.show(y, ty, bits)
+
+    // An atomic store at `so` and an atomic load back at `lo`, a fence between them.
+    round(*self, so: string, lo: string, f: string, ty: string, bits: u32, a: string)
+        val x = self.fresh()
+
+        self.line(s"store.atomic ${so} ${ty} ${a}, %s, align 32")
+        self.line(f)
+        self.line(s"${x} = load.atomic ${lo} ${ty}, %s, align 32")
+        self.show(x, ty, bits)
+
+    // The function `@name` of these lines, `%s` a 32-byte global aligned to 32 of its own (a slot may
+    // not be aligned beyond the stack's 16).
+    function_text(self, name: string) -> string =
+        s"global @b_${name} : i256 = i256 0, align 32\n\nfunc @${name}() {\n    %s = ptr.add @b_${name}, i64 0\n${self.lines.join("\n")}\n    ret\n}\n\n"
+end Gen
+
+private gen() -> Gen = Gen(buf(), 0)
+
+// Every integer `rmw` at every ordering, every `cmpxchg` ordering pair, weak and strong, succeeding and
+// failing, and loads and stores at each of their orderings with each fence, for integers `bits` wide.
+private int_width(bits: u32) -> string
+    var g = gen()
+    val ty = s"i${bits}"
+    val (a, b) = if bits > 64 then ("-3", "0x10000000000000005") else ("-3", "5")
+
+    for k in RMW_OPS
+        if rmw_float(k) then continue
+
+        for o in ORDERS
+            g.rmw(rmw_name(k), o, ty, bits, a, b)
+
+    for ok in ORDERS
+        for fail in ["relaxed", "acquire", "seq_cst"]
+            g.cas(ok, fail, false, ty, bits, a, a, b)
+            g.cas(ok, fail, true, ty, bits, a, b, b)
+
+    for (so, lo, f) in [("relaxed", "relaxed", "fence acquire"), ("release", "acquire", "fence release"), ("seq_cst", "seq_cst", "fence seq_cst"),
+            ("seq_cst", "acquire", "fence acq_rel"), ("release", "seq_cst", "fence.signal seq_cst")]
+        g.round(so, lo, f, ty, bits, a)
+
+    g.function_text(s"i${bits}")
+
+// Every float `rmw` and `xchg` at every ordering, `cmpxchg` of a float telling -0.0 from +0.0, and the
+// loads and stores, for `f32` or `f64`.
+private float_width(bits: u32) -> string
+    var g = gen()
+    val ty = s"f${bits}"
+
+    for op in ["fadd", "fsub", "fmin", "fmax", "xchg"]
+        for o in ORDERS
+            g.rmw(op, o, ty, bits, "1.5", "-2.25")
+
+        g.rmw(op, "seq_cst", ty, bits, "0.0", "-0.0")
+        g.rmw(op, "seq_cst", ty, bits, "-0.0", "0.0")
+
+    g.cas("seq_cst", "seq_cst", false, ty, bits, "-0.0", "0.0", "1.0")
+    g.cas("acq_rel", "acquire", false, ty, bits, "0.5", "0.5", "-8.0")
+    g.round("release", "acquire", "fence seq_cst", ty, bits, "-0.0")
+    g.function_text(ty)
+
+// Pointers exchanged and compared, written as their distance from where they point.
+private pointers() -> string = raw"""
+    func @pointers() {
+        slot $s : 8 align 8
+        slot $t : 8 align 8
+        %s = addr $s
+        %t = addr $t
+        store %s, %s, align 8
+        %o = rmw.xchg seq_cst %s, %t, align 8
+        %a = ptr.addr %o
+        %b = ptr.addr %s
+        %d = sub.wrap %a, %b
+        call @hex(%d)
+        %p, %k = cmpxchg acq_rel acquire %s, %t, %s, align 8
+        %e = ptr.addr %p
+        %c = ptr.addr %t
+        %f = sub.wrap %e, %c
+        call @hex(%f)
+        %w = ext.u i64, %k
+        call @hex(%w)
+        store.atomic release %t, %s, align 8
+        %l = load.atomic seq_cst ptr, %s, align 8
+        %g = ptr.addr %l
+        %h = sub.wrap %g, %c
+        call @hex(%h)
+        ret
+    }
+
+    """
+
+// The whole program: each width's function, then `@main` calling them.
+private program() -> string
+    var calls = ""
+    var funcs = ""
+
+    for bits in [u32(8), 16, 32, 64, 128, 256]
+        funcs = funcs + int_width(bits)
+        calls = calls + s"    call @i${bits}()\n"
+
+    for bits in [u32(32), 64]
+        funcs = funcs + float_width(bits)
+        calls = calls + s"    call @f${bits}()\n"
+
+    PRELUDE + funcs + pointers() + "func @main() -> i32 export {\n" + calls + "    call @pointers()\n    ret i32 0\n}\n"
+
+// The interpreter's run of `@main`: `exit N` and what it wrote.
+private interpreted(text: string) -> string
+    val out = run_func(parse_module(text, 64).unwrap(), "main", buf(), default_options())
+
+    out.end match
+        EReturned(vs) -> s"exit ${if vs.len() == 0 then 0 else vs[0].w[0] & 0xff}\n" + out.output_text()
+        _ -> "did not return: " + out.text()
+
+// `text` built at `level` both ways (the system's linker and EMIT's), linked and run.
+private native_at(text: string, level: OptLevel) -> string = native_module_at(parse_module(text, 64).unwrap(), level)
+
+@test(timeout: 1800)
+native_every_atomic_at_every_width_and_ordering_agrees_with_the_interpreter()
+    val text = program()
+    val oracle = interpreted(text)
+
+    // A spot check of the oracle itself: `rmw.xchg` of 5 for -3 at a byte gives -3 and leaves 5.
+    assert(oracle.starts_with("exit 0\n00000000000000fd\n0000000000000005\n"))
+    assert_eq(native_at(text, O0), oracle)
+    assert_eq(native_at(text, O1), oracle)
+
+// -- with clang ----------------------------------------------------------------------------------
+
+// The C unit: a 32-byte object, which neither side can reach without libSystem's lock, a 16-byte
+// one and an 8-byte one, each touched by clang's `__atomic_*`.
+private val C_SIDE = raw"""
+    #include <stdint.h>
+    typedef struct { uint64_t w[4]; } big;
+    _Alignas(32) big g_big;
+    _Alignas(16) unsigned __int128 g16;
+    uint64_t g8;
+    void c_store_big(uint64_t v) { big b = {{v, v + 1, v + 2, v + 3}}; __atomic_store(&g_big, &b, __ATOMIC_SEQ_CST); }
+    uint64_t c_sum_big(void) { big b; __atomic_load(&g_big, &b, __ATOMIC_SEQ_CST); return b.w[0] + b.w[1] + b.w[2] + b.w[3]; }
+    int c_cas_big(uint64_t from, uint64_t to) {
+        big e, n;
+        __atomic_load(&g_big, &e, __ATOMIC_RELAXED);
+        if (e.w[0] != from) return 2;
+        n = e;
+        n.w[0] = to;
+        return __atomic_compare_exchange(&g_big, &e, &n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    uint64_t c_add8(uint64_t v) { return __atomic_fetch_add(&g8, v, __ATOMIC_SEQ_CST); }
+    void c_store16(uint64_t lo, uint64_t hi) { __atomic_store_n(&g16, ((unsigned __int128)hi << 64) | lo, __ATOMIC_SEQ_CST); }
+    uint64_t c_hi16(void) { return (uint64_t)(__atomic_load_n(&g16, __ATOMIC_SEQ_CST) >> 64); }
+    uint64_t c_xor16(uint64_t v) { return (uint64_t)(__atomic_fetch_xor(&g16, (unsigned __int128)v << 64, __ATOMIC_ACQ_REL) >> 64); }
+    """
+
+// EMIT's side of the same objects: it reads what C wrote and writes what C reads, through the generic
+// calls for the 32-byte object, `ldp`/`stp`/`casp` for the 16-byte one and LSE for the 8-byte one.
+private val EMIT_SIDE = PRELUDE + raw"""
+    global @g_big : i256, align 32, extern
+    global @g16 : i128, align 16, extern
+    global @g8 : i64, align 8, extern
+    decl @c_store_big(i64)
+    decl @c_sum_big() -> i64
+    decl @c_cas_big(i64, i64) -> i32
+    decl @c_add8(i64) -> i64
+    decl @c_store16(i64, i64)
+    decl @c_hi16() -> i64
+    decl @c_xor16(i64) -> i64
+
+    func @main() -> i32 export {
+        call @c_store_big(i64 10)
+        %v = load.atomic seq_cst i256, @g_big, align 32
+        %v0 = trunc.wrap i64, %v
+        call @hex(%v0)
+        %v3s = shr.u.mod %v, i256 192
+        %v3 = trunc.wrap i64, %v3s
+        call @hex(%v3)
+        %n = add.wrap %v, i256 0x1000000000000000100000000000000010000000000000001
+        store.atomic seq_cst %n, @g_big, align 32
+        %sum = call @c_sum_big()
+        call @hex(%sum)
+        %old, %ok = cmpxchg seq_cst seq_cst @g_big, %n, %v, align 32
+        %okw = ext.u i64, %ok
+        call @hex(%okw)
+        %r = call @c_cas_big(i64 10, i64 100)
+        %rw = ext.u i64, %r
+        call @hex(%rw)
+        %x = rmw.xchg acq_rel @g_big, i256 7, align 32
+        %x0 = trunc.wrap i64, %x
+        call @hex(%x0)
+        %s2 = call @c_sum_big()
+        call @hex(%s2)
+        %a = rmw.add seq_cst @g8, i64 5, align 8
+        %b = call @c_add8(i64 3)
+        %c = load.atomic acquire i64, @g8, align 8
+        call @hex(%b)
+        call @hex(%c)
+        call @c_store16(i64 1, i64 2)
+        %w = load.atomic seq_cst i128, @g16, align 16
+        %wh = shr.u.mod %w, i128 64
+        %wht = trunc.wrap i64, %wh
+        call @hex(%wht)
+        store.atomic seq_cst i128 0x90000000000000003, @g16, align 16
+        %h = call @c_hi16()
+        call @hex(%h)
+        %y = rmw.add acq_rel @g16, i128 0x10000000000000000, align 16
+        %z = call @c_xor16(i64 1)
+        call @hex(%z)
+        %q, %qk = cmpxchg seq_cst seq_cst @g16, i128 0xb0000000000000003, i128 4, align 16
+        %qkw = ext.u i64, %qk
+        call @hex(%qkw)
+        %f = load.atomic relaxed i128, @g16, align 16
+        %ft = trunc.wrap i64, %f
+        call @hex(%ft)
+        ret i32 0
+    }
+    """
+
+// EMIT's object and clang's, built at `level` for EMIT, linked and run.
+private with_c(level: OptLevel) -> string
+    val d = dir_with([("c.c", C_SIDE)])
+    var got = write_object_at(parse_module(EMIT_SIDE, 64).unwrap(), d + "/t.o", level) match
+        Ok(_) -> ""
+        Err(e) -> "refused: " + e
+
+    if got == ""
+        val c = run_tool("clang", ["-arch", "arm64", "-O1", "-w", "-c", d + "/c.c", "-o", d + "/c.o"])
+
+        if c != "exit 0\n" then got = "clang: " + c
+
+    if got == ""
+        got = link([d + "/t.o", d + "/c.o"], d + "/t") match
+            Ok(_) -> run_tool(d + "/t", [])
+            Err(e) -> "link: " + e
+
+    remove_dir_all(d).unwrap()
+    got
+end with_c
+
+// What the shared program writes: C's 10..13 read by EMIT; EMIT's sum of them each plus one read by C
+// (50); EMIT's exchange succeeding back to 10..13; C's exchange of 10 for 100 succeeding (1); EMIT's
+// exchange of the whole object for 7 seeing 100, and C's sum of 7, 0, 0, 0; then the 8-byte and 16-byte
+// objects passed back and forth.
+private val SHARED = "exit 0\n000000000000000a\n000000000000000d\n0000000000000032\n0000000000000001\n0000000000000001\n0000000000000064\n0000000000000007\n" +
+    "0000000000000005\n0000000000000008\n0000000000000002\n0000000000000009\n000000000000000a\n0000000000000001\n0000000000000004\n"
+
+@test
+native_atomics_shared_with_clang_through_libsystem()
+    assert_eq(with_c(O0), SHARED)
+    assert_eq(with_c(O1), SHARED)
+
+// -- threads ---------------------------------------------------------------------------------------
+
+// Four threads through pthreads, each adding 1 twenty thousand times to an `i64` by `ldaddal`, an `i128`
+// by a `casp` loop, an `i256` by a loop over libSystem's compare-exchange, and an `f64` by a `cas` loop,
+// and incrementing an `i32` through a loop of weak `cmpxchg` the program writes itself.
+private val THREADS = PRELUDE + raw"""
+    decl @pthread_create(ptr, ptr, ptr, ptr) -> i32
+    decl @pthread_join(ptr, ptr) -> i32
+    global @c64 : i64 = i64 0, align 8
+    global @c128 : i128 = i128 0, align 16
+    global @c256 : i256 = i256 0, align 32
+    global @cf : f64 = f64 0, align 8
+    global @c32 : i32 = i32 0, align 4
+
+    func @worker(%arg: ptr) -> ptr {
+        br ^loop(i32 20000)
+        ^loop(%i: i32):
+        %a = rmw.add seq_cst @c64, i64 1, align 8
+        %b = rmw.add acq_rel @c128, i128 1, align 16
+        %c = rmw.add seq_cst @c256, i256 1, align 32
+        %d = rmw.fadd seq_cst @cf, f64 1, align 8
+        %o = load.atomic relaxed i32, @c32, align 4
+        br ^cas(%o)
+        ^cas(%e: i32):
+        %n = add.wrap %e, i32 1
+        %seen, %ok = cmpxchg.weak acq_rel relaxed @c32, %e, %n, align 4
+        br.if %ok, ^next, ^cas(%seen)
+        ^next:
+        %j = sub.wrap %i, i32 1
+        %z = cmp.eq %j, i32 0
+        br.if %z, ^done, ^loop(%j)
+        ^done:
+        ret ptr null
+    }
+
+    func @main() -> i32 export {
+        slot $t : 32 align 8
+        %t = addr $t
+        %t1 = ptr.add %t, i64 8
+        %t2 = ptr.add %t, i64 16
+        %t3 = ptr.add %t, i64 24
+        %r0 = call @pthread_create(%t, ptr null, @worker, ptr null)
+        %r1 = call @pthread_create(%t1, ptr null, @worker, ptr null)
+        %r2 = call @pthread_create(%t2, ptr null, @worker, ptr null)
+        %r3 = call @pthread_create(%t3, ptr null, @worker, ptr null)
+        %h0 = load ptr, %t, align 8
+        %h1 = load ptr, %t1, align 8
+        %h2 = load ptr, %t2, align 8
+        %h3 = load ptr, %t3, align 8
+        %j0 = call @pthread_join(%h0, ptr null)
+        %j1 = call @pthread_join(%h1, ptr null)
+        %j2 = call @pthread_join(%h2, ptr null)
+        %j3 = call @pthread_join(%h3, ptr null)
+        %a = load.atomic seq_cst i64, @c64, align 8
+        call @hex(%a)
+        %b = load.atomic seq_cst i128, @c128, align 16
+        %bt = trunc.wrap i64, %b
+        call @hex(%bt)
+        %c = load.atomic seq_cst i256, @c256, align 32
+        %ct = trunc.wrap i64, %c
+        call @hex(%ct)
+        %d = load.atomic seq_cst f64, @cf, align 8
+        %db = bitcast i64, %d
+        call @hex(%db)
+        %e = load.atomic seq_cst i32, @c32, align 4
+        %ew = ext.u i64, %e
+        call @hex(%ew)
+        ret i32 0
+    }
+    """
+
+// 80000 is 0x13880, and as a double 0x40f3880000000000.
+@test
+native_four_threads_contend_through_every_shape()
+    val want = "exit 0\n0000000000013880\n0000000000013880\n0000000000013880\n40f3880000000000\n0000000000013880\n"
+
+    assert_eq(native_at(THREADS, O0), want)
+    assert_eq(native_at(THREADS, O1), want)

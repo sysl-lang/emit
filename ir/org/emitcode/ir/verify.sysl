@@ -1,0 +1,939 @@
+module org.emitcode.ir
+
+import sysl.buf.{Buf, buf}
+import sysl.math.is_power_of_two
+import sysl.text.{str_builder}
+
+// The verifier (`docs/ir.md § The verifier`): every error a module holds, each naming the function,
+// the operation and its location. A module with none is one every pass may assume well formed.
+
+// Every error in `m`, in the order of its tables and then its functions; empty when `m` is well formed.
+verify_module(m: &Module) -> Buf[VerifyError]
+    var out: Buf[VerifyError] = buf()
+
+    verify_types(m, out)
+    verify_vectors(m, out)
+    verify_layouts(m, out)
+    verify_sigs(m, out)
+    verify_globals(m, out)
+
+    verify_promises(m, out)
+    verify_aliases(m, out)
+    verify_hooks(m, out)
+
+    for fi in 0..<m.funcs.len()
+        val f = m.funcs[fi]
+
+        if f.is_defined()
+            verify_func(m, f, out)
+
+    verify_labels(m, out)
+    out
+end verify_module
+
+// A `noalias` parameter is a pointer parameter of a function with a body, and each is listed once, in
+// order (D2331).
+private verify_promises(m: &Module, out: Buf[VerifyError])
+    for f in m.funcs
+        val ps = m.sig_at(f.sig).params
+
+        for j in 0..<f.noalias.len()
+            val k = f.noalias[j]
+
+            if !f.is_defined() then module_error(out, s"@${f.name}: a `decl` has no body to keep a promise, so parameter ${k} is not `noalias`")
+            else if usize(k) >= ps.len() then module_error(out, s"@${f.name}: parameter ${k} is `noalias`, and there are ${ps.len()}")
+            else if !(m.type_at(ps[usize(k)]) is TPtr(_)) then module_error(out, s"@${f.name}: parameter ${k} is `noalias` and an ${type_text(m, ps[usize(k)])}, not a pointer")
+
+            if j > 0 && f.noalias[j - 1] >= k then module_error(out, s"@${f.name}: `noalias` parameter ${k} is listed after parameter ${f.noalias[j - 1]}")
+end verify_promises
+
+// An alias names a definition of this module, no alias itself, and says nothing of it that is not so
+// (`docs/ir.md § Aliases`, D2520).
+private verify_aliases(m: &Module, out: Buf[VerifyError])
+    val common = "a `common` symbol is placed by the linker, so it"
+
+    for f in m.funcs
+        val to = f.alias match
+            Some(to) -> to
+            None -> continue
+        val who = s"`@${f.name}`"
+
+        if to.ix() >= m.funcs.len()
+            module_error(out, s"${who}: it is an alias of function ${u32(to)}, which does not exist")
+            continue
+
+        val t = m.func_at(to)
+
+        if f.is_defined() then module_error(out, s"${who}: an alias has no body of its own")
+
+        if f.linkage == LkCommon then module_error(out, s"${who}: ${common} is no alias")
+
+        if t.alias.is_some() then module_error(out, s"${who}: it is an alias of `@${t.name}`, which is an alias itself")
+        else if !t.is_defined() then module_error(out, s"${who}: it is an alias of `@${t.name}`, which is not defined here")
+
+        if f.sig != t.sig then module_error(out, s"${who}: its signature is not that of `@${t.name}`, which it is an alias of")
+
+        if t.effects & ~f.effects != 0 then module_error(out, s"${who}: `@${t.name}`, which it is an alias of, has effects it does not")
+
+    for g in m.globals
+        val to = g.alias match
+            Some(to) -> to
+            None -> continue
+        val who = s"`@${g.name}`"
+
+        if to.ix() >= m.globals.len()
+            module_error(out, s"${who}: it is an alias of global ${u32(to)}, which does not exist")
+            continue
+
+        val t = m.globals[to.ix()]
+
+        if !g.is_extern() then module_error(out, s"${who}: an alias has no initialiser of its own")
+
+        if g.linkage == LkCommon then module_error(out, s"${who}: ${common} is no alias")
+
+        if t.alias.is_some() then module_error(out, s"${who}: it is an alias of `@${t.name}`, which is an alias itself")
+        else if t.is_extern() then module_error(out, s"${who}: it is an alias of `@${t.name}`, which is not defined here")
+        else if t.linkage == LkCommon then module_error(out, s"${who}: ${common} has no alias, and `@${t.name}` is one")
+
+        if g.object() != t.object() then module_error(out, s"${who}: it does not hold what `@${t.name}`, which it is an alias of, does")
+
+        if g.thread_local != t.thread_local then module_error(out, s"${who}: of it and `@${t.name}`, which it is an alias of, one is `thread_local`")
+
+        if g.constant && !t.constant then module_error(out, s"${who}: it is `constant`, and `@${t.name}`, which it is an alias of, is not")
+
+        if g.align > t.align then module_error(out, s"${who}: its alignment is ${g.align}, and that of `@${t.name}`, which it is an alias of, is ${t.align}")
+    end for
+end verify_aliases
+
+// A hook runs a function defined here, itself and not by another name, that the platform can call
+// (`docs/ir.md § Functions run around the program`, D2519).
+private verify_hooks(m: &Module, out: Buf[VerifyError])
+    for h in m.hooks
+        val word = hook_name(h.time)
+
+        if h.f.ix() >= m.funcs.len()
+            module_error(out, s"`${word}`: function ${u32(h.f)} does not exist")
+            continue
+
+        val f = m.func_at(h.f)
+        val who = s"`${word} @${f.name}`"
+
+        if !f.is_defined() then module_error(out, s"${who}: only a function defined here is run")
+
+        if m.sig_at(f.sig).cc != CvC then module_error(out, s"${who}: the platform calls it, so its convention is `c`")
+
+        if h.priority > HOOK_LAST then module_error(out, s"${who}: priority ${h.priority} is past ${HOOK_LAST}")
+end verify_hooks
+
+// The errors of `m`, one `error_text` a line; "" when there are none.
+verify_text(m: &Module) -> string
+    val es = verify_module(m)
+    var b = str_builder()
+
+    for k in 0..<es.len()
+        if k > 0 then b.push("\n")
+
+        b.push(error_text(es[k]))
+
+    b.finish()
+
+
+// The word an operation is written with, without its modes.
+op_word(op: Op) -> string = op match
+    OpArith(k, _) -> arith_name(k)
+    OpCarry(k, _) -> carry_name(k)
+    OpCmpBorrow(_) -> "cmp.borrow"
+    OpNeg(_) -> "neg"
+    OpAbs(_) -> "abs"
+    OpDiv(k, _) -> div_name(k)
+    OpBit(k) -> bitwise_name(k)
+    OpNot -> "not"
+    OpShift(k, _) -> shift_name(k)
+    OpCount(k) -> count_name(k)
+    OpMinMax(k) -> min_max_name(k)
+    OpMulHigh(signed) -> mul_high_name(signed)
+    OpCmp(_) -> "cmp"
+    OpSelect -> "select"
+    OpExt(_, _) -> "ext"
+    OpTrunc(_, _) -> "trunc"
+    OpFreeze -> "freeze"
+    OpAssume -> "assume"
+    OpFBin(k, _) -> fbin_name(k)
+    OpFUn(k, _) -> fun_name(k)
+    OpFma(_) -> "fma"
+    OpFCmp(_, _, _) -> "fcmp"
+    OpFExt(_, _) -> "fext"
+    OpFTrunc(_, _) -> "ftrunc"
+    OpFToI(_, _, _, _) -> "ftoi"
+    OpIToF(_, _, _) -> "itof"
+    OpBitcast(_) -> "bitcast"
+    OpVecSplat(_) -> "vec.splat"
+    OpVecExtract -> "vec.extract"
+    OpVecInsert -> "vec.insert"
+    OpVecShuffle(_) -> "vec.shuffle"
+    OpFenvRound -> "fenv.round"
+    OpFenvSetRound -> "fenv.set.round"
+    OpFenvFlags -> "fenv.flags"
+    OpFenvSetFlags -> "fenv.set.flags"
+    OpPtrAdd(_) -> "ptr.add"
+    OpPtrAddr -> "ptr.addr"
+    OpPtrExpose -> "ptr.expose"
+    OpPtrFromExposed(_) -> "ptr.from_exposed"
+    OpPtrWithAddr -> "ptr.with_addr"
+    OpLoad(_, _, _, _) -> "load"
+    OpStore(_, _) -> "store"
+    OpAddr(_) -> "addr"
+    OpAlloca(_) -> "alloca"
+    OpCopy(_, _) -> "copy"
+    OpFill(_) -> "fill"
+    OpLoadAtomic(_, _, _, _) -> "load.atomic"
+    OpStoreAtomic(_, _, _) -> "store.atomic"
+    OpRmw(k, _, _, _) -> "rmw." + rmw_name(k)
+    OpCmpxchg(_, _, _, _, _) -> "cmpxchg"
+    OpFence(_, signal) -> if signal then "fence.signal" else "fence"
+    OpLoadAtomicPair(_, _, _, _) -> "load.atomic.pair"
+    OpStoreAtomicPair(_, _, _) -> "store.atomic.pair"
+    OpCmpxchgPair(_, _, _, _, _) -> "cmpxchg.pair"
+    OpStackSave -> "stack.save"
+    OpStackRestore -> "stack.restore"
+    OpSlotEnd(_) -> "slot.end"
+    OpVaStart -> "va.start"
+    OpVaArg(_) -> "va.arg"
+    OpVaArgInto(_) -> "va.arg"
+    OpVaCopy -> "va.copy"
+    OpVaEnd -> "va.end"
+    OpCall(_) -> "call"
+    OpCallIndirect(_) -> "call.indirect"
+    OpIf -> "if"
+    OpLoop -> "loop"
+    OpBlock -> "block"
+    OpBr -> "br"
+    OpBrIf -> "br.if"
+    OpSwitch -> "switch"
+    OpBrLabel -> "br.label"
+    OpRet -> "ret"
+    OpTailCall(_) -> "tail call"
+    OpTrap -> "trap"
+    OpUnreachable -> "unreachable"
+    OpYield -> "yield"
+    OpBreak(_) -> "break"
+    OpContinue(_) -> "continue"
+end op_word
+
+// The first of two messages that says anything.
+private first(a: string, b: string) -> string = if a != "" then a else b
+
+private module_error(out: Buf[VerifyError], message: string)
+    out.push(VerifyError("", None, "", Loc(0, 0, 0), message))
+
+// Integer widths in range; a vector has lanes, and they are not vectors.
+private verify_types(m: &Module, out: Buf[VerifyError])
+    for k in 0..<m.types.len()
+        m.types[k] match
+            TInt(bits) -> if bits == 0 || bits > MAX_INT_BITS then module_error(out, s"`i${bits}` is not 1 to ${MAX_INT_BITS} bits wide")
+            TVec(n, e) ->
+                if n == 0 then module_error(out, "a vector has no lanes")
+
+                if m.type_at(e) is TVec(_, _) then module_error(out, "a vector's lanes are vectors")
+            _ -> ()
+
+// A constant vector has a constant for each lane of its type: an integer, a float, `null` or poison, of
+// the lanes' type (D2500).
+private verify_vectors(m: &Module, out: Buf[VerifyError])
+    for c in m.consts
+        c match
+            CVec(t, lanes) ->
+                if !m.is_vec(t)
+                    module_error(out, s"a constant with lanes is `${type_text(m, t)}`, which is not a vector")
+                    continue
+
+                val (n, e) = m.lanes(t)
+
+                if usize(n) != lanes.len()
+                    module_error(out, s"a `${type_text(m, t)}` constant has ${count_of(lanes.len(), "lane")}")
+
+                for k in 0..<lanes.len()
+                    if lanes[k].ix() >= m.consts.len()
+                        module_error(out, s"lane ${k} of a `${type_text(m, t)}` constant is constant ${u32(lanes[k])}, which does not exist")
+                        continue
+
+                    val x = m.const_at(lanes[k])
+                    val plain = x match
+                        CAddr(_, _, _) -> false
+                        CLabelDiff(_, _, _, _) -> false
+                        CVec(_, _) -> false
+                        _ -> true
+
+                    if !plain || const_type(x) != e
+                        module_error(out, s"lane ${k} of a `${type_text(m, t)}` constant is `${const_text(m, lanes[k])}`")
+            _ -> ()
+end verify_vectors
+
+// Why a value of type `t` has no form in memory, or "": a vector whose lanes are not whole bytes has none
+// (D15), and is stored by a `bitcast` to an integer or with its lanes widened.
+memory_form(m: &Module, t: TypeId) -> string = m.type_at(t) match
+    TVec(_, e) -> m.type_at(e) match
+        TInt(w) if w % 8 != 0 -> s"`${type_text(m, t)}` has no memory form: its lanes are not whole bytes"
+        _ -> ""
+    _ -> ""
+
+// Alignments are powers of two, and an initialiser is of its global's type: a constant of a value
+// type, or pieces that fit inside a layout, in order and apart.
+private verify_globals(m: &Module, out: Buf[VerifyError])
+    for g in m.globals
+        if !is_power_of_two(g.align) then module_error(out, s"`@${g.name}`: alignment ${g.align} is not a power of two")
+
+        // A thread-local is a definition or an import, never a tentative block the linker merges (D611).
+        if g.thread_local && g.linkage == LkCommon then module_error(out, s"`@${g.name}`: a thread-local global cannot be `common`")
+
+        // A section places a definition the object holds (D834).
+        if g.section != ""
+            if g.is_extern() then module_error(out, s"`@${g.name}`: an `extern` global is defined elsewhere, so only its definition can have a section")
+
+            if g.thread_local then module_error(out, s"`@${g.name}`: a `thread_local` global is placed by the target, so it cannot have a section")
+
+            if g.linkage == LkCommon then module_error(out, s"`@${g.name}`: a `common` global is placed by the linker, so it cannot have a section")
+
+        // The address of a thread-local is the running thread's copy, which no initialiser holds (D610).
+        val tl = (c: ConstId) -> m.const_at(c) match
+            CAddr(_, SymGlobal(x), _) -> x.ix() < m.globals.len() && m.globals[x.ix()].thread_local
+            _ -> false
+        val tl_name = (c: ConstId) -> m.const_at(c) match
+            CAddr(_, SymGlobal(x), _) -> m.globals[x.ix()].name
+            _ -> ""
+
+        g.init match
+            Some(c) -> if tl(c) then module_error(out, s"`@${g.name}`: the initialiser holds the address of the thread-local `@${tl_name(c)}`, which is no constant")
+            None -> ()
+
+        g.pieces match
+            Some(ps) ->
+                for p in ps
+                    p.value match
+                        PvConst(c) -> if tl(c) then module_error(out, s"`@${g.name}`: the piece at ${p.offset} holds the address of the thread-local `@${tl_name(c)}`, which is no constant")
+                        PvBytes(_) -> ()
+            None -> ()
+
+        g.layout match
+            Some(l) -> if l.ix() >= m.layouts.len() then module_error(out, s"`@${g.name}`: layout ${u32(l)} does not exist")
+            None -> ()
+
+        g.init match
+            Some(c) ->
+                val ct = const_type(m.const_at(c))
+
+                if g.layout.is_some()
+                    module_error(out, s"`@${g.name}`: a layout global is initialised by pieces, not `${const_text(m, c)}`")
+                elif ct != g.ty
+                    module_error(out, s"`@${g.name}`: the initialiser is `${type_text(m, ct)}`, the global `${type_text(m, g.ty)}`")
+            None -> ()
+
+        g.pieces match
+            Some(ps) ->
+                if g.layout.is_none()
+                    module_error(out, s"`@${g.name}`: an `${type_text(m, g.ty)}` global is initialised by a constant, not pieces")
+                else
+                    val size = m.elem_size(g.object())
+                    var end: u64 = 0
+
+                    for k in 0..<ps.len()
+                        val p = ps[k]
+                        val n = p.value match
+                            PvConst(c) -> m.store_size(const_type(m.const_at(c)))
+                            PvBytes(bs) -> u64(bs.len())
+
+                        if k > 0 && p.offset < end then module_error(out, s"`@${g.name}`: piece ${k} at ${p.offset} overlaps or precedes the one before")
+
+                        if p.offset > size || n > size - p.offset
+                            module_error(out, s"`@${g.name}`: piece ${k} takes bytes ${p.offset} to ${p.offset + n}, past the layout's ${size}")
+
+                        end = p.offset + n
+            None -> ()
+
+// Each layout's alignment is a power of two its size is a multiple of, every field and element is a
+// type or an earlier layout, and every field ends inside the layout; an array is its elements.
+private verify_layouts(m: &Module, out: Buf[VerifyError])
+    for k in 0..<m.layouts.len()
+        val l = m.layouts[k]
+        val who = s"`%${l.name}`"
+        val earlier = (e: LElem) -> e match
+            LeLayout(x) -> x.ix() < k
+            LeType(_) -> true
+
+        if !is_power_of_two(l.align)
+            module_error(out, s"${who}: alignment ${l.align} is not a power of two")
+        elif l.size % u64(l.align) != 0
+            module_error(out, s"${who}: size ${l.size} is not a multiple of its alignment ${l.align}")
+
+        l.shape match
+            ShStruct(fs) ->
+                for f in fs
+                    if !earlier(f.elem)
+                        module_error(out, s"${who}: a field is a layout not defined before it")
+                    elif f.offset > l.size || m.elem_size(f.elem) > l.size - f.offset
+                        module_error(out, s"${who}: the field at ${f.offset} ends past its size ${l.size}")
+            ShArray(n, e) ->
+                if !earlier(e)
+                    module_error(out, s"${who}: its element is a layout not defined before it")
+                elif m.elem_size(e) != 0 && n > l.size / m.elem_size(e)
+                    module_error(out, s"${who}: ${n} elements of ${m.elem_size(e)} bytes do not fit its size ${l.size}")
+
+// Each signature's attributes: `sext` and `zext` on integers alone, `byval` on a parameter and
+// `sret` on the first, each naming a layout, and a signature with `sret` returns no values. The
+// arguments one lists after its `...` (D420) are among its parameters, so the same holds of them;
+// only a variadic signature lists any, and no function's own signature does.
+private verify_sigs(m: &Module, out: Buf[VerifyError])
+    for f in m.funcs
+        if f.sig.ix() < m.sigs.len() && m.sigs[f.sig.ix()].extras != 0
+            module_error(out, s"`@${f.name}`: its signature lists arguments after its `...`, which only the signature a call is made at does")
+
+    for k in 0..<m.sigs.len()
+        val s = m.sigs[k]
+        val who = s"signature ${k}"
+
+        if usize(s.extras) > s.params.len()
+            module_error(out, s"${who}: lists ${count_of(usize(s.extras), "argument")} after its `...` and has ${count_of(s.params.len(), "parameter")}")
+            continue
+
+        if s.extras != 0 && !s.variadic then module_error(out, s"${who}: lists ${count_of(usize(s.extras), "argument")} after a `...` it does not have")
+
+        for i in 0..<s.attrs.len()
+            sig_attr(m, out, who, s.params[i], s.attrs[i], i, false)
+
+        for i in 0..<s.rattrs.len()
+            sig_attr(m, out, who, s.results[i], s.rattrs[i], i, true)
+
+        limb_runs(m, out, who, s.params.view(), s.attrs.view(), false)
+        limb_runs(m, out, who, s.results.view(), s.rattrs.view(), true)
+
+        if s.sret().is_some() && !s.results.is_empty() then module_error(out, s"${who}: returns through `sret` and returns values too")
+
+private sig_attr(m: &Module, out: Buf[VerifyError], who: string, t: TypeId, a: PAttr, i: usize, result: bool)
+    val what = if result then s"result ${i}" else s"parameter ${i}"
+
+    a match
+        PaNone -> ()
+        PaSext -> if m.int_bits(t) == 0 then module_error(out, s"${who}: ${what} is `${type_text(m, t)}`, and only an integer is `sext`")
+        PaZext -> if m.int_bits(t) == 0 then module_error(out, s"${who}: ${what} is `${type_text(m, t)}`, and only an integer is `zext`")
+        PaSextFrom(n) -> from_attr(m, out, who, what, t, n, "sext")
+        PaZextFrom(n) -> from_attr(m, out, who, what, t, n, "zext")
+        PaLimb(k, n) ->
+            val e = limb_attr(m, t, k, n)
+
+            if e != "" then module_error(out, s"${who}: ${what} ${e}")
+        PaByval(l) ->
+            if result then module_error(out, s"${who}: ${what} is `byval`, which only a parameter is")
+            elif l.ix() >= m.layouts.len() then module_error(out, s"${who}: ${what} names layout ${u32(l)}, which does not exist")
+            elif !(m.type_at(t) is TPtr(_)) then module_error(out, s"${who}: ${what} is `byval` and passes `${type_text(m, t)}`, not a `ptr`")
+        PaSret(l) ->
+            if result || i != 0 then module_error(out, s"${who}: ${what} is `sret`, which only the first parameter is")
+            elif l.ix() >= m.layouts.len() then module_error(out, s"${who}: ${what} names layout ${u32(l)}, which does not exist")
+            elif !(m.type_at(t) is TPtr(_)) then module_error(out, s"${who}: ${what} is `sret` and passes `${type_text(m, t)}`, not a `ptr`")
+
+// `sext from iN`, `zext from iN`: an integer carrying a narrower one.
+private from_attr(m: &Module, out: Buf[VerifyError], who: string, what: string, t: TypeId, n: u32, word: string)
+    val bits = m.int_bits(t)
+
+    if bits == 0 then module_error(out, s"${who}: ${what} is `${type_text(m, t)}`, and only an integer is `${word}`")
+    elif n == 0 || n >= bits then module_error(out, s"${who}: ${what} is `${type_text(m, t)}`, which cannot carry an `i${n}` it extends")
+
+// What is wrong with `T limb k of iN` on its own, said after the parameter or result, or "": only an
+// integer is a limb, of an integer wider than itself, and `k` counts the limbs it has.
+private limb_attr(m: &Module, t: TypeId, k: u32, n: u32) -> string
+    val w = m.int_bits(t)
+
+    if w == 0 then return s"is `${type_text(m, t)}`, and only an integer is a limb"
+
+    if n <= w then return s"is `${type_text(m, t)}`, which cannot be a limb of an `i${n}`"
+
+    val count = (n + w - 1) / w
+
+    if k >= count then s"is limb ${k} of an `i${n}`, which has ${count_of(usize(count), "limb")} of `${type_text(m, t)}`" else ""
+
+// The limbs of one value stand together in `ts`, in order and complete: limb 0, then each next one of the
+// same integer and type, as legalisation lists them. A limb `limb_attr` refuses is skipped here.
+private limb_runs(m: &Module, out: Buf[VerifyError], who: string, ts: []const TypeId, attrs: []const PAttr, result: bool)
+    val word = if result then "result" else "parameter"
+    // The limb the run in progress needs next, the integer's width, the run's limb type and its count.
+    var next: u32 = 0
+    var bits: u32 = 0
+    var ty = TypeId(0)
+    var count: u32 = 0
+
+    for i in 0..<attrs.len
+        val what = s"${word} ${i}"
+        val (k, n) = attrs[i] match
+            PaLimb(k, n) -> if limb_attr(m, ts[i], k, n) == "" then (k, n) else (~u32(0), 0)
+            _ -> (~u32(0), 0)
+
+        if count != 0
+            if k == next && n == bits && ts[i] == ty
+                next += 1
+
+                if next == count then count = 0
+
+                continue
+
+            module_error(out, s"${who}: ${what} is not limb ${next} of an `i${bits}`, which the limbs before it need")
+            count = 0
+
+        if n == 0 then continue
+
+        if k != 0
+            module_error(out, s"${who}: ${what} is limb ${k} of an `i${n}`, and no limb ${k - 1} comes before it")
+            continue
+
+        val w = m.int_bits(ts[i])
+
+        next = 1
+        bits = n
+        ty = ts[i]
+        count = (n + w - 1) / w
+
+    if count != 0 then module_error(out, s"${who}: the ${word}s end before limb ${next} of an `i${bits}`")
+end limb_runs
+
+
+// The function, signature, type or slot `op` names that does not exist, said, or "".
+private ir_refers(c: *Checker[IrLevel], i: InstId) -> string
+    val op = c.f.inst_at(i).op
+
+    val t = op match
+        OpExt(_, to) -> Some(to)
+        OpTrunc(_, to) -> Some(to)
+        OpFExt(to, _) -> Some(to)
+        OpFTrunc(to, _) -> Some(to)
+        OpFToI(_, _, to, _) -> Some(to)
+        OpIToF(_, to, _) -> Some(to)
+        OpBitcast(to) -> Some(to)
+        OpVecSplat(to) -> Some(to)
+        OpPtrFromExposed(to) -> Some(to)
+        OpLoad(to, _, _, _) -> Some(to)
+        OpLoadAtomic(to, _, _, _) -> Some(to)
+        OpLoadAtomicPair(to, _, _, _) -> Some(to)
+        OpVaArg(to) -> Some(to)
+        _ -> None
+
+    if t is Some(to) && to.ix() >= c.env.types.len() then return s"names type ${u32(to)}, which does not exist"
+
+    op match
+        OpCall(g) -> if g.ix() >= c.env.funcs.len() then s"calls function ${u32(g)}, which does not exist" else ""
+        OpTailCall(g) -> if g.ix() >= c.env.funcs.len() then s"calls function ${u32(g)}, which does not exist" else ""
+        OpCallIndirect(s) -> if s.ix() >= c.env.sigs.len() then s"names signature ${u32(s)}, which does not exist" else ""
+        OpAddr(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+        OpSlotEnd(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+        OpVaArgInto(l) -> if l.ix() >= c.env.layouts.len() then s"names layout ${u32(l)}, which does not exist" else ""
+        OpVecShuffle(k) -> if k.ix() >= c.env.consts.len() then s"names constant ${u32(k)}, which does not exist" else ""
+        _ -> ""
+end ir_refers
+
+// The IR's rules for operation `i` of block `b` (`Level.check`): its operands' types, its results'
+// types, then what only some operations owe.
+private ir_check(c: *Checker[IrLevel], b: BlockId, i: InstId)
+    val n = c.f.inst_at(i)
+    val a = c.f.args(i)
+    val ts = c.types_of(a)
+    val rule = Rules(c.env).rule(n.op, ts.view())
+
+    if rule != "" then c.fail(i, rule)
+
+    if desc(n.op).results != RrOwn
+        val rs = result_types(c.env, n.op, ts.view())
+
+        c.agree(i, "gives", "result", c.results_of(i).view(), rs.view(), s"`${op_word(n.op)}`", false)
+
+    specific(c, b, i, a, ts.view())
+
+// What only some operations owe: calls their signatures, branches their targets, structured
+// operations their regions, region terminators their regions, memory operations their alignment.
+private specific(c: *Checker[IrLevel], b: BlockId, i: InstId, a: []const ValueId, ts: []const TypeId)
+    val n = c.f.inst_at(i)
+
+    n.op match
+        OpCall(callee) -> call(c, i, callee, ts, false)
+        OpTailCall(callee) -> call(c, i, callee, ts, true)
+        OpCallIndirect(s) ->
+            // The arguments a signature lists after its `...` are checked as its parameters are.
+            if ts.len > 0 then c.agree(i, "passes", "argument", ts[1..<ts.len], c.env.sig_at(s).params.view(),
+                s"`${sig_text(c.env, s)}`", c.env.sig_at(s).variadic)
+        OpIf ->
+            if n.nresults > 0 && n.nregions == 1 then c.fail(i, "has results but no `else`")
+
+            no_entry_params(c, i)
+        OpLoop ->
+            val r = c.f.region_at(n.region(0))
+
+            if !r.blocks.is_empty()
+                c.agree(i, "passes", "initial value", ts, c.params_of(r.entry()).view(), "the loop's entry", false)
+        OpBlock -> no_entry_params(c, i)
+        OpBr -> branch(c, i, 1)
+        OpBrIf -> branch(c, i, 2)
+        OpSwitch ->
+            branch(c, i, n.args_len)
+
+            for k in 1..<a.len
+                if !(c.f.value_at(a[k]).def is DConst(_)) then c.fail(i, s"case ${k} is not a constant")
+        OpBrLabel -> if n.succ_len == 0 then c.fail(i, "has no label to go to")
+        OpRet -> c.agree(i, "returns", "value", ts, c.env.sig_at(c.f.sig).results.view(), "the signature", false)
+        OpYield ->
+            c.f.region_at(c.f.block_at(b).region).parent match
+                Some(p) -> c.agree(i, "yields", "value", ts, c.results_of(p).view(), s"the `${op_word(c.f.inst_at(p).op)}`", false)
+                None -> c.fail(i, "is outside any region")
+        OpBreak(t) ->
+            if target_of(c, b, i, t, false)
+                val p = c.f.region_at(t).parent.unwrap()
+
+                c.agree(i, "passes", "value", ts, c.results_of(p).view(), s"the `${op_word(c.f.inst_at(p).op)}`", false)
+        OpContinue(t) ->
+            if target_of(c, b, i, t, true)
+                c.agree(i, "passes", "value", ts, c.params_of(c.f.region_at(t).entry()).view(), "the loop's entry", false)
+        OpLoad(_, align, _, _) -> aligned(c, i, align)
+        OpStore(align, _) -> aligned(c, i, align)
+        OpAlloca(align) -> aligned(c, i, align)
+        OpCopy(align, _) -> aligned(c, i, align)
+        OpFill(align) -> aligned(c, i, align)
+        OpLoadAtomic(t, _, align, _) -> atomic_aligned(c, i, align, t, 1)
+        OpStoreAtomic(_, align, _) -> if ts.len > 0 then atomic_aligned(c, i, align, ts[0], 1)
+        OpRmw(_, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 1)
+        OpCmpxchg(_, _, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 1)
+        OpLoadAtomicPair(t, _, align, _) -> atomic_aligned(c, i, align, t, 2)
+        OpStoreAtomicPair(_, align, _) -> if ts.len > 0 then atomic_aligned(c, i, align, ts[0], 2)
+        OpCmpxchgPair(_, _, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 2)
+        // Only a variadic function has arguments after its parameters to start a list over; a list
+        // started elsewhere may still be read anywhere it is passed (a `vprintf`).
+        OpVaStart -> if !c.env.sig_at(c.f.sig).variadic then c.fail(i, "is in a function that is not variadic")
+        OpVaArg(t) ->
+            val bad = memory_form(c.env, t)
+
+            if bad != "" then c.fail(i, bad)
+        _ -> ()
+end specific
+
+private aligned(c: *Checker[IrLevel], i: InstId, a: u32)
+    if !is_power_of_two(a) then c.fail(i, s"alignment ${a} is not a power of two")
+
+// An atomic access's alignment, `a`, is a power of two and at least the bytes it moves: `parts`
+// values of type `t` (`docs/ir.md § Atomics and the memory model`).
+private atomic_aligned(c: *Checker[IrLevel], i: InstId, a: u32, t: TypeId, parts: u64)
+    if !is_power_of_two(a)
+        c.fail(i, s"alignment ${a} is not a power of two")
+        return
+
+    val bytes = parts * atomic_bytes(c.env, t)
+
+    // A type no atomic access has is refused once, by the operand rule.
+    if atomic_type(c.env, t) && u64(a) < bytes then c.fail(i, s"alignment ${a} is below the ${bytes} bytes it moves")
+
+// The bytes an access of scalar type `t` moves, or 0 for a vector.
+atomic_bytes(m: &Module, t: TypeId) -> u64 = m.type_at(t) match
+    TInt(n) -> (u64(n) + 7) / 8
+    TFloat(f) -> u64(float_bits(f)) / 8
+    TPtr(_) -> u64(m.ptr_bits) / 8
+    _ -> 0
+
+// Whether `t` is a type an atomic access may move: an integer, a float or a pointer of a power-of-two
+// number of whole bytes.
+atomic_type(m: &Module, t: TypeId) -> bool = m.type_at(t) match
+    TInt(n) -> n % 8 == 0 && is_power_of_two(n / 8)
+    TFloat(_) -> true
+    TPtr(_) -> true
+    _ -> false
+
+// An `if`'s or `block`'s regions' entries take no parameters.
+private no_entry_params(c: *Checker[IrLevel], i: InstId)
+    val n = c.f.inst_at(i)
+
+    for k in 0..<n.nregions
+        val r = c.f.region_at(n.region(k))
+
+        if !r.blocks.is_empty() && c.f.block_at(r.entry()).nparams > 0
+            c.fail(i, s"the entry of ${c.region_name(n.region(k))} takes parameters")
+
+// A call's arguments against its callee's signature; a tail call's callee also returns the caller's results.
+private call(c: *Checker[IrLevel], i: InstId, callee: FuncId, ts: []const TypeId, tail: bool)
+    val g = c.env.func_at(callee)
+    val s = c.env.sig_at(g.sig)
+
+    c.agree(i, "passes", "argument", ts, s.params.view(), s"`@${g.name}`", s.variadic)
+
+    if tail && s.results != c.env.sig_at(c.f.sig).results
+        c.fail(i, s"`@${g.name}` returns ${results_list(c.env, s.results)} and the caller ${results_list(c.env, c.env.sig_at(c.f.sig).results)}")
+
+// A branch has `count` targets; the skeleton checked each one (`Checker.target`).
+private branch(c: *Checker[IrLevel], i: InstId, count: u32)
+    val n = c.f.inst_at(i)
+
+    if n.succ_len != count then c.fail(i, s"has ${count_of(usize(n.succ_len), "target")}, not ${count}")
+
+// Whether `t`, the region a `break` (or `continue`) names, encloses it and is a `loop` or `block`'s
+// (a `loop`'s for `continue`); says why not.
+private target_of(c: *Checker[IrLevel], b: BlockId, i: InstId, t: RegionId, is_continue: bool) -> bool
+    val word = if is_continue then "continue" else "break"
+
+    if t.ix() >= c.f.regions.len() || !c.encloses(t, b)
+        c.fail(i, s"names ${if t.ix() < c.f.regions.len() then c.region_name(t) else s"region ${u32(t)}"}, which does not enclose it")
+        return false
+
+    val wants = if is_continue then "goes to a `loop`" else "leaves a `loop` or `block`"
+    val op = c.f.region_at(t).parent match
+        Some(p) -> c.f.inst_at(p).op
+        None ->
+            c.fail(i, s"names the function's body; `${word}` ${wants}")
+            return false
+
+    val k = desc(op).regions
+    val ok = if is_continue then continues(k) else breaks_out(k)
+
+    if !ok
+        val w = op_word(op)
+
+        c.fail(i, s"names ${c.region_name(t)}, which belongs to ${article(w)} `${w}`; `${word}` ${wants}")
+
+    ok
+end target_of
+
+// The IR's operand rules, over the module's types.
+private struct Rules
+    m: &Module
+
+    private ty(self, t: TypeId) -> string = s"`${type_text(self.m, t)}`"
+
+    // -- the operand rule ------------------------------------------------------------------------
+
+    private elem(self, t: TypeId) -> TypeId = self.m.type_at(t) match
+        TVec(_, e) -> e
+        _ -> t
+
+    private lanes(self, t: TypeId) -> u32 = self.m.type_at(t) match
+        TVec(n, _) -> n
+        _ -> 1
+
+    private is_int(self, t: TypeId) -> bool = self.m.type_at(self.elem(t)) is TInt(_)
+    private is_float(self, t: TypeId) -> bool = self.m.type_at(self.elem(t)) is TFloat(_)
+    private is_ptr(self, t: TypeId) -> bool = self.m.type_at(self.elem(t)) is TPtr(_)
+
+    // The width of `t` in bits.
+    private width(self, t: TypeId) -> u64 = self.m.type_at(t) match
+        TInt(n) -> u64(n)
+        TFloat(f) -> u64(float_bits(f))
+        TPtr(_) -> u64(self.m.ptr_bits)
+        TVec(n, e) -> u64(n) * self.width(e)
+
+    private need(self, ts: []const TypeId, k: usize, ok: bool, what: string) -> string =
+        if ok then "" else s"operand ${k} is ${self.ty(ts[k])}, not ${what}"
+
+    private need_int(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.is_int(ts[k]), "an integer")
+    private need_float(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.is_float(ts[k]), "a float")
+    private need_ptr(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.is_ptr(ts[k]), "a pointer")
+
+    private need_scalar_int(self, ts: []const TypeId, k: usize) -> string =
+        self.need(ts, k, self.m.type_at(ts[k]) is TInt(_), "an integer")
+
+    private need_scalar_ptr(self, ts: []const TypeId, k: usize) -> string =
+        self.need(ts, k, self.m.type_at(ts[k]) is TPtr(_), "a pointer")
+
+    private need_type(self, ts: []const TypeId, k: usize, want: TypeId) -> string =
+        self.need(ts, k, ts[k] == want, self.ty(want))
+
+    // Every operand after the first of the first's type.
+    private same(self, ts: []const TypeId) -> string
+        for k in 1..<ts.len
+            if ts[k] != ts[0] then return s"operand ${k} is ${self.ty(ts[k])}, not ${self.ty(ts[0])} like operand 0"
+
+        ""
+
+    // The operands of a link of a chain: two integers of one type, and the `i1` (one a lane) handed in.
+    private link(self, ts: []const TypeId) -> string =
+        first(self.need_int(ts, 0), first(self.like(ts, 1, 0), self.need_type(ts, 2, shaped(self.m, ts[0], self.m.bool_type()))))
+
+    private same_lanes(self, a: TypeId, b: TypeId) -> string =
+        if self.lanes(a) == self.lanes(b) then "" else s"${self.ty(a)} and ${self.ty(b)} have different lane counts"
+
+    // A conversion from `from` to `to`, which must be of the kind `is_kind` names and `wider` (or
+    // narrower) lane by lane.
+    private resize(self, from: TypeId, to: TypeId, kind_ok: bool, kind: string, wider: bool) -> string
+        if !kind_ok then return s"the target ${self.ty(to)} is not ${kind}"
+
+        val lanes = self.same_lanes(from, to)
+
+        if lanes != "" then return lanes
+
+        val a = self.width(self.elem(from))
+        val b = self.width(self.elem(to))
+
+        if wider && b <= a then return s"${self.ty(from)} to ${self.ty(to)} does not widen"
+
+        if !wider && b >= a then return s"${self.ty(from)} to ${self.ty(to)} does not narrow"
+
+        ""
+    end resize
+
+    private retype(self, from: TypeId, to: TypeId, kind_ok: bool, kind: string) -> string =
+        if kind_ok then self.same_lanes(from, to) else s"the target ${self.ty(to)} is not ${kind}"
+
+    // -- vectors ---------------------------------------------------------------------------------
+
+    private need_vec(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.m.is_vec(ts[k]), "a vector")
+
+    // What is wrong with constant `c` as the mask of a `vec.shuffle` of vectors of `n` lanes: a vector of
+    // `i32`, each lane poison or below 2n.
+    private mask(self, c: ConstId, n: u32) -> string
+        val t = const_type(self.m.const_at(c))
+
+        if !self.m.is_vec(t) || self.elem(t) != self.m.int(32) then return s"its mask is ${self.ty(t)}, not a vector of `i32`"
+
+        self.m.const_at(c) match
+            CVec(_, lanes) ->
+                for k in 0..<lanes.len()
+                    self.m.const_at(lanes[k]) match
+                        CInt(_, ws) -> if ws[0] >= 2 * u64(n) then return s"its mask names lane ${ws[0]}, and its operands have ${2 * n} between them"
+                        _ -> ()
+            _ -> ()
+
+        ""
+    end mask
+
+    // -- atomics ---------------------------------------------------------------------------------
+
+    // What is wrong with `t` as the type an atomic access moves.
+    private atomic(self, t: TypeId) -> string = self.m.type_at(t) match
+        TInt(_) -> if atomic_type(self.m, t) then "" else s"an atomic access moves a power-of-two number of whole bytes, and ${self.ty(t)} is not one"
+        TFloat(_) -> ""
+        TPtr(_) -> ""
+        _ -> s"an atomic access moves an integer, a float or a pointer, not ${self.ty(t)}"
+
+    // What is wrong with `t` as each half of a `.pair` access: an integer of a power-of-two number of
+    // whole bytes.
+    private half(self, t: TypeId) -> string =
+        if self.m.type_at(t) is TInt(_) then self.atomic(t) else s"each half of a pair is an integer, not ${self.ty(t)}"
+
+    // Operand `k` is of operand `j`'s type.
+    private like(self, ts: []const TypeId, k: usize, j: usize) -> string =
+        if ts[k] == ts[j] then "" else s"operand ${k} is ${self.ty(ts[k])}, not ${self.ty(ts[j])} like operand ${j}"
+
+    private loads(self, o: Ordering) -> string = if o == OrRelease || o == OrAcqRel then s"a load may not be `${ordering_name(o)}`" else ""
+
+    private stores(self, o: Ordering) -> string = if o == OrAcquire || o == OrAcqRel then s"a store may not be `${ordering_name(o)}`" else ""
+
+    // A `cmpxchg` that fails only loads, so its failure ordering is a load's.
+    private fails(self, o: Ordering) -> string =
+        if o == OrRelease || o == OrAcqRel then s"its failure ordering may not be `${ordering_name(o)}`: a failed exchange only loads" else ""
+
+    // What is wrong with `t` as the value `rmw.k` combines: a float for `fadd`, `fsub`, `fmin` and
+    // `fmax`, any atomic type for `xchg`, an integer for the rest.
+    private rmw_value(self, k: RmwOp, t: TypeId) -> string
+        val name = rmw_name(k)
+
+        if k == RwXchg then return self.atomic(t)
+
+        if rmw_float(k)
+            if !(self.m.type_at(t) is TFloat(_)) then return s"`rmw.${name}` takes a float, not ${self.ty(t)}"
+        else if !(self.m.type_at(t) is TInt(_))
+            return s"`rmw.${name}` takes an integer, not ${self.ty(t)}"
+
+        self.atomic(t)
+
+    // What is wrong with `op`'s operands, of types `ts` (as many as `desc(op).operands` asks), or "".
+    private rule(self, op: Op, ts: []const TypeId) -> string = op match
+        OpArith(_, _) -> first(self.need_int(ts, 0), self.same(ts))
+        OpCarry(_, _) -> self.link(ts)
+        OpCmpBorrow(cc) -> first(borrow_refusal(cc), self.link(ts))
+        OpNeg(_) -> first(self.need_int(ts, 0), ovf_refusal(op))
+        OpAbs(_) -> first(self.need_int(ts, 0), ovf_refusal(op))
+        OpDiv(_, _) -> first(self.need_int(ts, 0), self.same(ts))
+        OpBit(_) -> first(self.need_int(ts, 0), self.same(ts))
+        OpNot -> self.need_int(ts, 0)
+        OpShift(_, _) -> first(self.need_int(ts, 0), self.same(ts))
+        OpCount(k) ->
+            if !self.is_int(ts[0]) then self.need_int(ts, 0)
+            else if k == CtBswap && self.width(self.elem(ts[0])) % 8 != 0 then s"`bswap` needs a multiple of 8 bits, not ${self.ty(ts[0])}"
+            else self.same(ts)
+        OpMinMax(_) -> first(self.need_int(ts, 0), self.same(ts))
+        OpMulHigh(_) -> first(self.need_scalar_int(ts, 0), self.same(ts))
+        OpCmp(_) -> first(self.need(ts, 0, self.is_int(ts[0]) || self.is_ptr(ts[0]), "an integer or pointer"), self.same(ts))
+        // An `i1` chooses between whole vectors, a vector of them lane by lane.
+        OpSelect -> first(self.need_type(ts, 2, ts[1]),
+            if ts[0] == self.m.bool_type() then "" else self.need_type(ts, 0, shaped(self.m, ts[1], self.m.bool_type())))
+        OpExt(_, to) -> first(self.need_int(ts, 0), self.resize(ts[0], to, self.is_int(to), "an integer", true))
+        OpTrunc(_, to) -> first(self.need_int(ts, 0), self.resize(ts[0], to, self.is_int(to), "an integer", false))
+        OpFBin(_, _) -> first(self.need_float(ts, 0), self.same(ts))
+        OpFUn(_, _) -> self.need_float(ts, 0)
+        OpFma(_) -> first(self.need_float(ts, 0), self.same(ts))
+        OpFCmp(_, _, _) -> first(self.need_float(ts, 0), self.same(ts))
+        OpFenvSetRound -> self.need_type(ts, 0, self.m.int(32))
+        OpFenvSetFlags -> self.need_type(ts, 0, self.m.int(32))
+        OpAssume -> self.need_type(ts, 0, self.m.bool_type())
+        OpFExt(to, _) -> first(self.need_float(ts, 0), self.resize(ts[0], to, self.is_float(to), "a float", true))
+        OpFTrunc(to, _) -> first(self.need_float(ts, 0), self.resize(ts[0], to, self.is_float(to), "a float", false))
+        OpFToI(_, _, to, _) -> first(self.need_float(ts, 0), self.retype(ts[0], to, self.is_int(to), "an integer"))
+        OpIToF(_, to, _) -> first(self.need_int(ts, 0), self.retype(ts[0], to, self.is_float(to), "a float"))
+        OpBitcast(to) ->
+            if self.width(ts[0]) == self.width(to) then ""
+            else s"${self.ty(ts[0])} is ${self.width(ts[0])} bits and ${self.ty(to)} ${self.width(to)}"
+        OpPtrAdd(_) -> first(self.need_ptr(ts, 0), first(self.need_int(ts, 1), self.same_lanes(ts[0], ts[1])))
+        OpPtrAddr -> self.need_ptr(ts, 0)
+        OpPtrExpose -> self.need_ptr(ts, 0)
+        OpPtrFromExposed(to) -> first(self.need_int(ts, 0), self.retype(ts[0], to, self.is_ptr(to), "a pointer"))
+        OpPtrWithAddr -> first(self.need_ptr(ts, 0), first(self.need_int(ts, 1), self.same_lanes(ts[0], ts[1])))
+        OpVecSplat(to) ->
+            if !self.m.is_vec(to) then s"the target ${self.ty(to)} is not a vector"
+            else self.need_type(ts, 0, self.elem(to))
+        OpVecExtract -> first(self.need_vec(ts, 0), self.need_scalar_int(ts, 1))
+        OpVecInsert -> first(self.need_vec(ts, 0), first(self.need_type(ts, 1, self.elem(ts[0])), self.need_scalar_int(ts, 2)))
+        OpVecShuffle(mask) -> first(self.need_vec(ts, 0), first(self.same(ts), self.mask(mask, self.lanes(ts[0]))))
+        OpLoad(t, _, _, _) -> first(self.need_scalar_ptr(ts, 0), memory_form(self.m, t))
+        OpStore(_, _) -> first(self.need_scalar_ptr(ts, 1), memory_form(self.m, ts[0]))
+        OpAlloca(_) -> self.need_scalar_int(ts, 0)
+        OpCopy(_, _) -> first(self.need_scalar_ptr(ts, 0), first(self.need_scalar_ptr(ts, 1), self.need_scalar_int(ts, 2)))
+        OpFill(_) -> first(self.need_scalar_ptr(ts, 0), first(self.need_type(ts, 1, self.m.int(8)), self.need_scalar_int(ts, 2)))
+        OpLoadAtomic(t, o, _, _) -> first(self.need_scalar_ptr(ts, 0), first(self.atomic(t), self.loads(o)))
+        OpStoreAtomic(o, _, _) -> first(self.need_scalar_ptr(ts, 1), first(self.atomic(ts[0]), self.stores(o)))
+        OpRmw(k, _, _, _) -> first(self.need_scalar_ptr(ts, 0), self.rmw_value(k, ts[1]))
+        OpCmpxchg(_, fail, _, _, _) ->
+            first(self.need_scalar_ptr(ts, 0), first(self.atomic(ts[1]), first(self.like(ts, 2, 1), self.fails(fail))))
+        OpFence(o, _) -> if o == OrRelaxed then "a fence may not be `relaxed`" else ""
+        OpLoadAtomicPair(t, o, _, _) -> first(self.need_scalar_ptr(ts, 0), first(self.half(t), self.loads(o)))
+        OpStoreAtomicPair(o, _, _) -> first(self.need_scalar_ptr(ts, 2), first(self.half(ts[0]), first(self.like(ts, 1, 0), self.stores(o))))
+        OpCmpxchgPair(_, fail, _, _, _) ->
+            first(self.need_scalar_ptr(ts, 0), first(self.half(ts[1]), first(self.like(ts, 2, 1), first(self.like(ts, 3, 1),
+                first(self.like(ts, 4, 1), self.fails(fail))))))
+        OpStackRestore -> self.need_scalar_ptr(ts, 0)
+        OpVaStart -> self.need_scalar_ptr(ts, 0)
+        OpVaArg(_) -> self.need_scalar_ptr(ts, 0)
+        OpVaArgInto(_) -> first(self.need_scalar_ptr(ts, 0), self.need_scalar_ptr(ts, 1))
+        OpVaCopy -> first(self.need_scalar_ptr(ts, 0), self.need_scalar_ptr(ts, 1))
+        OpVaEnd -> self.need_scalar_ptr(ts, 0)
+        OpCallIndirect(_) -> if ts.len == 0 then "has no function pointer" else self.need_scalar_ptr(ts, 0)
+        OpIf -> self.need_type(ts, 0, self.m.bool_type())
+        OpBrIf -> self.need_type(ts, 0, self.m.bool_type())
+        OpSwitch -> if ts.len == 0 then "has no selector" else first(self.need_scalar_int(ts, 0), self.same(ts))
+        OpBrLabel -> self.need_scalar_ptr(ts, 0)
+        _ -> ""
+    end rule
+end Rules
+
+// `` `t, u` `` for a list of types, `nothing` for none.
+private results_list(m: &Module, ts: Buf[TypeId]) -> string
+    if ts.is_empty() then return "nothing"
+
+    var b = str_builder()
+
+    for k in 0..<ts.len()
+        if k > 0 then b.push(", ")
+
+        b.push(type_text(m, ts[k]))
+
+    s"`${b.finish()}`"
+
+
+impl Level for IrLevel
+    type Op = Op
+    type Ty = TypeId
+    type Rule = ResultRule
+    type Env = &Module
+
+    desc(op: Op) -> OpDesc[ResultRule] = desc(op)
+    word(op: Op) -> string = op_word(op)
+    ty_text(env: &Module, t: TypeId) -> string = type_text(env, t)
+    refers(c: *Checker[IrLevel], i: InstId) -> string = ir_refers(c, i)
+    check(c: *Checker[IrLevel], b: BlockId, i: InstId) = ir_check(c, b, i)
