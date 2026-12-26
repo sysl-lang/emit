@@ -20109,3 +20109,47 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2689. The default edition is one constant, C23
+*2026-12-25 · `c23.md` § 1 · `cmit/target.sysl` (`DEFAULT_STD`) · Decided (Claude, 2026-12-25, D2689) · carries out D1620*
+
+**Question:** every row of C23 is built or refused by name, so the default flips. What is the default, and where is it kept?
+**Choice:** C23, in `DEFAULT_STD`, which a `Target`'s edition, the lexer, the parser and the `#if` reader take where a caller names none;
+the driver without `-std` takes the target's. `-std=gnu23` is the same thing (D2121), and `-ansi` stays refused as C90.
+**Alternatives:** *clang 21's default, C17* — GCC moved to C23 in GCC 15, and the C standard in force is the one a C compiler owes. *The default in
+the driver alone* — a program that uses cmit as a library would then read another language than `cmit` does. *A literal at each site*, as before —
+six places to keep in step.
+**What follows:** a program that names something `bool` or `nullptr`, defines a function with an identifier list, or passes arguments through `()` needs
+`-std=c17`. The yalibc toolchain passes it.
+
+## D2690. An absent type is refused at each use, in every edition
+*2026-12-25 · `c23.md` § 3.15 · `cmit/absent_types.sysl` · Decided (Claude, 2026-12-25, D2690) · builds D1651, D1652*
+
+**Question:** where, how often and in which editions are the decimal types and Annex H's refused, and in whose words?
+**Choice:** in every edition, at each place the type is written or a constant has its suffix, once each. The declaration is read on with no type,
+and the other words of its type (`unsigned _Decimal32`) are not judged. `_Decimal32`, `_Decimal64` and `_Decimal128` are keywords. Annex H's names
+are identifiers, refused only where one that is not declared stands as a type. The words are D1651's and D1652's; an
+extended type is called one, and a suffix is named with its type.
+**Alternatives:** *Clang's words* — "GNU decimal type extension not supported" says C23's types are GNU's, "unknown type name '_Float32'" and "invalid
+suffix 'f32'" say the program is wrong, not that cmit lacks an optional feature. *Read the type as `double`* — a `_Static_assert` of its size or a
+`_Generic` beside `double` would then fail in its turn. *Annex H's names as keywords* — `typedef float _Float32;`, which programs and headers write
+for compilers without the type, would be refused, and clang takes it. *From C23 alone* — the names are reserved in every edition.
+**Differs from clang:** two uses in one function's declaration are reported in the order they are written.
+
+## D2691. `_Float16` is refused in the unit's own file
+*2026-12-25 · `c23.md` § 3.15 · Decided (Claude, 2026-12-25, D2691) · narrows D775*
+
+**Question:** `_Float16` is declared and incomplete, so that `<math.h>` can declare functions of it. A program's own `_Float16 x;` then says "'x' has the
+incomplete type 'struct _Float16'", a struct nobody wrote. What should it say?
+**Choice:** what every other absent type says, wherever the unit's own file writes the name, a prototype included. A header's use is read as before.
+**Alternatives:** *Refuse it in headers too* — `<math.h>` would not be read. *Leave D775 whole* — the message names a struct, and a program
+that only declares such a function learns at the call.
+**Revisit when:** cmit has the half-precision type, which clang does; the operations are in every Apple arm64 machine.
+
+## D2692. The conformance corpus reads a program without the `c23` need as C17
+*2026-12-25 · `conform/runner.sysl` (`target_of`) · Decided (Claude, 2026-12-25, D2692) · amends D1720*
+
+**Question:** the corpus's older programs were read as the machine's edition, C17, by default. Which are they read as now?
+**Choice:** C17, said outright. With the `c23` programs the corpus holds both editions, whichever is the default.
+**Alternatives:** *Each program in both editions* — twice the runs, of code that lowers alike but for the rules `cmit`'s own tests hold in each edition;
+the outside suites run every program in both. *The default* — C17 would then be run by no program.
