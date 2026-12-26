@@ -314,6 +314,8 @@ block argument does in plain blocks.
 ## D20. Exceptions and unwinding
 *2026-12-10 · `ir.md` § Control flow*
 
+**Superseded by D2783 (2026-12-26):** EMIT has no exceptions.
+
 **Decision:** Not now; the shape is fixed so that nothing built earlier must change.
 - **Unwinding is part of the `control` effect.** A callee without `control` neither unwinds nor fails
   to return, so no new effect class is needed and today's descriptors stay correct.
@@ -20895,3 +20897,18 @@ callee may write what it is given. That was 15% of an `-O2` compilation of `crc3
 **Question:** How is a general layer kept small?
 **Choice:** a feature needs one of three users on paper: nex, Fortran's rules, a tensor library in sysl. Out: sparse and ragged arrays, GPUs, differentiation, scans, general contraction, sorting, rank at run time, schedules written by hand, a weaker failure order.
 **Alternatives:** *Room for them now* — each would be a guess. **Revisit when** a real client asks.
+
+## D2783. EMIT has no exceptions: an error is a result
+*2026-12-26 · `ir.md` § Control flow · Proposed by the user, decided with them; supersedes D20*
+
+**Question:** Does EMIT model exceptions, as LLVM does and as D20 planned?
+**Choice:** no. A call has one way back. An error is returned beside the value and tested by the caller. A front end whose language has
+exceptions lowers them to that. Stack-walking tables remain planned, for debuggers and crash reports alone.
+**Alternatives:** *D20's `call.try`, built when a front end needs it* — a second way out of every call is a case in every pass that moves,
+merges or inlines, in the register allocator and in each target, and a second model for Windows. *Exceptions as LLVM has them* — D20 gives
+the reasons against. *Unwinding for clean-up only* — the same cost for less use.
+**Why:** control flow that the text does not show is what makes a pass wrong quietly, and fewer miscompiles outrank speed here. Swift returns
+its errors this way, in a register. The user's words: "we could be super opinionated and just say that emit doesn't support exceptions".
+**What is given up:** a C++ compiler on EMIT that exchanges exceptions with existing C++ libraries; the free path of table-driven exceptions,
+since each call that can fail is followed by a test; and recovery from another language's unwinding.
+**Revisit when:** a front end must exchange exceptions with code that EMIT did not compile.

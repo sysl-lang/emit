@@ -1045,23 +1045,19 @@ A front end that has structure keeps it; one that has a CFG writes plain blocks.
 turns regions into plain blocks for targets that do not care; a `structurize` pass rebuilds regions
 from a reducible CFG for targets that need them.
 
-**Exceptions and unwinding** are not built yet, but their shape is fixed, so nothing built before
-them changes when they come:
+**There are no exceptions. Decided (Claude, 2026-12-26, D2783), for D20.** A call returns, or it does not return at all
+(it traps, ends the program, or leaves by C's `longjmp`). It never comes back by a second way that the text does not show, so
+there is no catching call, no landing block and no personality.
 
-- Unwinding is part of the `control` effect: a callee without `control` neither unwinds nor fails to
-  return.
-- A plain `call` whose callee unwinds propagates the unwind through the caller; every function
-  already has unwind tables (`mir.md § The frame`).
-- A call that catches is a terminator, `call.try @f(%a) to ^ok unwind ^pad`. `^ok` receives the
-  results as block arguments and `^pad` the personality's payload (for Itanium-style unwinding, an
-  exception pointer and a selector) as block arguments; there is no landing-pad instruction. Both
-  targets are in the call's own region. `resume %payload…` continues unwinding.
-- The personality is a function attribute, `personality @p`.
+- **An error is a result.** A function that can fail returns its error beside its value, and the caller branches on it like any
+  other value, so every pass already understands it.
+- **A language with exceptions is still compiled**: its front end turns `throw` and `catch` into such results and branches.
+- **An exception of other code** (a C++ library's) does not pass through EMIT's functions, and is not caught in them.
+- **Tables for walking the stack** are for debuggers and crash reports, not for control flow (`aarch64.md § Object files`). They
+  are not written yet.
 
 **Decided:** structured regions in the IR from the start. **Decided (Claude, 2026-12-10, D19):** the
-three forms, labels, and the rule that plain branches never cross a region boundary. **Decided
-(Claude, 2026-12-10, D20):** the shape of unwinding above, built when the first front end that
-unwinds is lowered. **Decided (Claude, 2026-12-10, D7):** `loop` does not gain RVSDG-style explicit
+three forms, labels, and the rule that plain branches never cross a region boundary. **Decided (Claude, 2026-12-10, D7):** `loop` does not gain RVSDG-style explicit
 state; state is a derived analysis.
 
 ### Weights
@@ -1133,8 +1129,7 @@ global @zero : %pair = {}, align 8
   `decl` takes neither (it has no body to inline), and one function does not take both
   (**Decided (Claude, 2026-12-16, D871)**). A producer marks `inline.never` every function holding a call
   that may return more than once, as C's `setjmp` does: its second return is into that function's own
-  frame (**Decided (Claude, 2026-12-24, D2470)**). Two more arrive with their features: `personality @p` with
-  unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
+  frame (**Decided (Claude, 2026-12-24, D2470)**). One more arrives with its feature: `protect(strong | all)` with stack protectors
   (`aarch64.md § The frame`, D43).
 - **Parameter and result attributes** (built): `sext`, `zext` (and `sext from iN`, `zext from iN`),
   `limb K of iN`, `byval %L` and `sret %L`. A definition's pointer parameter may also be `noalias`,
@@ -1495,8 +1490,7 @@ trigger arrives (`decisions.md` gives each one's reasons):
 
 1. Scalable vectors (D11): when an SVE or RISC-V V target is started.
 2. `f80` (D10): when an x86 target is started.
-3. Exceptions and unwinding (D20): when the first front end that unwinds is lowered, or a Windows
-   target (funclets) is started.
+3. A cheap convention for returning an error beside a value (D2783): when a front end that uses it is lowered.
 4. Variable locations (D23): with DWARF (`aarch64.md`, D45).
 5. Region-based dataflow, RVSDG (D7): not the IR's form; revisited if the e-graph mid-end meets a
    memory optimisation that the effect skeleton plus a derived state view cannot do. The effect

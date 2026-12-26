@@ -637,7 +637,7 @@ read-only data with one. Symbols are ordered locals by address, then definitions
 name (D183); a local C string is an `l_` label (D182). How a module's globals become bytes is D184.
 `driver/` writes the file and links it with `clang -arch arm64`; its tests run what it links and read the
 object back with `nm -m`, `otool -l`, `otool -rv` and `objdump -d --reloc` (D185). **Not yet written:**
-compact unwind and `__eh_frame` (with unwinding, D20), thread-local sections, `SUBTRACTOR` and
+compact unwind and `__eh_frame` (for debuggers and crash reports alone, D2783), thread-local sections, `SUBTRACTOR` and
 `POINTER_TO_GOT` (no fixup asks for them yet), and DWARF.
 
 **EMIT's own format (D560–D572).** Beside Mach-O, A64 writes EMIT objects (`toolchain.md`) from the same
