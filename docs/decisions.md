@@ -20127,3 +20127,21 @@ D2495's rule for extensions: what clang warns of by default, cmit warns of.
 `__FILE__` and `__DATE__` to make a build repeat itself, and clang lets them.
 **Where cmit differs from clang:** its warnings have no names, so `-Wno-macro-redefined` and `-Wno-builtin-macro-redefined` change nothing; and it does
 not read `#pragma GCC system_header`.
+
+## D2738. The end of a `_Noreturn` function is reached by the rules of clang's flow graph
+*2026-12-25 · `c17.md` row 3 · `cmit/check_flow.sysl` · Decided (Claude, 2026-12-25, D2738)*
+
+**Question:** `switch (x) { case 1: die(); break; default: die(); }` was warned of: a `break` counted though nothing reaches it, and so did a label
+nothing goes to. When is the end of the function reached?
+**Choice:** the body is walked in the order control takes, carrying whether control is there. A `break`, `continue` or `goto` counts where it is
+reached; a label is reached by such a `goto`, or by a reached `goto *` where its address is taken. A loop that comes back, and a label a later `goto`
+goes to, are found by walking again until a walk finds nothing new. A condition whose value is known goes its one way, in `if`, loops, `&&`, `||` and
+`?:`, and so does a `switch` on a known value; a `const` object with a constant initializer is known. A `switch` on an enum that has a label for every
+enumerator neither goes past nor reaches its `default`. A call that never returns ends the path wherever it stands in an expression: of a function
+declared so, itself or by a typedef, of a pointer declared so, of `exit`, `abort` and `_Exit` in a hosted unit, and of the trapping builtins. As in
+clang, a unit with an error in it is not asked.
+**Alternatives:** *Walk the IR's blocks* — it has them exactly, but only once the unit is lowered: `-fsyntax-only` would say less than a compile, and the
+IR has folded what clang has not. *One pass over the tree* — what was there; it cannot know that a later `goto` reaches an earlier label.
+**Where cmit differs from clang:** cmit warns, and clang does not, of a call through a plain local pointer that holds such a function
+(`void (*f)(void) = die; f();`; a `const` one is known), and of a condition on a `const` object that is more than its name, a cast of it, `!`, `&&`
+and `||` of it (`while (k == 1)`), or on the address of a local compared with null. Clang under `-fno-builtin` does not know `exit`; cmit does.

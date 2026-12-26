@@ -55,8 +55,12 @@ struct Sym
     // A function some file-scope declaration of which lacks `inline` or says `extern`: its definition
     // here is an external one (§6.7.4p7).
     external_def: bool = false
-    // A function some declaration of which says `_Noreturn` (C11 §6.7.4p8).
+    // A function some declaration of which says `_Noreturn` (C11 §6.7.4p8); an object or a typedef what is
+    // called through which is one that never returns (`says_noreturn`).
     noreturn_seen: bool = false
+    // A `const` object of an arithmetic type, not `volatile`, whose initializer is a constant: that, which
+    // it always holds.
+    const_init: Option[Expr] = None
     // A function some declaration of which says `always_inline`, or `noinline` (D878).
     always_inline_seen: bool = false
     noinline_seen: bool = false
@@ -1018,7 +1022,8 @@ impl Checker
                     None ->
                         val start = at_bit.member(sz, placed)
 
-                        members.push(Member(dd.name, dd.ty, start / 8, None, start, dd.span, own.std.deprecation(), asked_of(req, own)))
+                        members.push(Member(dd.name, dd.ty, start / 8, None, start, dd.span, own.std.deprecation(), asked_of(req, own),
+                            noreturn = self.says_noreturn(md.specs, own, dd.ty)))
 
                         if flexible then rec.flexible = true
 
@@ -1244,6 +1249,7 @@ impl Checker
             if next > hi then hi = next
 
             syms.push(self.declare_enumerator(es[i], if self.holds(IInt, next) then t_int() else t_int_of(self.enum_kind(next, next)), next))
+            info.consts.push(EnumValue(es[i].name, next))
             next = next + from_int(1)
 
         info.signed = lo.sign() < 0
@@ -1654,6 +1660,7 @@ impl Checker
                             params[i].specs.storage == "register")
 
                         s.align = asks.aligned
+                        s.noreturn_seen = self.says_noreturn(params[i].specs, asks, pd.ty)
                         proto = Some(self.declare_ordinary(s))
 
                     // An old-style definition's parameter is passed as its promotion, and the
@@ -1767,8 +1774,8 @@ impl Checker
             val (read, lo, hi) = self.declarator_dims(item.decl, item_base, false, d.specs.attrs)
             var dd = read
             val asks = spec_asks.with(self.attributes(decl_attrs(item.decl)))
-            // `noreturn` is a function type's, so a pointer to a function takes it too.
-            val noreturn_fits = is_func_ptr(dd.ty) && !asks.std.noreturn_std
+            // `noreturn` is a function type's, so a pointer to a function takes it too, and a typedef of one.
+            val noreturn_fits = (is_func_ptr(dd.ty) || (is_func(dd.ty) && storage == "typedef")) && !asks.std.noreturn_std
 
             self.conventions(d.specs.attrs, Some(dd.ty))
             self.conventions(decl_attrs(item.decl), Some(dd.ty))
@@ -1843,7 +1850,10 @@ impl Checker
                 val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, from_int(0), dd.span, Linkage.NoLinkage, true, false, false)
                 val idx = self.declare_ordinary(s)
 
-                if idx < self.syms.len() then self.syms[idx].deprecated = merged(self.syms[idx].deprecated, asks.std.deprecation())
+                if idx < self.syms.len() then
+                    self.syms[idx].deprecated = merged(self.syms[idx].deprecated, asks.std.deprecation())
+
+                    if self.says_noreturn(d.specs, asks, dd.ty) then self.syms[idx].noreturn_seen = true
 
                 dd.node match
                     Some(n) -> self.declared.put(n, idx)
@@ -1888,6 +1898,9 @@ impl Checker
                 if lasting && idx < self.syms.len() then self.set_section(self.syms[idx], asks)
 
                 if idx < self.syms.len() then
+                    if self.says_noreturn(d.specs, asks, dd.ty) then self.syms[idx].noreturn_seen = true
+
+                    self.keep_constant(self.syms[idx], item.init)
                     self.apply_std(idx, asks)
                     self.make_weak(self.syms[idx], asks, item.init.is_some() || storage != "extern")
                     self.align_redeclared(self.syms[idx], req, self.specified_alignment(req, dd.ty))
@@ -2247,7 +2260,7 @@ impl Checker
         if idx < self.syms.len() && self.syms[idx].kind == SymKind.Function then
             if specs.inline then self.syms[idx].inline_seen = true
 
-            if specs.noreturn || asks.noreturn then self.syms[idx].noreturn_seen = true
+            if specs.noreturn || self.says_noreturn(specs, asks, dd.ty) then self.syms[idx].noreturn_seen = true
 
             self.inline_asks(self.syms[idx], asks)
 
@@ -2705,7 +2718,9 @@ impl Checker
             if p.name == "" then self.syms.push(s) else idx = self.declare_ordinary(s)
 
             p.proto match
-                Some(pi) -> self.proto_params.put(idx, pi)
+                Some(pi) ->
+                    self.proto_params.put(idx, pi)
+                    s.noreturn_seen = self.syms[pi].noreturn_seen
                 None -> ()
 
             if i + 1 == dd.params.len() then last = Some(idx)
@@ -2745,12 +2760,13 @@ impl Checker
             _ -> self.statement(f.body)
 
         // A `_Noreturn` function whose end can be reached (C11 §6.7.4p8 makes returning undefined):
-        // clang's warning, at the closing brace. The code is what it would be without the specifier.
+        // clang's warning, at the closing brace. The code is what it would be without the specifier. Of a unit
+        // with an error in it so far nothing is asked, as clang has it: its statements may not be whole.
         val me = self.func.unwrap()
 
         if !self.gotos.is_empty() || !self.label_uses.is_empty() || !self.stars.is_empty() then self.goto_funcs.push(dd.name)
 
-        if me < self.syms.len() && self.syms[me].noreturn_seen && self.completes(f.body, true) then
+        if me < self.syms.len() && self.syms[me].noreturn_seen && !self.report.has_errors() && self.completes(f.body) then
             self.warn(Span(f.body.span.end - 1, f.body.span.end), "function declared 'noreturn' should not return")
 
         for i in 0..<self.gotos.len()

@@ -1,0 +1,606 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.bigint.{BigInt, from_int}
+import sysl.slices.contains
+import sh.sysl.parsing.Span
+
+// Whether control can reach the end of a function's body: what a `_Noreturn` one is asked (C11 §6.7.4p8,
+// D2738). The rules are those of clang's flow graph:
+//
+// - a statement is reached from the one before it, and a label only by a `goto` that is itself reached, or
+//   by a `goto *` where its address is taken;
+// - a call of a function that never returns ends the path it is on, wherever in an expression it stands
+//   and unless the expression passes it by (`x && die()`);
+// - a condition known when the program is compiled takes its one way, in a branch, a loop, `&&`, `||` and
+//   `?:`, and a `switch` on a known value goes to the one label that has it;
+// - a `switch` on an enum whose every enumerator has a label neither goes past it nor to its `default`.
+//
+// What reaches a loop again and which labels are gone to is found by walking the body until a walk finds
+// nothing new. Each walk adds a loop or a label, or is the last.
+
+// The `switch` around the statement being walked.
+struct SwitchFlow
+    // Whether control reaches it.
+    live: bool
+    // Its value, where that is known.
+    value: Option[BigInt]
+    // The type its value and its labels' are compared in.
+    ty: CType
+    // Whether some label of it takes every value it may have, so that none is left for its `default`.
+    covered: bool
+end SwitchFlow
+
+// What the walks of one body have found.
+struct Flow
+    // Each label a `goto` that is reached goes to.
+    goals: Map[string, bool] = map()
+    // Each loop whose start is reached again from its end, by its statement's identity.
+    again: Map[&StmtKind, bool] = map()
+    // Whether a `goto *` is reached.
+    star: bool = false
+    // Whether this walk found something.
+    changed: bool = false
+    // Whether a `break`, and a `continue`, of each loop or `switch` being walked is reached.
+    breaks: Buf[bool] = buf()
+    continues: Buf[bool] = buf()
+    switches: Buf[SwitchFlow] = buf()
+
+    goes_to(*self, label: string)
+        if !self.goals.has(label) then
+            self.goals.put(label, true)
+            self.changed = true
+
+    comes_back(*self, s: Stmt)
+        if !self.again.has(s.kind) then
+            self.again.put(s.kind, true)
+            self.changed = true
+end Flow
+
+impl Checker
+    // Whether control can reach the end of `body`, a function's, checked and with no error in it.
+    completes(*self, body: Stmt) -> bool
+        var f = Flow()
+
+        loop
+            f.changed = false
+
+            val end = self.flow(body, true, &f)
+
+            if !f.changed then return end
+    end completes
+
+    // Whether control leaves `s` by its end, `live` saying whether it reaches its start.
+    private flow(*self, s: Stmt, live: bool, f: *Flow) -> bool
+        s.kind match
+            Compound(items) ->
+                var on = live
+
+                for i in 0..<items.len()
+                    on = items[i] match
+                        BDecl(d) -> self.flow_declaration(d, on, f)
+                        BStmt(x) -> self.flow(x, on, f)
+
+                return on
+            ExprStmt(value) -> return value match
+                Some(e) -> self.flow_expr(e, live, f)
+                None -> live
+            If(test, yes, no) ->
+                val (t, n) = self.flow_condition(test, live, f)
+                val y = self.flow(yes, t, f)
+
+                return no match
+                    Some(x) -> self.flow(x, n, f) || y
+                    None -> n || y
+            Switch(value, body) -> return self.flow_switch(value, body, live, f)
+            While(test, body) ->
+                val (t, n) = self.flow_condition(test, live || f.again.has(s.kind), f)
+                val (end, left) = self.flow_loop_body(body, t, f)
+
+                if end then f.comes_back(s)
+
+                return n || left
+            DoWhile(body, test) ->
+                val (end, left) = self.flow_loop_body(body, live || f.again.has(s.kind), f)
+                val (t, n) = self.flow_condition(test, end, f)
+
+                if t then f.comes_back(s)
+
+                return n || left
+            For(init, test, step, body) ->
+                val on = init match
+                    NoInit -> live
+                    InitExpr(e) -> self.flow_expr(e, live, f)
+                    InitDecl(d) -> self.flow_declaration(d, live, f)
+                val start = on || f.again.has(s.kind)
+                val (t, n) = test match
+                    Some(e) -> self.flow_condition(e, start, f)
+                    None -> (start, false)
+                val (end, left) = self.flow_loop_body(body, t, f)
+                val stepped = step match
+                    Some(e) -> self.flow_expr(e, end, f)
+                    None -> end
+
+                if stepped then f.comes_back(s)
+
+                return n || left
+            Goto(label) ->
+                if live then f.goes_to(label)
+
+                return false
+            GotoStar(target) ->
+                target.kind match
+                    LabelAddr(l, _) -> if live then f.goes_to(l)
+                    _ ->
+                        if self.flow_expr(target, live, f) && !f.star then
+                            f.star = true
+                            f.changed = true
+
+                return false
+            Break ->
+                if live then f.breaks[f.breaks.len() - 1] = true
+
+                return false
+            Continue ->
+                if live then f.continues[f.continues.len() - 1] = true
+
+                return false
+            Return(value) ->
+                value match
+                    Some(e) ->
+                        val _ = self.flow_expr(e, live, f)
+                    None -> ()
+
+                return false
+            Labeled(label, body) -> return self.flow(body, live || f.goals.has(label) || (f.star && self.address_taken(label)), f)
+            Case(value, last, body) ->
+                val sw = f.switches[f.switches.len() - 1]
+                val asked = sw.live && (sw.value match
+                    Some(v) -> self.label_has(sw.ty, value, last, v)
+                    None -> true)
+
+                return self.flow(body, live || asked, f)
+            Default(body) ->
+                val sw = f.switches[f.switches.len() - 1]
+
+                return self.flow(body, live || (sw.live && !sw.covered), f)
+            Pragma(_) -> return live
+            BadStmt -> return live
+    end flow
+
+    // Whether control reaches the end of `body`, a loop's, or a `continue` of it, and whether a `break`.
+    private flow_loop_body(*self, body: Stmt, live: bool, f: *Flow) -> (bool, bool)
+        f.breaks.push(false)
+        f.continues.push(false)
+
+        val end = self.flow(body, live, f)
+        val continued = f.continues.pop().unwrap()
+
+        (end || continued, f.breaks.pop().unwrap())
+    end flow_loop_body
+
+    private flow_switch(*self, value: Expr, body: Stmt, live: bool, f: *Flow) -> bool
+        val on = self.flow_expr(value, live, f)
+        val ty = self.type_of(value).unwrap_or(t_error())
+        val known = if is_integer(ty) then self.known_integer(value) else None
+        var labels: Buf[(Expr, Option[CaseEnd])] = buf()
+        val has_default = labels_of(body, &labels)
+        val covered = known match
+            Some(v) -> labels.iter().any((l) -> self.label_has(ty, l.0, l.1, v))
+            None -> self.every_enumerator(ty, labels)
+
+        f.switches.push(SwitchFlow(on, known, ty, covered))
+        f.breaks.push(false)
+
+        val end = self.flow(body, false, f)
+        val left = f.breaks.pop().unwrap()
+        val _ = f.switches.pop()
+
+        end || left || (on && !has_default && !covered)
+    end flow_switch
+
+    // Whether control goes on past the declaration `d`: through the sizes its declarators compute and the
+    // initializers of its objects that are given their values as the program runs.
+    private flow_declaration(*self, d: Declaration, live: bool, f: *Flow) -> bool
+        var on = live
+
+        for i in 0..<d.items.len()
+            on = self.flow_declarator(d.items[i].decl, on, f)
+
+            if d.specs.storage != "static" && d.specs.storage != "extern" && !d.specs.is_constexpr then
+                d.items[i].init match
+                    Some(x) -> on = self.flow_initializer(x, on, f)
+                    None -> ()
+
+        on
+    end flow_declaration
+
+    private flow_declarator(*self, d: Decl, live: bool, f: *Flow) -> bool = d.kind match
+        DName(_) -> live
+        DPointer(_, inner) -> self.flow_declarator(inner, live, f)
+        DFunc(inner, _, _, _) -> self.flow_declarator(inner, live, f)
+        DArray(inner, _, _, size, _) ->
+            val on = size match
+                Some(e) -> self.flow_expr(e, live, f)
+                None -> live
+
+            self.flow_declarator(inner, on, f)
+
+    private flow_initializer(*self, x: Init, live: bool, f: *Flow) -> bool = x.kind match
+        IExpr(e) -> self.flow_expr(e, live, f)
+        IEmbed(_) -> live
+        IList(items) ->
+            var on = live
+
+            for i in 0..<items.len()
+                on = self.flow_initializer(items[i].init, on, f)
+
+            on
+
+    // Whether control goes on from the expression `e0`, reached where `live`. What is never evaluated — the
+    // operand of `sizeof`, an association not chosen — ends nothing.
+    private flow_expr(*self, e0: Expr, live: bool, f: *Flow) -> bool
+        val e = self.selected(e0)
+
+        e.kind match
+            Unary(_, x) | Postfix(_, x) | Cast(_, x) | Member(x, _, _) -> self.flow_expr(x, live, f)
+            Binary("&&", _, _) | Binary("||", _, _) ->
+                val (t, n) = self.flow_condition(e, live, f)
+
+                t || n
+            Binary(_, _, _) ->
+                // A chain of operators may be thousands long, and is walked along rather than into.
+                var rights: Buf[Expr] = buf()
+                var at = e
+
+                loop
+                    at.kind match
+                        Binary("&&", _, _) | Binary("||", _, _) -> break
+                        Binary(_, l, r) ->
+                            rights.push(r)
+                            at = self.selected(l)
+                        _ -> break
+
+                var on = self.flow_expr(at, live, f)
+
+                while !rights.is_empty()
+                    on = self.flow_expr(rights.pop().unwrap(), on, f)
+
+                on
+            Assign(_, target, value) -> self.flow_expr(value, self.flow_expr(target, live, f), f)
+            Index(base, index) -> self.flow_expr(index, self.flow_expr(base, live, f), f)
+            Cond(test, yes, no) ->
+                val (t, n) = self.flow_condition(test, live, f)
+                val y = self.flow_expr(yes, t, f)
+
+                self.flow_expr(no, n, f) || y
+            CondOmitted(test, no, _) ->
+                val (t, n) = self.flow_condition(test, live, f)
+
+                self.flow_expr(no, n, f) || t
+            VaArg(ap, _) -> self.flow_expr(ap, live, f)
+            Call(callee, args) ->
+                if callee.kind is Name("__builtin_constant_p") then return live
+
+                var on = self.flow_expr(callee, live, f)
+
+                for i in 0..<args.len()
+                    on = self.flow_expr(args[i], on, f)
+
+                on && !self.never_comes_back(callee)
+            CompoundLit(_, init) -> self.flow_initializer(init, live, f)
+            StmtExpr(body) -> self.flow(body, live, f)
+            _ -> live
+    end flow_expr
+
+    // Whether control goes on from the condition `e0`, reached where `live`, where it is true and where it
+    // is false.
+    private flow_condition(*self, e0: Expr, live: bool, f: *Flow) -> (bool, bool)
+        val e = self.selected(e0)
+        val (t, n) = e.kind match
+            Binary("&&", l, r) ->
+                val (lt, ln) = self.flow_condition(l, live, f)
+                val (rt, rn) = self.flow_condition(r, lt, f)
+
+                (rt, ln || rn)
+            Binary("||", l, r) ->
+                val (lt, ln) = self.flow_condition(l, live, f)
+                val (rt, rn) = self.flow_condition(r, ln, f)
+
+                (lt || rt, rn)
+            _ ->
+                val on = self.flow_expr(e, live, f)
+
+                (on, on)
+        val known = self.truth_of(e)
+
+        (t && known != Some(false), n && known != Some(true))
+    end flow_condition
+
+    // Whether the callee `e0` is a function that never returns, or a pointer to one: declared so, itself or
+    // through a typedef; one of the C library's that is known to clang by its name, in a hosted unit; or a
+    // builtin that traps.
+    private never_comes_back(self, e0: Expr) -> bool
+        val e = self.selected(e0)
+
+        e.kind match
+            Unary("*", x) | Unary("&", x) | Index(x, _) -> self.never_comes_back(x)
+            Cond(_, y, n) -> self.never_comes_back(y) && self.never_comes_back(n)
+            Cast(to, _) -> self.type_of(e) match
+                Some(t) -> self.says_noreturn(to.specs, AttrAsks(), t)
+                None -> false
+            Member(base, name, arrow) ->
+                val t = self.type_of(base) match
+                    Some(t) -> t
+                    None -> return false
+                val holder = if arrow then pointee(t) else t
+
+                holder.kind match
+                    TRecord(id) -> self.tables.find_member(id, name) match
+                        Some(m) -> m.noreturn
+                        None -> false
+                    _ -> false
+            Name(name) ->
+                if name == "__builtin_trap" || name == "__builtin_unreachable" then return true
+
+                self.symbol_of(e) match
+                    Some(k) ->
+                        val s = self.syms[k]
+
+                        s.noreturn_seen || (s.kind == SymKind.Function && s.linkage == Linkage.External && self.tables.target.hosted &&
+                            (name == "exit" || name == "abort" || name == "_Exit"))
+                    None -> false
+            _ -> false
+    end never_comes_back
+
+    // -- what is known of a value before the program runs ------------------------------------------------
+
+    // Whether the checked expression `e0` is known to be true or false.
+    private truth_of(self, e0: Expr) -> Option[bool]
+        val e = self.selected(e0)
+        val t = self.nodes.get(e.kind) match
+            Some(i) -> self.typed[i]
+            None -> return None
+
+        if t.nullp then return Some(false)
+
+        t.fval match
+            Some(x) -> return Some(x != 0.0 || t.ival.unwrap_or(0.0) != 0.0)
+            None -> ()
+
+        t.value match
+            Some(n) -> return Some(!n.is_zero() || t.ivalue.is_some() && !t.ivalue.unwrap().is_zero())
+            None -> ()
+
+        e.kind match
+            Unary("!", x) -> self.truth_of(x) match
+                Some(b) -> Some(!b)
+                None -> None
+            Binary("&&", l, r) ->
+                val a = self.truth_of(l)
+                val b = self.truth_of(r)
+
+                if a == Some(false) || b == Some(false) then Some(false) elif a == Some(true) && b == Some(true) then Some(true) else None
+            Binary("||", l, r) ->
+                val a = self.truth_of(l)
+                val b = self.truth_of(r)
+
+                if a == Some(true) || b == Some(true) then Some(true) elif a == Some(false) && b == Some(false) then Some(false) else None
+            Binary(",", _, r) -> self.truth_of(r)
+            Cond(test, yes, no) -> self.truth_of(test) match
+                Some(b) -> self.truth_of(if b then yes else no)
+                None -> None
+            Cast(_, x) ->
+                if self.has_address_width(t.ty) && self.is_place(x) then return Some(true)
+
+                if is_ptr(t.ty) then return self.truth_of(x)
+
+                self.known_integer(e) match
+                    Some(n) -> Some(!n.is_zero())
+                    None -> None
+            Call(callee, args) ->
+                if !args.is_empty() && (callee.kind is Name("__builtin_expect")) then self.truth_of(args[0]) else None
+            StmtExpr(body) -> body.kind match
+                Compound(items) -> if items.len() != 1 then None else items[0] match
+                    BStmt(Stmt(_, kind, _)) -> kind match
+                        ExprStmt(Some(x)) -> self.truth_of(x)
+                        _ -> None
+                    BDecl(_) -> None
+                _ -> None
+            _ ->
+                if self.is_place(e) then return Some(true)
+
+                self.known_integer(e) match
+                    Some(n) -> Some(!n.is_zero())
+                    None -> self.constant_object(e) match
+                        Some(init) -> if is_integer(t.ty) then None else self.truth_of(init)
+                        None -> None
+    end truth_of
+
+    // The value of the checked integer expression `e0` where it is known: a constant's, that of a `const`
+    // object given one, or a comma's right operand's.
+    private known_integer(self, e0: Expr) -> Option[BigInt]
+        val e = self.selected(e0)
+        val t = self.nodes.get(e.kind) match
+            Some(i) -> self.typed[i]
+            None -> return None
+
+        if !is_integer(t.ty) then return None
+
+        if t.value.is_some() then return t.value
+
+        e.kind match
+            Binary(",", _, r) -> self.known_integer(r)
+            Cast(_, x) -> self.known_integer(x) match
+                Some(n) -> Some(self.tables.target.wrap_value(self.tables.int_kind(t.ty), n))
+                None -> None
+            _ ->
+                val init = self.constant_object(e)?
+
+                self.known_integer(init) match
+                    Some(n) -> Some(self.tables.target.wrap_value(self.tables.int_kind(t.ty), n))
+                    None -> None
+    end known_integer
+
+    // The initializer of the `const` arithmetic object `e` names (`Sym.const_init`).
+    private constant_object(self, e: Expr) -> Option[Expr]
+        if !(e.kind is Name(_)) then return None
+
+        self.symbol_of(e) match
+            Some(k) -> self.syms[k].const_init
+            None -> None
+
+    // Keeps the initializer `init` of the object `s`, just declared with it, where `s` always holds it and it
+    // is a constant (`Sym.const_init`), or notes that it is a function that never returns.
+    keep_constant(*self, s: &Sym, init: Option[Init])
+        if !s.ty.q.is_const || s.ty.q.is_volatile || !(is_arithmetic(s.ty) || is_func_ptr(s.ty)) then return
+
+        val e = init match
+            Some(i) -> i.kind match
+                IExpr(e) -> e
+                _ -> return
+            None -> return
+
+        if is_func_ptr(s.ty) then
+            if self.never_comes_back(e) then s.noreturn_seen = true
+        elif self.truth_of(e).is_some() then
+            s.const_init = Some(e)
+    end keep_constant
+
+    // Whether `e0`, an array, a function or `&` of an object or of either, is the address of something with
+    // static storage duration, which is never null: a string literal, or a name no weak symbol has.
+    private is_place(self, e0: Expr) -> bool
+        val e = self.selected(e0)
+
+        e.kind match
+            StrLit(_, _) -> true
+            Unary("&", x) -> self.is_static(x)
+            _ -> self.type_of(e) match
+                Some(t) -> (is_func(t) || is_array(t)) && self.is_static(e)
+                None -> false
+    end is_place
+
+    // Whether the lvalue or function `e0` is one of static storage duration, or a part of one.
+    private is_static(self, e0: Expr) -> bool
+        val e = self.selected(e0)
+
+        e.kind match
+            StrLit(_, _) -> true
+            Name(_) -> self.symbol_of(e) match
+                Some(k) -> self.syms[k].is_static && !self.syms[k].weak_seen && !self.syms[k].weak_import
+                None -> false
+            Member(base, _, false) -> self.is_static(base)
+            Index(base, index) -> (self.type_of(base) match
+                Some(t) -> is_array(t) && self.is_static(base) && self.known_integer(index).is_some()
+                None -> false)
+            Unary("*", x) -> (self.type_of(x) match
+                Some(t) -> (is_func(t) || is_array(t)) && self.is_static(x)
+                None -> false)
+            _ -> false
+    end is_static
+
+    // Whether a value of the type `t` holds a whole address.
+    private has_address_width(self, t: CType) -> bool = t.kind match
+        TPtr(_) -> true
+        TInt(k) -> self.tables.target.size(k) >= self.tables.target.ptr_size
+        _ -> false
+
+    // Whether the label `case value:` or `case value ... last:` of a `switch` on the type `ty` takes `v`:
+    // the two are compared in the promoted type (§6.8.4.2p5).
+    private label_has(self, ty: CType, value: Expr, last: Option[CaseEnd], v: BigInt) -> bool
+        val k = self.tables.target.promote(self.tables.int_kind(ty))
+        val at = (n: BigInt) -> self.tables.target.wrap_value(k, n)
+        val lo = self.known_integer(value) match
+            Some(n) -> at(n)
+            None -> return false
+        val hi = last match
+            Some(l) -> self.known_integer(l.value) match
+                Some(n) -> at(n)
+                None -> return false
+            None -> lo
+
+        lo <= at(v) && at(v) <= hi
+    end label_has
+
+    // Whether `ty` is an enum with an enumerator, each of whose enumerators one of `labels` takes.
+    private every_enumerator(self, ty: CType, labels: Buf[(Expr, Option[CaseEnd])]) -> bool = ty.kind match
+        TEnum(id) ->
+            val consts = self.tables.enums[id].consts
+
+            !consts.is_empty() && consts.iter().all((c) -> labels.iter().any((l) -> self.label_has(ty, l.0, l.1, c.value)))
+        _ -> false
+
+    private type_of(self, e: Expr) -> Option[CType] = self.nodes.get(self.selected(e).kind) match
+        Some(i) -> Some(self.typed[i].ty)
+        None -> None
+
+    private symbol_of(self, e: Expr) -> Option[usize] = self.nodes.get(e.kind) match
+        Some(i) -> self.typed[i].sym
+        None -> None
+
+    private address_taken(self, label: string) -> bool = self.label_uses.iter().any((u) -> u.0 == label)
+
+    // -- what says that a function never returns ---------------------------------------------------------
+
+    // Whether a declaration with the specifiers `specs` and the attributes `asks` of something of the type
+    // `ty` says that what is called through it never returns: `noreturn` on a function, a pointer to one or
+    // an array of those, or the name of a typedef that says so of its function type, or the `typeof` of
+    // such a function.
+    says_noreturn(self, specs: Specs, asks: AttrAsks, ty: CType) -> bool
+        val t = element_type(ty)
+
+        if !is_func(t) && !is_func_ptr(t) then return false
+
+        if asks.noreturn then return true
+
+        val named = specs.base match
+            TypeofExpr(e, _) ->
+                val of = self.type_of(e).unwrap_or(t_error())
+
+                return self.never_comes_back(e) && (self.tables.same_type(unqual(t), unqual(of)) || self.tables.same_type(unqual(pointee(t)), unqual(of)))
+            TypedefName(name) -> self.names.lookup(name) match
+                Some(k) -> self.syms[k]
+                None -> return false
+            _ -> return false
+
+        if named.kind != SymKind.Typedef || !named.noreturn_seen then return false
+
+        self.tables.same_type(unqual(t), unqual(named.ty)) || (t.kind match
+            TPtr(to) -> self.tables.same_type(unqual(to), unqual(named.ty))
+            _ -> false)
+    end says_noreturn
+end Checker
+
+// The type of the elements of `t`, however many arrays deep, or `t` where it is no array.
+private element_type(t: CType) -> CType = t.kind match
+    TArray(of, _, _) -> element_type(of)
+    _ -> t
+
+// Adds to `out` the values of each `case` label of the `switch` whose body holds `s`, none of a `switch`
+// inside it; whether it has a `default`.
+private labels_of(s: Stmt, out: *Buf[(Expr, Option[CaseEnd])]) -> bool = s.kind match
+    Compound(items) ->
+        var found = false
+
+        for i in 0..<items.len()
+            items[i] match
+                BStmt(x) -> if labels_of(x, out) then found = true
+                BDecl(_) -> ()
+
+        found
+    If(_, yes, no) ->
+        val y = labels_of(yes, out)
+
+        no match
+            Some(x) -> labels_of(x, out) || y
+            None -> y
+    While(_, body) | DoWhile(body, _) | For(_, _, _, body) | Labeled(_, body) -> labels_of(body, out)
+    Case(value, last, body) ->
+        out.push((value, last))
+        labels_of(body, out)
+    Default(body) ->
+        val _ = labels_of(body, out)
+
+        true
+    _ -> false
