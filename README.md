@@ -33,6 +33,8 @@ The back end's other members arrive as the design settles.
 sysl test .
 ```
 
+The site, [emitcode.org](https://emitcode.org), is in `site/`: `juicer serve -s site` shows it.
+
 ## License
 
 ISC — see [`LICENSE`](LICENSE).
