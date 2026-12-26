@@ -20142,6 +20142,21 @@ half, as a pair is of one class: `movi`, `stp d, d` and `str d`, `str xzr` are t
 **Alternatives:** *a value fixed in the zero register* — the allocator would meet a register that is never free and never taken.
 *Rewrite a store of a `movz #0` after allocation* — the register was already taken.
 
+## D2727. An order that tells 1 from 0 is an equality with 0, of a value known to be one of them
+*2026-12-25 · `opt/rules.sysl` (`fact_rules`) · `optimizer.md` § Facts · Decided (Claude, 2026-12-25, D2727)*
+
+**Question:** `(a < b) > 0u` and `t < 1u` of a condition `t` stayed two comparisons, since D2598's rules read only `eq` and `ne`.
+How are the orders covered?
+**Choice:** eight rules that rewrite an order as `ne x, 0` or `eq x, 0`: unsigned `> 0`, `>= 1`, `< 1`, `<= 0` where every bit of `x`
+but the lowest is known 0, and the signed four where `x` is known to lie from 0 to 1. D2598's rules then take the
+equality to the condition or its `not`. Each is proved by the rule checker at every width it is used at.
+**Why the signed four ask for the range:** the 1 of an `i1` is −1 when read signed, so a known-zero test alone is wrong
+there. The checker refused that first version.
+**Neighbours left:** an unsigned `> 0` of any other value is `ne` too, but the loop passes read a counter's order, and AArch64
+selects both alike. A constant on the left is turned to the right by the canonical order for equalities alone, so `0u < t`
+stays an order. A sign-extended condition is 0 or −1 and has no rule.
+**Alternatives:** *a rule for each order over `ext.u i1`* — as many rules, and none for a value whose facts say the same.
+
 ## D2728. A constant leaving a loop is measured without the copies it replaces
 *2026-12-25 · `backend/hoist.sysl` (`Room`) · `mir.md` § Constants out of loops · Decided (Claude, 2026-12-25, D2728)*
 
