@@ -1436,7 +1436,8 @@ the loop of vectors keeps the mode of its steps where the loop tests the next va
 - **poison:** a mode on an elementwise operation is kept, lane for lane; one on a link of a reduction is dropped (D2568, D2574);
 - **unwritten bytes:** `load.indet` stays `load.indet` (D2574);
 - **the float environment:** an operation that reads the rounding mode or raises flags that are looked at keeps its loop scalar (D2570), and so does a
-  sum of floats without `reassoc` on every link (D2571);
+  sum of floats without `reassoc` on every link, or whose links round in two modes (D2571). An operation in a mode it states is done in lanes of that mode, and what a
+  sum's idle lanes start with depends on it (D2762);
 - **no effect but plain memory:** a volatile or atomic access, a call, a `freeze` and a `trap` mode each keep the loop as it was.
 
 *What it is worth* is counted with the prices legalisation gives (D2564). A loop already in vectors and the one for what it

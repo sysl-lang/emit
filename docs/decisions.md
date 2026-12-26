@@ -19644,7 +19644,7 @@ or writes the environment, an effect, so its loop is left: a loop of vectors wou
 a trip before an access of an earlier one.
 
 ## D2571. A sum of floats is vectorised only where every link says `reassoc`
-*2026-12-25 · `opt/…/vectorise.sysl` (`link`), `validate.sysl` (`reassociable`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2571)*
+*2026-12-25 · `opt/…/vectorise.sysl` (`link`), `validate.sysl` (`reassociable`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2571) · amended by D2762*
 
 **Question:** what does "the program allows reordering" mean here?
 **Choice:** the `reassoc` flag of the IR on each `fadd` of the chain, and nothing weaker. cmit never sets it, since C does not
@@ -20438,3 +20438,12 @@ Where trips may not be done again, the narrower steps and the loop as it was sta
 **Choice:** `add x, p, w, sxtw #2` and the access of it, where the shift is one an `add` takes. Sums of several accesses share none of it, as before.
 **Alternatives:** *extend and shift once and share them* — four instructions for three accesses against six; the session shares them in the IR, and selection takes them apart since each is
 pure and small. That is a question for the selector's sharing, not for this form.
+
+## D2762. The idle lanes of a sum rounded down start at plus zero
+*2026-12-26 · `opt/…/vectorise.sysl` (`started`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2762) · amends D2571*
+
+**Question:** D2571 starts the idle lanes at minus zero, "which no sum changes". Is that so in every mode?
+**Choice:** no. `+0 + -0` is minus zero where sums are rounded down, so eight zeros summed in vectors with `fadd.rdn.ignore.reassoc` came out as minus zero, which no
+order of the program's own operands gives. There the lanes start at plus zero, which changes nothing in that mode: `-0 + +0` is minus zero. In the other modes minus zero stays right.
+**Alternatives:** *leave such loops scalar* — a rule where a constant does. *Read `reassoc` as leaving the sign of a zero free* — that is what `nsz` says, on its own.
+**Why it is worth a test:** the identity of an operation is a property of the operation with its mode, not of its name.
