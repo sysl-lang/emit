@@ -20156,7 +20156,7 @@ narrowest access `ldp` and `stp` take two of; `constant`; and `forms`, the deriv
 it. Each node is also tried as scalars put in, and kept so where that count is lower.
 **Alternatives:** *A sum of savings a node*, LLVM's — wrong wherever two nodes share a scalar. *Extracting both blocks and comparing* — exact, and a
 session for every attempt. *Weights by latency* — nothing else the optimiser judges by has them; what a store and a load do to each other is D2719.
-**Why half instructions:** half an `stp` is the only fraction there is.
+**Why half instructions:** half an `stp` is the only fraction there is. Vector registers in a row are counted as they go, two at a time and an odd one alone.
 
 ## D2717. The order of a packed block is found, not assumed
 *2026-12-25 · `opt/…/slp.sysl` (`ordered`, `study`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2717)*
