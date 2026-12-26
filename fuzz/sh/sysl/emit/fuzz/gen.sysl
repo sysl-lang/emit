@@ -16,8 +16,9 @@ import sysl.rand.{Rng, rng}
 //   bytes nobody wrote, and in half of these poison stored too. Every access is in bounds by construction (a constant offset, or an index masked to the object) and
 //   aligned to what it states. Pointers never become integers the program can see, except as an
 //   offset from their own object's base, so no outcome depends on where an allocation lies.
-// - **Loops end**: each has a counter that every `continue` advances toward a bound of at most 7, and
-//   calls go only to functions later in the program, so the call graph is acyclic.
+// - **Loops end**: each has a counter that every `continue` advances toward a bound of at most 7, or is a loop over
+//   memory whose trips the generator has counted (`gen_strips.sysl`). Calls go only to functions later in the program,
+//   but for a function that calls itself, on a number each call makes smaller (`gen_calls.sysl`).
 // - **Traps are outcomes**: an operation in a `trap` mode may trap, and a run that traps is compared
 //   by the kind of its trap. Most of their operands are narrowed so that most runs go on.
 
@@ -42,10 +43,21 @@ default_config() -> Config = Config(3, 24, 3, "")
 // The families of statements, each the name `Config.only` takes: integer operations, memory, calls,
 // structured regions (`walk` is a loop whose counter starts, steps and is tested every way the loop phase
 // reads), plain blocks (`diamond`, `switch`, `labels`, `cfgloop`), an escape (a `break` or `continue` to an
-// enclosing region), floating point, and a `trap` or `unreachable` in an arm that never runs.
-val FAMILIES: [33]string =["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
+// enclosing region), floating point, a `trap` or `unreachable` in an arm that never runs, loops over arrays (`strip`)
+// and those inside another loop (`nest`), calls of functions that call themselves (`recur`), vectors
+// (`lanes`), arithmetic that only wraps (`wrap`), and a loop that calls a function that only computes on each of a few
+// numbers, inside another (`table`).
+val FAMILIES: [39]string =["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
     "cast", "freeze", "assume", "load", "store", "volatile", "atomic", "copy", "fill", "ptr", "alloca",
-    "call", "indirect", "if", "loop", "walk", "block", "diamond", "switch", "cfgloop", "escape", "float", "dead", "labels"]
+    "call", "indirect", "if", "loop", "walk", "block", "diamond", "switch", "cfgloop", "escape", "float", "dead", "labels",
+    "strip", "nest", "recur", "lanes", "wrap", "table"]
+
+// The families of a function that only computes.
+private pure_family(f: string) -> bool = f == "count" || f == "minmax" || f == "cmp" || f == "select" || f == "cast" || f == "freeze" || f == "if" || f == "wrap"
+
+// How many times over a family is in the draw: what only `-O2` acts on takes a whole statement of one of these to
+// reach, where any two statements in a row meet the rest of the optimiser.
+private share_of(f: string) -> u32 = if f == "strip" || f == "lanes" then 3 else if f == "nest" || f == "recur" || f == "table" then 2 else 1
 
 // A value in scope, and whether it may be poison.
 struct Avail
@@ -83,13 +95,24 @@ struct Exit
     form: string = "add.wrap {0}, {1}"
     by: u128 = 1
 
-// A function's signature: its parameters, the first a pointer to a clean 16-byte object when `ptr`,
-// and its results.
+// A function's signature: its parameters, the first few of them pointers into clean objects, and its results.
 struct Sig
     name: string
     params: Buf[Ty]
     results: Buf[Ty]
-    ptr: bool
+    // For each pointer parameter, how many bytes may be reached from it, and how it is aligned.
+    rooms: Buf[(u32, u32)]
+    // Of a function that calls itself, the most its last parameter, an integer, may be given: each call it makes of
+    // itself passes less, and at 0 it makes none. 0 for any other function.
+    deep: u32 = 0
+    // Whether it only computes: of its numbers alone, with no memory, no call and nothing that may trap.
+    pure: bool = false
+
+    // Whether a call written for `self` is one of `o` too.
+    same(self, o: Sig) -> bool = self.pure == o.pure && self.params.view() == o.params.view() && self.results.view() == o.results.view() && self.rooms.view() == o.rooms.view() && self.deep == o.deep
+
+// The weights a way out may have.
+private val WEIGHTS: [8]u32 = [0, 1, 1, 9, 1000, 1024, 2000, 4294967295]
 
 // The widths a program's integers are drawn from beyond `i1`, `i8`, `i32` and `i64`.
 val EXTRA_WIDTHS: [16]u32 = [2, 3, 5, 7, 13, 16, 17, 24, 31, 33, 48, 63, 65, 100, 127, 128]
@@ -115,6 +138,14 @@ struct Gen
     depth: u32 = 0
     // Whether the function has its `br.label`, of which it may have one.
     labelled: bool = false
+    // How many times over what is being written may be run, by the loops around it and the calls of its function; and by
+    // function, how many calls of it those written so far may make. A caller is written before what it calls. The
+    // interpreters run a program some hundred times, so what goes round is kept from going round in too much else.
+    times: u64 = 1
+    called: Buf[u64] = buf()
+    // The slots a loop being written has pointers into from before it: a `slot.end` in the loop would leave those
+    // pointing at nothing.
+    held: Buf[string] = buf()
 
     // -- randomness ----------------------------------------------------------------------------------
 
@@ -202,6 +233,8 @@ struct Gen
 
         if t == TF32 || t == TF64 then return (self.fconst(t), false)
 
+        if t is TVec(_, _, _) then return (vec_const(self, t), false)
+
         (self.konst(int_bits(t)), false)
 
     // A float constant of type `t`, drawn toward the values that matter: zeros of both signs, one,
@@ -263,17 +296,26 @@ struct Gen
         for k in 0..<self.below(4)
             self.global(k)
 
-        self.sigs.push(Sig("fuzz", buf(), one_ty(TInt(64)), false))
+        val arrays = self.below(3)
+
+        // Up to two arrays, which are what a loop over memory has most room in; one at least where nothing else is asked for.
+        for k in 0..<(if arrays == 0 && (self.cfg.only == "strip" || self.cfg.only == "nest") then 1 else arrays)
+            self.array(s"a${k}", 128u32 << u32(self.below(3)))
+
+        self.sigs.push(Sig("fuzz", buf(), one_ty(TInt(64)), buf()))
 
         // A helper sometimes takes the signature of the one before, so an indirect call may choose
         // between two.
-        for k in 0..<self.below(u64(self.cfg.helpers) + 1)
+        val helpers = self.below(u64(self.cfg.helpers) + 1)
+
+        // Asked for nothing but calls of functions that call themselves, there is always one.
+        for k in 0..<(if (self.cfg.only == "recur" || self.cfg.only == "table") && helpers == 0 then 1 else helpers)
             val name = s"f${k + 1}"
 
             if k > 0 && self.chance(30)
                 val s = self.sigs[self.sigs.len() - 1]
 
-                self.sigs.push(Sig(name, s.params.copy(), s.results.copy(), s.ptr))
+                self.sigs.push(Sig(name, s.params.copy(), s.results.copy(), s.rooms.copy(), s.deep, s.pure))
             else
                 self.sigs.push(self.sig(name))
 
@@ -301,8 +343,11 @@ struct Gen
             self.gobjs.push(Obj(name, "", None, sz, al, dirty, Some(TInt(n)), stained = dirty && self.chance(50)))
             return
 
-        val size = 16u32 << u32(self.below(3))
-        val al = if self.chance(50) then 8u32 else 16
+        self.words(name, 16u32 << u32(self.below(3)), if self.chance(50) then 8 else 16, dirty)
+    end global
+
+    // Global `name` of `size` bytes, a multiple of 8.
+    private words(*self, name: string, size: u32, al: u32, dirty: bool)
         var ws: Buf[u64] = buf()
 
         for _ in 0..<(size / 8)
@@ -310,23 +355,49 @@ struct Gen
 
         self.globals.push(Global(name, None, 0, size, al, ws))
         self.gobjs.push(Obj(name, "", None, size, al, dirty, None, stained = dirty && self.chance(50)))
-    end global
+
+    private array(*self, name: string, size: u32) = self.words(name, size, 8u32 << u32(self.below(2)), self.chance(10))
 
     private sig(*self, name: string) -> Sig
         var ps: Buf[Ty] = buf()
-        val ptr = self.chance(30)
+        var rooms: Buf[(u32, u32)] = buf()
 
-        if ptr then ps.push(TPtr)
+        if self.cfg.only == "table" || (self.cfg.only == "" && self.chance(15))
+            val t = TInt(if self.chance(50) then 32 else 64)
+
+            return Sig(name, two_tys(t, t), one_ty(TInt(if self.chance(50) then 32 else 64)), rooms, 0, true)
+
+        // Mostly none. Two may be into one object, at any distance; one that is not aligned may be anywhere in it.
+        for _ in 0..<(self.below(10) match
+            0 | 1 -> 1
+            2 -> 2
+            _ -> 0)
+            ps.push(TPtr)
+            rooms.push((16u32 << u32(self.below(4)), if self.chance(70) then 8 else 1))
 
         for _ in 0..<self.below(4)
-            ps.push(TInt(self.sig_width()))
+            ps.push(self.sig_type())
 
         var rs: Buf[Ty] = buf()
 
         for _ in 0..<self.below(3)
-            rs.push(TInt(self.sig_width()))
+            rs.push(self.sig_type())
 
-        Sig(name, ps, rs, ptr)
+        val recurs = self.cfg.only == "recur" || (self.cfg.only == "" && self.chance(35))
+
+        if !recurs then return Sig(name, ps, rs, rooms)
+
+        ps.push(TInt([8u32, 32, 32, 64][usize(self.below(4))]))
+
+        // Mostly the one integer whose joins make a loop of the calls.
+        if self.chance(70)
+            rs = one_ty(TInt(if self.chance(30) then self.sig_width() else if self.chance(50) then 32 else 64))
+
+        Sig(name, ps, rs, rooms, if self.chance(60) then 7 else 31)
+    end sig
+
+    // A type for a signature: an integer, and now and then a vector.
+    private sig_type(*self) -> Ty = if self.chance(5) then vec_type(self) else TInt(self.sig_width())
 
     // A width for a signature: under `limits`, at most 64 bits.
     private sig_width(*self) -> u32
@@ -342,6 +413,12 @@ struct Gen
         self.next_block = 1
         self.next_label = 0
         self.labelled = false
+
+        while self.called.len() < self.sigs.len()
+            self.called.push(0)
+
+        // Called twice each time from 7, one function runs 33 times, and once each time from 31, 32 times.
+        self.times = (if self.called[k] == 0 then 1 else self.called[k]) * (if s.deep > 0 then 33 else 1)
         self.scope = buf()
         self.exits = buf()
         self.slots = buf()
@@ -361,7 +438,8 @@ struct Gen
 
             if t != TPtr then self.scope.push(Avail(v, false))
 
-        if s.ptr then self.objs.push(Obj("", "", Some(params[0]), 16, 8, false, None))
+        for j in 0..<s.rooms.len()
+            self.objs.push(Obj("", "", Some(params[j]), s.rooms[j].0, s.rooms[j].1, false, None))
 
         val body = Region(buf(), buf())
 
@@ -369,23 +447,28 @@ struct Gen
         self.cur = buf()
         self.blocks.push(Block(0, buf(), self.cur))
 
-        for j in 0..<self.below(3)
-            self.slot(j)
+        if !s.pure
+            for j in 0..<self.below(3)
+                self.slot(j)
 
-        self.stmts(self.left)
-
-        if k == 0
-            self.checksum()
+        // A function that calls itself is run many times over, so it does little each time.
+        if s.deep > 0
+            self.left = 2 + u32(self.below(if s.deep > 7 then 4 else 8))
+            self_calling(self, s, params)
         else
-            self.finish_helper(s)
+            self.stmts(self.left)
 
-        Func(s.name, params, s.results, self.slots, body)
+            if k == 0 then self.checksum() else self.finish_helper(s)
+
+        val attr = if k == 0 then "" else if self.chance(if s.pure then 60 else 15) then " inline.never" else if self.chance(10) then " inline.always" else ""
+
+        Func(s.name, params, s.results, self.slots, body, attr)
     end func
 
     // A slot, filled at once (clean) or left as it is (dirty, every byte poison).
     private slot(*self, j: u64)
         val name = s"s${j}"
-        val size = 16u32 << u32(self.below(3))
+        val size = if self.chance(20) then 128u32 << u32(self.below(2)) else 16u32 << u32(self.below(3))
         // Half at each of 8 and 16, and one in eight past what a stack keeps.
         val al = if self.chance(12) then 32u32 << u32(self.below(2)) elif self.chance(50) then 8 else 16
         val filled = self.chance(90)
@@ -403,7 +486,7 @@ struct Gen
 
     // A helper's end: `ret` of values of its result types, or a `tail call` of a later function with
     // the same results.
-    private finish_helper(*self, s: Sig)
+    finish_helper(*self, s: Sig)
         var later: Buf[usize] = buf()
 
         for j in (self.fi + 1)..<self.sigs.len()
@@ -413,6 +496,7 @@ struct Gen
             val j = later[usize(self.below(u64(later.len())))]
             self.call_args(self.sigs[j], true) match
                 Some(xs) ->
+                    self.called[j] += self.times
                     self.emit(op(buf(), s"tail call @${self.sigs[j].name}({*})", buf(), xs))
                     return
                 None -> ()
@@ -445,6 +529,7 @@ struct Gen
                     val x = self.def(t, o.dirty, s"load {T0}, @${o.global}, align ${o.align}", one_ty(t), buf())
 
                     h = self.mix(h, self.clean(x, o.dirty), int_bits(t))
+                None if o.size > 64 -> h = self.mix_array(h, o)
                 None ->
                     for k in 0..<(o.size / 8)
                         val p = self.def2(TPtr, false, "ptr.add {0}, {1}", ASym(o.global), int_const(64, u128(8 * k)))
@@ -454,6 +539,33 @@ struct Gen
 
         self.emit(op(buf(), "ret {0}", buf(), one(h)))
     end checksum
+
+    // Checksum `h` with every eight bytes of array `o` mixed in, in a loop.
+    private mix_array(*self, h: Arg, o: Obj) -> Arg
+        val w = TInt(64)
+        val (k, acc) = (self.fresh(w), self.fresh(w))
+        val label = self.label("h")
+        val r = Region(two_vals(k, acc), buf())
+        val saved = self.enter(r)
+        val p = self.def2(TPtr, false, "ptr.add {0}, {1}", ASym(o.global), AVal(k))
+        val x = self.def(w, o.dirty, "load {T0}, {0}, align 8", one_ty(w), one(p))
+        val next_h = self.mix(AVal(acc), self.clean(x, o.dirty), 64)
+        val next_k = self.def2(w, false, "add.wrap {0}, {1}", AVal(k), int_const(64, 8))
+        val done = self.def2(TInt(1), false, "cmp.eq {0}, {1}", next_k, int_const(64, u128(o.size)))
+        val arm = Region(buf(), buf())
+        val saved_arm = self.enter(arm)
+
+        self.emit(op(buf(), s"break '${label} {*}", buf(), one(next_h)))
+        self.leave(saved_arm)
+        self.emit(Inst(KIf, buf(), self.weights(2), buf(), one(done), buf(), one_region(arm), ""))
+        self.emit(op(buf(), s"continue '${label} {*}", buf(), two(next_k, next_h)))
+        self.leave(saved)
+
+        val out = self.fresh(w)
+
+        self.emit(Inst(KLoop, one_val(out), "", buf(), two(int_const(64, 0), h), buf(), one_region(r), label))
+        AVal(out)
+    end mix_array
 
     // Checksum `h` with `x` of `n` bits mixed in.
     private mix(*self, h: Arg, x: Arg, n: u32) -> Arg
@@ -478,22 +590,48 @@ struct Gen
 
     // The families a statement may come from here.
     private allowed(self, f: string) -> bool
+        if self.sigs[self.fi].pure then return pure_family(f) && !(f == "if" && self.depth >= self.cfg.depth)
+
         if self.cfg.only != "" && self.cfg.only != f
             // A region family's own body still needs something to hold, an escape a region to leave,
             // and an `alloca` something to reach it.
             val o = self.cfg.only
-            val regions = o == "if" || o == "loop" || o == "walk" || o == "block" || o == "diamond" || o == "switch" || o == "labels" || o == "cfgloop" || o == "escape" || o == "dead"
+            val regions = o == "if" || o == "loop" || o == "walk" || o == "block" || o == "diamond" || o == "switch" || o == "labels" || o == "cfgloop" || o == "escape" || o == "dead" || o == "strip" || o == "nest" || o == "recur"
             val helps = (regions && f == "arith") || (o == "escape" && (f == "loop" || f == "block")) || (o == "alloca" && (f == "load" || f == "store"))
 
             if !helps then return false
 
-        val nested = f == "if" || f == "loop" || f == "walk" || f == "block" || f == "diamond" || f == "switch" || f == "labels" || f == "cfgloop" || f == "dead" || f == "escape"
+        val nested = f == "if" || f == "loop" || f == "walk" || f == "block" || f == "diamond" || f == "switch" || f == "labels" || f == "cfgloop" || f == "dead" || f == "escape" || f == "strip" || f == "nest" || f == "table"
 
         if nested && (self.depth >= self.cfg.depth || self.left < 2) then return false
+
+        // How often a statement may be run that runs others over again.
+        val often: u64 = f match
+            "loop" | "walk" | "cfgloop" | "call" | "indirect" -> 400
+            "strip" | "recur" | "table" -> 40
+            "nest" -> 12
+            _ -> 1000000
+
+        if self.times > often then return false
 
         if f == "labels" then return !self.labelled
 
         if f == "call" || f == "indirect" then return self.fi + 1 < self.sigs.len()
+
+        if f == "recur"
+            for k in (self.fi + 1)..<self.sigs.len()
+                if self.sigs[k].deep > 0 then return true
+
+            return false
+
+        if f == "table"
+            for k in (self.fi + 1)..<self.sigs.len()
+                if self.sigs[k].pure then return true
+
+            return false
+
+        // Asked for nothing else, a loop over memory needs some.
+        if f == "strip" || f == "nest" then return !arrays_of(self.live_objs()).is_empty()
 
         if f == "escape" then return !self.exits.is_empty()
 
@@ -507,7 +645,9 @@ struct Gen
         var fams: Buf[string] = buf()
 
         for f in FAMILIES
-            if self.allowed(f) then fams.push(f)
+            if self.allowed(f)
+                for _ in 0..<share_of(f)
+                    fams.push(f)
 
         if fams.is_empty() then return
 
@@ -545,13 +685,26 @@ struct Gen
             "labels" -> self.label_jump()
             "cfgloop" -> self.cfg_loop()
             "escape" -> self.escape()
+            "strip" -> strip_stmt(self, None)
+            "nest" -> nest_stmt(self)
+            "recur" -> self.call_one_that_recurs()
+            "lanes" -> lanes_stmt(self)
+            "wrap" -> self.wrapping()
+            "table" -> table_stmt(self)
             _ -> ()
     end stmt
 
     // -- integer operations ------------------------------------------------------------------------
 
+    // An operation that has an answer whatever it is given.
+    private wrapping(*self)
+        val t = TInt(self.width())
+        val (a, ma) = self.pick(t)
+        val (b, mb) = self.pick(t)
+        val _ = self.def2(t, ma || mb, ["add.wrap", "sub.wrap", "mul.wrap", "and", "or", "xor"][usize(self.below(6))] + " {0}, {1}", a, b)
+
     // `a` and `mask`, a value that may not be poison.
-    private masked(*self, a: Arg, n: u32, mask: u128) -> Arg = self.def2(TInt(n), false, "and {0}, {1}", a, int_const(n, mask))
+    masked(*self, a: Arg, n: u32, mask: u128) -> Arg = self.def2(TInt(n), false, "and {0}, {1}", a, int_const(n, mask))
 
     // `add`, `sub` or `mul` in a mode; with `flag`, in a `flag` mode, giving the value and its flag.
     private arith(*self, flag: bool)
@@ -782,7 +935,7 @@ struct Gen
         os[usize(self.below(u64(os.len())))]
 
     // The objects that may be reached here: an `alloca`'s only while its address is in scope.
-    private live_objs(self) -> Buf[Obj]
+    live_objs(self) -> Buf[Obj]
         var out: Buf[Obj] = buf()
 
         for o in self.objs
@@ -798,7 +951,7 @@ struct Gen
         out
 
     // A pointer to the start of `o`.
-    private base(*self, o: Obj) -> Arg
+    base(*self, o: Obj) -> Arg
         if o.global != "" then return ASym(o.global)
 
         o.param match
@@ -914,7 +1067,7 @@ struct Gen
 
         if o.scalar.is_some() then return
 
-        if o.slot != "" && o.size >= 8 && self.chance(50)
+        if o.slot != "" && !self.held.contains(o.slot) && o.size >= 8 && self.chance(50)
             self.emit(op(buf(), s"slot.end $$${o.slot}", buf(), buf()))
             self.emit(op(buf(), s"fill {0}, {1}, {2}, align ${o.align}", buf(),
                 three(self.base(o), int_const(8, u128(self.below(256))), int_const(64, u128(o.size)))))
@@ -1105,14 +1258,23 @@ struct Gen
 
     // The bits of float `x` of type `t`, every NaN given the one quiet NaN with no sign: a NaN's sign and
     // payload are unspecified (D1), so only that much of a float is observable.
-    private canonical(*self, x: Arg, t: Ty) -> Arg
-        val bits = if t == TF64 then 64u32 else 32
-        val nan: u128 = if t == TF64 then 0x7ff8000000000000 else 0x7fc00000
-        val un = self.def2(TInt(1), false, "fcmp.uno {0}, {1}", x, x)
-        val raw = self.def(TInt(bits), false, "bitcast {T0}, {0}", one_ty(TInt(bits)), one(x))
+    canonical(*self, x: Arg, t: Ty) -> Arg
+        val bits = ty_bits(lane_ty(t))
+        val one_nan: u128 = if bits == 64 then 0x7ff8000000000000 else 0x7fc00000
+        var nan: u128 = 0
+
+        for k in 0..<(128 / bits)
+            nan = nan | (one_nan << u128(k * bits))
+
+        // Of vectors, the same lane by lane.
+        val (it, bt) = t match
+            TVec(n, _, _) -> (TVec(n, bits, false), TVec(n, 1, false))
+            _ -> (TInt(bits), TInt(1))
+        val un = self.def2(bt, false, "fcmp.uno {0}, {1}", x, x)
+        val raw = self.def(it, false, "bitcast {T0}, {0}", one_ty(it), one(x))
 
         self.scope.pop()
-        self.def(TInt(bits), false, "select {0}, {1}, {2}", buf(), three(un, int_const(bits, nan), raw))
+        self.def(it, false, "select {0}, {1}, {2}", buf(), three(un, AConst(it, nan & low_mask(ty_bits(it))), raw))
 
     // -- code never reached ------------------------------------------------------------------------
 
@@ -1132,35 +1294,58 @@ struct Gen
 
         self.emit(op(buf(), if self.chance(50) then "trap" else "unreachable", buf(), buf()))
         self.leave(saved)
-        self.emit(Inst(KIf, buf(), "", buf(), one(c), buf(), one_region(r), ""))
+        self.emit(Inst(KIf, buf(), self.weights(2), buf(), one(c), buf(), one_region(r), ""))
 
     // -- calls -------------------------------------------------------------------------------------
 
-    // Arguments for a call of `s`: values that may not be poison, and for a pointer parameter the base
-    // of a clean object of at least 16 bytes at an alignment of at least 8, or `None` when there is none.
+    // Arguments for a call of `s`: values that may not be poison, for a pointer parameter one into a clean object with
+    // the room and the alignment it wants, or `None` when there is none, and for the number a function that calls
+    // itself counts down, one it may be given.
     // A `tail call` (`tail`) frees the caller's frame first, so it is passed no slot and no `alloca`.
-    private call_args(*self, s: Sig, tail: bool) -> Option[Buf[Arg]]
+    call_args(*self, s: Sig, tail: bool) -> Option[Buf[Arg]]
         var xs: Buf[Arg] = buf()
 
-        for t in s.params
-            if t == TPtr
+        for k in 0..<s.params.len()
+            val t = s.params[k]
+
+            if k < s.rooms.len()
+                val (room, align) = s.rooms[k]
                 var fit: Buf[Obj] = buf()
 
                 for o in self.live_objs()
-                    if !o.dirty && o.scalar.is_none() && o.size >= 16 && o.align >= 8 && !(tail && (o.slot != "" || o.local)) then fit.push(o)
+                    if !o.dirty && o.scalar.is_none() && o.size >= room && o.align >= align && !(tail && (o.slot != "" || o.local)) then fit.push(o)
 
                 if fit.is_empty() then return None
 
-                xs.push(self.base(fit[usize(self.below(u64(fit.len())))]))
+                val o = fit[usize(self.below(u64(fit.len())))]
+                val b = self.base(o)
+                val spare = (o.size - room) / align
+
+                // Near the start as often as anywhere, so that two parameters of one call are often a little apart.
+                val at = if self.chance(50) then 0 else align * u32(self.below(u64(min_u32(spare, if self.chance(50) then 16 else spare) + 1)))
+
+                xs.push(if at == 0 then b else self.def2(TPtr, false, "ptr.add {0}, {1}", b, int_const(64, u128(at))))
+            else if s.deep > 0 && k + 1 == s.params.len()
+                xs.push(self.masked(self.pick_clean(t), int_bits(t), u128(s.deep)))
             else
                 xs.push(self.pick_clean(t))
 
         Some(xs)
 
+    // A call of a later function that calls itself.
+    private call_one_that_recurs(*self)
+        var some: Buf[usize] = buf()
+
+        for k in (self.fi + 1)..<self.sigs.len()
+            if self.sigs[k].deep > 0 then some.push(k)
+
+        self.call_of(some[usize(self.below(u64(some.len())))], false)
+
     // A call of a later function: direct, or through its address (`call.indirect`), the address
     // chosen by a `select` between two functions of one signature.
-    private call(*self, indirect: bool)
-        val j = self.fi + 1 + usize(self.below(u64(self.sigs.len() - self.fi - 1)))
+    private call(*self, indirect: bool) = self.call_of(self.fi + 1 + usize(self.below(u64(self.sigs.len() - self.fi - 1))), indirect)
+
+    private call_of(*self, j: usize, indirect: bool)
         val s = self.sigs[j]
         val args = self.call_args(s, false) match
             Some(a) -> a
@@ -1171,18 +1356,22 @@ struct Gen
         for t in s.results
             rs.push(self.fresh(t))
 
+        self.called[j] += self.times
+
         if !indirect
             self.emit(op(rs, s"call @${s.name}({*})", buf(), args))
         else
             var twins: Buf[usize] = buf()
 
             for k in (self.fi + 1)..<self.sigs.len()
-                if k != j && self.sigs[k].params.view() == s.params.view() && self.sigs[k].results.view() == s.results.view() then twins.push(k)
+                if k != j && self.sigs[k].same(s) then twins.push(k)
 
             val callee = if !twins.is_empty() && self.chance(60)
                 val c = self.cond()
+                val twin = twins[usize(self.below(u64(twins.len())))]
 
-                self.def(TPtr, false, "select {0}, {1}, {2}", buf(), three(c, ASym(s.name), ASym(self.sigs[twins[usize(self.below(u64(twins.len())))]].name)))
+                self.called[twin] += self.times
+                self.def(TPtr, false, "select {0}, {1}, {2}", buf(), three(c, ASym(s.name), ASym(self.sigs[twin].name)))
             else
                 ASym(s.name)
 
@@ -1197,12 +1386,12 @@ struct Gen
 
         for r in rs
             self.scope.push(Avail(r, false))
-    end call
+    end call_of
 
     // -- regions -----------------------------------------------------------------------------------
 
     // A new region's entry block made current; the old block and region's blocks, to come back to.
-    private enter(*self, r: Region) -> (Buf[Inst], Buf[Block], usize)
+    enter(*self, r: Region) -> (Buf[Inst], Buf[Block], usize)
         val saved = (self.cur, self.blocks, self.scope.len())
 
         self.blocks = r.blocks
@@ -1211,7 +1400,7 @@ struct Gen
         self.depth += 1
         saved
 
-    private leave(*self, saved: (Buf[Inst], Buf[Block], usize))
+    leave(*self, saved: (Buf[Inst], Buf[Block], usize))
         val (c, b, n) = saved
 
         self.cur = c
@@ -1220,7 +1409,15 @@ struct Gen
         self.depth -= 1
 
     // A few statements, as an arm or a body holds.
-    private some(*self) = self.stmts(1 + u32(self.below(4)))
+    some(*self) = self.stmts(1 + u32(self.below(4)))
+
+    // The same in a loop of at most `trips`.
+    some_over(*self, trips: u64)
+        val before = self.times
+
+        self.times = before * trips
+        self.some()
+        self.times = before
 
     // Values of types `ts` that may be poison where `mp` says, ORed into `mp`.
     private values_for(*self, ts: []const Ty, mp: Buf[bool]) -> Buf[Arg]
@@ -1239,11 +1436,27 @@ struct Gen
         var ts: Buf[Ty] = buf()
 
         for _ in 0..<self.below(3)
-            ts.push(TInt(self.width()))
+            ts.push(if self.chance(6) then vec_type(self) else TInt(self.width()))
 
         ts
 
-    private label(*self, p: string) -> string
+    // The weights of an operation that goes `ways` ways, as its form ends in them, or nothing two times in three:
+    // alike, lopsided, and at the ends of what one may be, whichever way the program goes.
+    weights(*self, ways: usize) -> string
+        if ways < 2 || self.chance(65) then return ""
+
+        var ws: Buf[string] = buf()
+        val sure = usize(self.below(u64(ways)))
+
+        for k in 0..<ways
+            val w = WEIGHTS[usize(self.below(u64(WEIGHTS.len)))]
+
+            // One of them is not 0.
+            ws.push(s"${if k == sure && w == 0 then 1 else w}")
+
+        s" weights(${ws.join(", ")})"
+
+    label(*self, p: string) -> string
         val l = s"${p}${self.next_label}"
 
         self.next_label += 1
@@ -1279,13 +1492,13 @@ struct Gen
         self.finish_region(KIf, ts, mp, one(c), arms, "")
 
     // A structured operation's results put in scope, and the operation emitted.
-    private finish_region(*self, k: Kind, ts: Buf[Ty], mp: Buf[bool], args: Buf[Arg], rs: Buf[Region], label: string)
+    finish_region(*self, k: Kind, ts: Buf[Ty], mp: Buf[bool], args: Buf[Arg], rs: Buf[Region], label: string)
         var vs: Buf[Val] = buf()
 
         for t in ts
             vs.push(self.fresh(t))
 
-        self.emit(Inst(k, vs, "", buf(), args, buf(), rs, label))
+        self.emit(Inst(k, vs, if k == KIf then self.weights(2) else "", buf(), args, buf(), rs, label))
 
         for j in 0..<vs.len()
             self.scope.push(Avail(vs[j], mp[j]))
@@ -1320,7 +1533,7 @@ struct Gen
         self.some()
         self.leave_by_exit()
         self.leave(saved)
-        self.emit(Inst(KIf, buf(), "", buf(), one(c), buf(), one_region(r), ""))
+        self.emit(Inst(KIf, buf(), self.weights(2), buf(), one(c), buf(), one_region(r), ""))
 
     // A loop with a counter from 0 to a bound of at most 7, and up to two more parameters; its results
     // are taken from those parameters when the counter reaches the bound.
@@ -1389,9 +1602,9 @@ struct Gen
 
         self.emit(op(buf(), s"break '${label} {*}", buf(), outs))
         self.leave(saved_arm)
-        self.emit(Inst(KIf, buf(), "", buf(), one(done), buf(), one_region(arm), ""))
+        self.emit(Inst(KIf, buf(), self.weights(2), buf(), one(done), buf(), one_region(arm), ""))
         self.exits.push(Exit(label, true, ts, mp, Some(i), rest, pmp))
-        self.some()
+        self.some_over(7)
 
         val next = self.def2(ct, false, "add.wrap {0}, {1}", AVal(i), int_const(int_bits(ct), 1))
         var vs: Buf[Arg] = buf()
@@ -1419,7 +1632,7 @@ struct Gen
     end loop_stmt
 
     // `form`, which names one type, of `a`: a value of type `t`.
-    private converted(*self, form: string, t: Ty, a: Arg) -> Arg = self.def(t, false, form + " {T0}, {0}", one_ty(t), one(a))
+    converted(*self, form: string, t: Ty, a: Arg) -> Arg = self.def(t, false, form + " {T0}, {0}", one_ty(t), one(a))
 
     // What a `walk`'s counter of type `t` starts as: from -3 to 3 counting `up`, and from 1 to 4
     // counting down. A constant, a sum or difference, or an operation of one operand — an extension or a
@@ -1522,7 +1735,7 @@ struct Gen
         if bottom
             // A `continue` would go round without the test.
             self.exits.push(Exit(label, false, ts, mp, None, buf(), buf()))
-            self.some()
+            self.some_over(11)
             next = Some(self.def2(ct, false, form, AVal(i), int_const(n, by)))
 
         val on = if on_next then next.unwrap() else AVal(i)
@@ -1538,11 +1751,11 @@ struct Gen
 
         self.emit(op(buf(), s"break '${label} {*}", buf(), outs))
         self.leave(saved_arm)
-        self.emit(Inst(KIf, buf(), "", buf(), one(done), buf(), one_region(arm), ""))
+        self.emit(Inst(KIf, buf(), self.weights(2), buf(), one(done), buf(), one_region(arm), ""))
 
         if !bottom
             self.exits.push(Exit(label, true, ts, mp, Some(i), rest, pmp, form, by))
-            self.some()
+            self.some_over(11)
             next = Some(self.def2(ct, false, form, AVal(i), int_const(n, by)))
 
         val (a1, m1) = self.pick(at)
@@ -1607,7 +1820,7 @@ struct Gen
 
         ts.push(Target(bt, buf()))
         ts.push(Target(bf, buf()))
-        self.emit(Inst(KOp, buf(), "br.if {0}, {B0}, {B1}", buf(), one(c), ts, buf(), ""))
+        self.emit(Inst(KOp, buf(), "br.if {0}, {B0}, {B1}" + self.weights(2), buf(), one(c), ts, buf(), ""))
 
         val mark = self.scope.len()
         val m1 = self.arm_to(bt, bj, t, mark)
@@ -1643,7 +1856,7 @@ struct Gen
             form = form + s"${cases[k]}: {B${k + 1}}"
             ts.push(Target(self.block_id(), buf()))
 
-        self.emit(Inst(KOp, buf(), form + "]", buf(), one(sel), ts, buf(), ""))
+        self.emit(Inst(KOp, buf(), form + "]" + self.weights(ts.len()), buf(), one(sel), ts, buf(), ""))
 
         val mark = self.scope.len()
         var m = false
@@ -1683,7 +1896,7 @@ struct Gen
             for k in 2..<n
                 p = self.def2(TPtr, false, s"select {0}, label(@${f}, ${k}), {1}", self.cond(), p)
 
-            self.emit(Inst(KOp, buf(), form + "]", buf(), one(p), ts, buf(), ""))
+            self.emit(Inst(KOp, buf(), form + "]" + self.weights(ts.len()), buf(), one(p), ts, buf(), ""))
 
         val mark = self.scope.len()
         var m = false
@@ -1720,13 +1933,13 @@ struct Gen
 
         ts.push(Target(bx, buf()))
         ts.push(Target(bb, buf()))
-        self.emit(Inst(KOp, buf(), "br.if {0}, {B0}, {B1}", buf(), one(done), ts, buf(), ""))
+        self.emit(Inst(KOp, buf(), "br.if {0}, {B0}, {B1}" + self.weights(2), buf(), one(done), ts, buf(), ""))
 
         val mark = self.scope.len()
 
         self.start(bb, buf())
         self.depth += 1
-        self.some()
+        self.some_over(5)
         self.depth -= 1
 
         val next = self.def2(ct, false, "add.wrap {0}, {1}", AVal(i), int_const(int_bits(ct), 1))
@@ -1833,6 +2046,12 @@ one_ty(t: Ty) -> Buf[Ty]
     var b: Buf[Ty] = buf()
 
     b.push(t)
+    b
+
+two_tys(t: Ty, u: Ty) -> Buf[Ty]
+    val b = one_ty(t)
+
+    b.push(u)
     b
 
 one_val(v: Val) -> Buf[Val]

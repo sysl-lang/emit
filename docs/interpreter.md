@@ -518,17 +518,24 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
     and `continue`;
   - diamonds, switches, jumps to labels (one a function, D2455) and loops of plain blocks;
   - floats observed through their bits with NaN made one (D1015);
-  - `trap` and `unreachable` in arms never taken.
+  - `trap` and `unreachable` in arms never taken;
+  - what `-O2` acts on: counted loops over arrays, alone and nested (`gen_strips.sysl`, D2746);
+    functions that call themselves, and loops that call a function which only computes
+    (`gen_calls.sysl`, D2747); vectors, and weights on every operation that chooses
+    (`gen_lanes.sysl`, D2748).
 
   `Config.only` restricts a program to one family. `Config.limits` leaves out what the AArch64 back
   end refuses today (D1013).
 - **The oracle** (`oracle.sysl`, D1017–D1020, D1438) takes as its reference this interpreter's set
   of outcomes of `@fuzz() -> i64`, its choices enumerated. It holds to that set the runs below, at
-  `-O0` and `-O1`:
+  `-O0`, `-O1` and `-O2`:
   - this interpreter at every IR stage, enumerated and compared by inclusion, then one run under
     each of two random `freeze` seeds;
-  - the MIR interpreter on the selected, allocated and final MIR;
+  - the MIR interpreter on the selected, hoisted (above `-O0`), allocated and final MIR;
   - the program linked by EMIT's own linker and run natively.
+
+  `-O2` starts with the module phase, as the driver's does, so calls are inlined there; `--whole`
+  starts `-O1` with it too (D2745).
 
   A program whose reference made no choice *agrees* when nothing disagrees; one whose reference made
   a choice is *proved* when every set is complete and included, and is an undecided *choice* otherwise
@@ -537,10 +544,15 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
   holds. That key is the verdict, the first run that disagreed, and a refusal's or a crash's text. It
   writes the reduced IR text.
 - **Campaigns** run as marshal jobs of kind `fuzz` (D1023):
-  - `emit-fuzz campaign --seed S --count N [--native] [--unlimited]` runs a campaign.
+  - `emit-fuzz campaign --seed S --count N [--native] [--unlimited] [--whole] [--log FILE]` runs a
+    campaign, a few seeds a child process. With a log, one that was stopped goes on where it was.
+    `--choices N` gives a program's choices N runs at each stage in place of 256: a program of more
+    is an undecided choice either way, and a campaign spends most of its time on those.
   - `emit-fuzz reduce --seed S` shrinks a program.
   - `emit-fuzz judge FILE` judges a program.
-  - `emit-fuzz mir FILE` prints a program's selected MIR.
+  - `emit-fuzz mir FILE [--level L]` prints a program's selected MIR.
+  - `emit-fuzz reach --seed S --count N [--level L]` prints how often each pass rewrites, per
+    thousand programs (D2749).
 
   The suite keeps seeds 0–499, and each reduced case as its own test (D1024).
 

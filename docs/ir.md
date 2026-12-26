@@ -296,6 +296,11 @@ may read, because a source language's promise to read state only takes the round
 keeps its order with `fenv.set.round`, `fenv.set.flags` and a call that has `fpenv`. A function without `reads`
 and `fpenv` gives the same whatever the environment.
 
+**Decided (Claude, 2026-12-25, D2750):** a function without `fpenv` leaves the rounding mode and what `observe`
+operations say as it found them, and may raise flags all the same, since an `ignore` operation may: on a machine every
+such operation does, and `frem` is a call of `fmod`. So what is in the flags after such a call is as unspecified as after
+such an operation.
+
 **Decided (Claude, 2026-12-25, D2629):** a call may be deleted when no result of it is used and its effects are at
 most `reads`. `traps` or `control` keeps it, since it may be where the program ends, and so does `exposes`, since
 a later `ptr.from_exposed` may need what it exposed.

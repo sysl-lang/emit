@@ -20109,3 +20109,61 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2745. The fuzzer's `-O2` is the driver's: the module phase, then the whole pipeline
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/oracle.sysl` (`whole_phase`, `run_level`) · Decided (Claude, 2026-12-25, D2745)*
+
+**Question:** the oracle compiled function by function and stopped at the frame. Inlining, the summaries and the direct calls
+of the module phase, and the hoisting and block order of the back end, were run by the driver alone. What is `-O2` here?
+**Choice:** what a user gets. `-O2` starts with the validated module phase, whose IR is a stage of its own, and each level
+runs the pipeline to its end, with the hoisted MIR a stage. `@fuzz` is marked `used`, since every interpreter starts there.
+`-O1` keeps to functions, and `--whole` gives it the phase too.
+**Alternatives:** *the phase at both levels always* — a pass is then never seen on a function that was not inlined.
+*A separate run with the phase* — twice the time for one more stage.
+
+## D2746. The fuzzer's loops over arrays are run before they are written
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/gen_strips.sysl` · Decided (Claude, 2026-12-25, D2746)*
+
+**Question:** the vectoriser asks for counters near the ends of their type, steps other than one, limits it cannot read, and
+places that may overlap. How are such loops written with no undefined behaviour and no loop that never ends?
+**Choice:** a counter is drawn freely and run by the generator (`Count.trips`). One that overflows in a mode that makes that
+poison, or makes more than 48 trips, is drawn again. The places of each access are then chosen from the trips' own numbers,
+so each lies in its object, at any small distance from the one before.
+**Alternatives:** *mask each index*, as other accesses do — the vectoriser reads no stride through a mask. *Only counts from
+zero up* — leaves out the cases the pass gets wrong.
+
+## D2747. Functions that call themselves count down a number they are given
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/gen_calls.sysl` · Decided (Claude, 2026-12-25, D2747)*
+
+**Question:** how does the fuzzer write recursion that ends?
+**Choice:** such a function takes a depth, returns where it is zero and passes on less; its callers pass a small constant. Its
+calls are the last thing done, or joined by an operation to what is returned, or two in one body. A budget over nested loops
+and calls bounds how often a call runs.
+**Alternatives:** *the step limit alone* — programs that reach it are not compared.
+
+## D2748. Vectors are a type every family may meet, and weights are text on the operation
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/gen_lanes.sysl`, `prog.sysl` (`TVec`) · Decided (Claude, 2026-12-25, D2748)*
+
+**Question:** are vector values a family apart?
+**Choice:** one family makes their operations, and the values then cross calls, arms and loops as any other, observed through
+their bits with each NaN lane made one. Weights are any numbers, 0 and the largest among them: they are advice, so none may
+change what a program does. The reducer takes them away as a step.
+**Alternatives:** *vectors only inside their family* — never carried by a loop, spilled or passed.
+
+## D2749. What the fuzzer reaches is counted by the passes
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/reach.sysl` · Decided (Claude, 2026-12-25, D2749)*
+
+**Question:** how is it known that a generator reaches a pass?
+**Choice:** `emit-fuzz reach` compiles seeds and prints each pass's own count of rewrites per thousand programs, and in how
+many programs. A test holds each above zero.
+**Alternatives:** *line coverage* — says a pass ran, not that it rewrote.
+
+## D2750. The flags a C library routine raises break no promise of its callers
+*2026-12-25 · `ir.md` § Effects · `interp/…/promise.sysl` (`raised`) · bug fix (found by the fuzzer) · Decided (Claude, 2026-12-25, D2750)*
+
+**Question:** `frem.ignore` is legalised into a call of `fmod`, whose host routine raises `invalid` for an infinity. A caller
+without `fpenv` was then said to have changed the environment. Which side is wrong?
+**Choice:** the interpreter. The operation it stands for observes no flag, so flags a known routine raises join the state each
+call in progress is held to, unless its function has `fpenv`.
+**Alternatives:** *give the callers `fpenv`* — every function with an `frem` would lose its summary for flags nobody reads.
+*Clear the flags after the routine* — one that does read them would then see too few.
