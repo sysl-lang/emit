@@ -20165,3 +20165,9 @@ fixed type has no value past 64 bits: clang cuts the value off with a warning, a
 are flags may still share a word: `-cO2` compiles, as it did.
 **Alternatives:** *No bundling, as clang* — `-cO2` was decided to work, and a program's build may have it; what was wrong was the name alone.
 **Where cmit differs from clang:** `-cS` and `-Sx` are read as two options, and refused for what those ask.
+
+## D2741. A name whose type could not be inferred is declared all the same
+*2026-12-25 · `cmit/check.sysl` (`declare_refused`) · Decided (Claude, 2026-12-25, D2741)*
+
+**Question:** after `__auto_type x = { 1 };` is refused, `return x;` was refused too: `'x' is not declared`. Is it?
+**Choice:** it is declared, with no type, so that its uses say nothing: one mistake, one error, as clang has it.
