@@ -420,6 +420,10 @@ saturation flags — are left as they were. `mrs` and `msr` have the `fpenv` eff
 defers a pure operation that rounds to its user only where nothing between them touches the
 environment. The MIR interpreter holds `FPCR` and `FPSR`, rounds by `FPCR.RMode` and raises into `FPSR`.
 
+A pure operation read once, in its own block, waits for its reader, which may fold it. At most 256 wait for one another,
+each for the next; one that would wait deeper is selected where it stands, so the stack selection takes has a bound
+whatever the length of a block. **Decided (Claude, 2026-12-25, D2672).**
+
 `contract` does not yet fuse a multiply and an add, the rounding operations (`frint*`) have no IR
 operation yet, and `fcmp` against zero does not use the immediate form. `f16`, `bf16` and `f128` are
 refused by legalisation (D361).

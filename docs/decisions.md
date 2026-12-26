@@ -20099,3 +20099,13 @@ neighbours, not what the program said. *Believe every rare way* — `while (like
 included. *Cold by runs against the entry's* — a block's coldness would then change with the loops around it.
 **What follows:** a cold block may be in a loop, so what counts the blocks of a loop for its order and its alignment (D2618, D2620) counts those that are not cold.
 **Revisit when:** weights are counts from a run: a loop's trips are then known.
+
+## D2672. At most 256 operations wait for one another in selection
+*2026-12-25 · `a64/select.sysl` (`wait_depth`, `WAIT_MOST`) · `aarch64.md` § Floating point · Decided (Claude, 2026-12-25, D2672)*
+
+**Question:** a pure operation of one reader is selected when its reader asks for it, from inside the reader's selection.
+A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overflowed the compiler's stack. What bounds it?
+**Choice:** an operation that would wait 257 deep is selected where it stands, and its readers find it in a register. Only
+a fold across that one link is lost.
+**Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
+every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
