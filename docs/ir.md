@@ -1053,7 +1053,7 @@ there is no catching call, no landing block and no personality.
   other value, so every pass already understands it.
 - **A language with exceptions is still compiled**: its front end turns `throw` and `catch` into such results and branches.
 - **An exception of other code** (a C++ library's) does not pass through EMIT's functions, and is not caught in them.
-- **Tables for walking the stack** are for debuggers and crash reports, not for control flow (`aarch64.md § Object files`). They
+- **Tables for walking the stack** are for debuggers and crash reports, not for control flow (`aarch64.md § Mach-O`). They
   are not written yet.
 
 **Decided:** structured regions in the IR from the start. **Decided (Claude, 2026-12-10, D19):** the
