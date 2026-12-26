@@ -20188,8 +20188,8 @@ register would still be taken beside the wide value's. *Merge equal registers af
 
 **Question:** `mul` and `fmul` read a lane where it is (D2646), but only for a splat read once; one read twice was made.
 A splat of a lane also went through a general register or a scalar: `umov` and `dup`.
-**Choice:** a splat of a lane, or of a float, waits for as many readers as it has when each is such a product, in whatever
-blocks they are. `dup v.4s, v.s[k]` and its three other widths are a form, and a splat of a lane is that one instruction, also
+**Choice:** a splat of a lane waits for as many readers as it has when each is such a product, in whatever blocks they are, and one
+of a float is the float's own register, which they read lane 0 of. `dup v.4s, v.s[k]` and its three other widths are a form, and a splat of a lane is that one instruction, also
 where legalisation has written a narrow lane as a truncation of its extension: the bits kept are the lane's either way.
 **When it is right:** the lane's register is written once and stands before the splat, so before every reader. The
 product by an element is the product by the splat, lane for lane, with the same rounding and flags.
@@ -20243,3 +20243,15 @@ sixteen* — worth having for this and other by-element forms, but a change to t
 **Choice:** a form of its own, chosen after the plain shifts: a byte shifted by 8 or 16 with ones below, or the complement of that.
 **Neighbours left:** lanes of 16 bits, for which the instruction set has no such form.
 **Alternatives:** *a kind of shift on the form there was* — its shift of 0 and 24 would each be a hole only one kind has.
+
+## D2735. The `not` of a comparison that is wanted as a value is the opposite `cset`
+*2026-12-26 · `a64/rules.sysl` (`s_not`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-26, D2735)*
+
+**Question:** `t < 1u` of a condition `t` folds to `not t` (D2727), which is no instruction to a branch or a `select` (D2598). As a
+value it was `cset` and `eor 1`.
+**Choice:** where the comparison waits for the `not` alone, `cset` under the opposite condition. Every condition of the flags has
+one, those of floats too: the opposite of `olt` holds where an operand is a NaN, as the `not` does.
+**Neighbours left:** a comparison something else reads as a value, which is in a register and is turned round there. A chain of
+comparisons under a `not`, which keeps its `eor`.
+**Alternatives:** *ten rules in the optimiser, `not (cmp.lt x, y)` as `cmp.ge x, y`* — floats would need the unordered predicates, and
+every pass that knows a loop's test by its shape would meet both.

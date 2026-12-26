@@ -312,7 +312,7 @@ The selection rules cover, among others:
 ### Conditions
 
 A condition is made where it is read, in the flags. A `not` of one is the opposite condition and no
-instruction. Comparisons joined by `and` and `or`, or by the `select`s `&&` and `||` become, are a chain: a
+instruction, also where it is wanted as a value: `cset` under the opposite (D2735). Comparisons joined by `and` and `or`, or by the `select`s `&&` and `||` become, are a chain: a
 `cmp`, then for each further one a `ccmp`, which compares where the chain so far leaves the outcome open and
 elsewhere sets the flags to a value that decides it. A constant from −31 to 31 is in the instruction (`ccmn`
 for a negative one). At most 8 conditions join. **Decided (Claude, 2026-12-25, D2598, D2599).**
