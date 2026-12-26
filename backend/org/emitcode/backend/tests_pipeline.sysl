@@ -1,0 +1,635 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
+import org.emitcode.ir.{Level, OpDesc, RkNone, EFF_CONTROL, EFF_READS, EFF_WRITES, Checker, InstId, BlockId, SlotId, Module, Func, SigId, NOWHERE,
+    LkInternal, VerifyError, verify_func, error_text, new_func, parse_module, OpRet, OpYield, ValueId}
+import org.emitcode.legal.{LegalTable, plain_rows}
+import org.emitcode.opt.{Costs, OptLevel, O0, O1, O2, Pick}
+
+// The stage pipeline over a target that is not AArch64 (D973): `ToyT`, a machine of four registers whose
+// level has six operations and whose legal table holds `i32` alone. It shares no code with any real
+// target, so what these tests run is the pipeline's own — the order of the stages, what each checker is
+// handed, where a refusal stops it — and what a target supplies through `Stages`.
+
+// -- the toy level ------------------------------------------------------------------------------------
+
+enum MiniOp derives Eq
+    // The value a function returns: no operands, one result.
+    TyConst
+    // One operand, one result.
+    TyCopy
+    // Stores its operand in a slot.
+    TySpill(@operand s: SlotId)
+    // Loads a slot: no operands, one result.
+    TyReload(@operand s: SlotId)
+    // Goes to its one target.
+    TyJump
+    // Ends the function.
+    TyRet
+
+struct ToyL
+end ToyL
+
+impl Level for ToyL
+    type Op = MiniOp
+    type Ty = u8
+    // How many results an operation gives, all of class 0.
+    type Rule = u32
+    type Env = &Module
+
+    desc(op: MiniOp) -> OpDesc[u32] = op match
+        TyConst -> OpDesc(0, false, false, false, RkNone, 0, 0, false, 0, 1)
+        TyCopy -> OpDesc(0, false, false, false, RkNone, 0, 0, false, 1, 1)
+        TySpill(_) -> OpDesc(EFF_WRITES, false, false, false, RkNone, 0, 0, false, 1, 0)
+        TyReload(_) -> OpDesc(EFF_READS, false, false, false, RkNone, 0, 0, false, 0, 1)
+        TyJump -> OpDesc(EFF_CONTROL, false, true, true, RkNone, 0, 0, false, -1, 0)
+        TyRet -> OpDesc(EFF_CONTROL, false, true, false, RkNone, 0, 0, false, 0, 0)
+
+    word(op: MiniOp) -> string = op match
+        TyConst -> "const"
+        TyCopy -> "copy"
+        TySpill(_) -> "spill"
+        TyReload(_) -> "reload"
+        TyJump -> "jump"
+        TyRet -> "ret"
+
+    ty_text(env: &Module, t: u8) -> string = s"c${t}"
+
+    refers(c: *Checker[ToyL], i: InstId) -> string = c.f.inst_at(i).op match
+        TySpill(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+        TyReload(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+        _ -> ""
+
+    check(c: *Checker[ToyL], b: BlockId, i: InstId)
+        val op = c.f.inst_at(i).op
+        var want: Buf[u8] = buf()
+
+        for k in 0..<ToyL.desc(op).results
+            want.push(0)
+
+        c.agree(i, "gives", "result", c.results_of(i).view(), want.view(), s"`${ToyL.word(op)}`", false)
+
+private type ToyFunc = Func[ToyL]
+
+// -- the toy target -----------------------------------------------------------------------------------
+
+struct ToyT
+end ToyT
+
+// Each operation's form as the description states it.
+private toy_form(op: MiniOp) -> Desc[u8] = op match
+    TyConst -> syntax_desc([def("d", u8(0))], "const")
+    TyCopy -> syntax_desc([def_any[u8]("d"), use_any[u8]("s")], "copy {s}")
+    TySpill(_) -> syntax_desc([use_any[u8]("v"), slot[u8]("s")], "spill {v}, {s}")
+    TyReload(_) -> syntax_desc([def_any[u8]("d"), slot[u8]("s")], "reload {s}")
+    TyJump -> syntax_desc([label[u8]("t", -1024, 1020, 4)], "jump {t}")
+    TyRet -> syntax_desc[u8]([], "ret")
+
+// The toy's register file and roles: bank 0, `t0`–`t3` the allocator's, `t3` kept by a call, `t28` the
+// frame pass's scratch, and every value of class 0, 32 bits; and bank 1, which no value of the toy level
+// lives in, where `p` is made of `l` (bits 0 to 7) and `h` (8 to 15), so a class of the halves (1) and
+// a class of the pair (2) share units. It has no frame pointer and no link register.
+toy_target_desc() -> TargetDesc[MiniOp, u8]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[u8]] = buf()
+
+    banks.push(bank_desc("t", [0, 1, 2, 3], [28, 29, 30, 31], [3])
+        .with_names([reg_named(0, "t0"), reg_named(1, "t1"), reg_named(2, "t2"), reg_named(3, "t3"), reg_named(28, "t28")]))
+    banks.push(bank_desc("p", [8, 9, 10], [], [])
+        .with_parts(10, [sub_reg("lo", 8, 0, 8), sub_reg("hi", 9, 8, 8)])
+        .with_names([reg_named(8, "l"), reg_named(9, "h"), reg_named(10, "p")]))
+    classes.push(class_desc(u8(0), "w", 0, [0, 1, 2, 3, 28], 32))
+    classes.push(class_desc(u8(1), "half", 1, [8, 9], 8))
+    classes.push(class_desc(u8(2), "pair", 1, [10], 16))
+
+    var t = TargetDesc("toy", banks, classes, describe_forms(op -> toy_form(op)))
+
+    t.roles.copies.push(copy_role(None, None, TyCopy))
+    t.roles.spills.push(slot_role(None, TySpill(SlotId(0))))
+    t.roles.reloads.push(slot_role(None, TyReload(SlotId(0))))
+    t.roles.jump = Some(TyJump)
+    t.frame = FrameDesc(8, 0, false, None, None, Some(28))
+    t.allocates = true
+    t
+
+impl Target for ToyT
+    type L = ToyL
+
+    description() -> TargetDesc[MiniOp, u8] = toy_target_desc()
+end Target
+
+// `i32` registers, accesses of 8 and 32 bits, no float, no condition: every other width is promoted into
+// the register or split into limbs of it.
+private toy_table() -> LegalTable
+    var regs: Buf[u32] = buf()
+    var mem: Buf[u32] = buf()
+    var names: Buf[string] = buf()
+
+    regs.push(32)
+    mem.push(8)
+    mem.push(32)
+
+    for n in ["__toy_divs", "__toy_divu", "__toy_rems", "__toy_remu"]
+        names.push(n)
+
+    LegalTable("toy", regs, mem, false, plain_rows(regs, 64, names, buf()), buf(), buf(), 8, buf())
+
+// A function of the toy level named `name`: one constant, then a return.
+private toy_func(name: string) -> &ToyFunc
+    val f = new_func[ToyL](name, SigId(0), LkInternal, [])
+
+    f.inst(f.entry(), TyConst, [], [u8(0)], [], 0, "", NOWHERE)
+    f.inst(f.entry(), TyRet, [], [], [], 0, "", NOWHERE)
+    f
+
+// `f`'s errors, one a line.
+private toy_errors(m: &Module, f: &ToyFunc) -> string
+    var out: Buf[VerifyError] = buf()
+
+    verify_func(m, f, out)
+
+    var b = str_builder()
+
+    for k in 0..<out.len()
+        if k > 0 then b.push("\n")
+
+        b.push(error_text(out[k]))
+
+    b.finish()
+
+impl Stages for ToyT
+    legal_table() -> LegalTable = toy_table()
+
+    address_costs() -> Costs = Costs(None, None, None)
+
+    // The toy convention places nothing in a function called `wide`.
+    override boundary_check(m: &Module) -> string
+        for f in m.funcs
+            if f.name == "wide" then return "@wide: the toy convention places no such function"
+
+        ""
+
+    // Every defined function becomes a constant and a return; `unselectable` has no rule.
+    select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&ToyFunc], string]
+        var out: Buf[&ToyFunc] = buf()
+
+        for f in m.funcs
+            if !f.is_defined() then continue
+
+            if f.name == "unselectable" then return Err("@unselectable: the toy selector has no rule for it")
+
+            out.push(toy_func(f.name))
+
+        Ok(out)
+
+    verify_func(m: &Module, f: &ToyFunc) -> string = toy_errors(m, f)
+
+    // A function called `unframed` has no frame the toy target can lay.
+    final_check(f: &ToyFunc, regs: Buf[u8]) -> string = if f.name == "unframed" then "@unframed: the toy frame is not laid" else ""
+end Stages
+
+// -- running it ---------------------------------------------------------------------------------------
+
+private type Hook = &Fn(Stage, MModule[ToyL], Buf[Buf[PReg]])
+
+private val HEAD = "internal error (a bug in EMIT, not in the program): the "
+
+private val ONE = "emit 1\nfunc @main(%a: i32) -> i32 export {\n    ret %a\n}\n"
+
+private val TWO = "emit 1\nfunc @f(%a: i32) -> i32 {\n    ret %a\n}\nfunc @main(%a: i32) -> i32 export {\n    ret %a\n}\n"
+
+private val WIDE_PARAM = "emit 1\nfunc @main(%a: i64) -> i64 export {\n    ret %a\n}\n"
+
+private val NONE = "emit 1\n"
+
+private val DECLARED = "emit 1\ndecl @ext(i32) -> i32\nfunc @main(%a: i32) -> i32 export {\n    ret %a\n}\n"
+
+private module_of(text: string) -> &Module = parse_module(text, 64).unwrap()
+
+// `text` run through the pipeline up to final MIR with `c`: the stages `h` saw, or the refusal.
+private final_under(text: string, c: Checks[ToyT]) -> Result[FramedModule[ToyL], string] = pipeline_final[ToyT](module_of(text), c)
+
+// The refusal of `text` taken to final MIR with every checker on and `h` handed each stage.
+private refused_with(text: string, h: Hook) -> string = final_under(text, Checks[ToyT](true, Some(h))) match
+    Ok(_) -> "accepted"
+    Err(e) -> e
+
+// The stages `text` passes, each as `stage_code` names it, with `h` added where it is given: `c` decides
+// the level and whether checkers run.
+private stages_seen(text: string, verify: bool, level: OptLevel) -> string
+    val seen: Buf[string] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(stage_code(s))
+
+    final_under(text, Checks[ToyT](verify, Some(hook), level)) match
+        Ok(_) -> seen.join("; ")
+        Err(e) -> e
+
+// The first `ret` of each function of `m` made a `yield`, which no block of a function body may end in.
+private ret_to_yield(m: &Module)
+    for f in m.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op is OpRet
+                var n = f.insts[k]
+
+                n.op = OpYield
+                f.insts[k] = n
+                break
+
+// The first `ret` of each function of `mm` made a constant, so no block ends in a terminator.
+private unterminate(mm: MModule[ToyL])
+    for f in mm.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op == TyRet
+                var n = f.insts[k]
+
+                n.op = TyConst
+                f.insts[k] = n
+                break
+
+// -- the order of the stages ----------------------------------------------------------------------------
+
+@test
+pipe_toy_every_stage_runs_in_order_at_o0()
+    assert_eq(stages_seen(ONE, true, O0),
+        "the input IR; the legalised IR; the flattened IR; the selected MIR; the allocated MIR; the final MIR")
+
+@test
+pipe_toy_the_optimiser_s_stages_come_after_the_input_at_o1()
+    assert_eq(stages_seen(ONE, true, O1),
+        "the input IR; the promoted IR; the looped IR; the rotated IR; the carried IR; the unrolled IR; the rewritten IR; the legalised IR; the legal IR with shared slots; the rewritten legal IR; the flattened IR; "
+        + "the selected MIR; the hoisted MIR; the allocated MIR; the final MIR")
+
+// `-O2` runs what `-O1` does, the back session among it (D253), and between unrolling and the mid one `vectorise` (D2563) and `spread` (D2592),
+// and after it `slp` (D2718).
+@test
+pipe_toy_the_back_session_runs_at_o2()
+    assert_eq(stages_seen(ONE, true, O2),
+        "the input IR; the promoted IR; the looped IR; the rotated IR; the carried IR; the unrolled IR; the vectorised IR; the spread IR; the rewritten IR; the packed IR; the legalised IR; the legal IR with shared slots; the rewritten legal IR; the flattened IR; "
+        + "the selected MIR; the hoisted MIR; the allocated MIR; the final MIR")
+
+// The back session's stage is reached with no checker as well.
+@test
+pipe_toy_the_back_session_s_stage_is_reached_unchecked()
+    assert_eq(stages_seen(ONE, false, O1),
+        "the input IR; the promoted IR; the looped IR; the rotated IR; the carried IR; the unrolled IR; the rewritten IR; the legalised IR; the legal IR with shared slots; the rewritten legal IR; the flattened IR; "
+        + "the selected MIR; the hoisted MIR; the allocated MIR; the final MIR")
+
+// A target that says nothing of the functions run around the program refuses one, whatever the checkers
+// and the level, once the input is known to be sound.
+@test
+pipe_toy_a_function_run_around_the_program_is_refused()
+    assert_eq(stages_seen(ONE + "func @f() {\n    ret\n}\ninit @f\n", true, O0), "@f runs before the program, and nothing on this target runs it")
+    assert_eq(stages_seen(ONE + "func @f() {\n    ret\n}\nfini @f\n", false, O2), "@f runs after the program, and nothing on this target runs it")
+
+@test
+pipe_toy_the_hook_runs_with_no_checker()
+    assert_eq(stages_seen(ONE, false, O0),
+        "the input IR; the legalised IR; the flattened IR; the selected MIR; the allocated MIR; the final MIR")
+
+@test
+pipe_toy_compile_stops_at_selected_mir()
+    val seen: Buf[string] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(stage_code(s))
+    val got = pipeline_compile[ToyT](module_of(ONE), Checks[ToyT](true, Some(hook)))
+
+    assert(got.is_ok())
+    assert_eq(seen.join("; "), "the input IR; the legalised IR; the flattened IR; the selected MIR")
+
+// -- what each stage is handed -------------------------------------------------------------------------
+
+@test
+pipe_toy_the_ir_stages_see_no_functions_and_no_registers()
+    val seen: Buf[string] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(s"${stage_code(s)} ${mm.funcs.len()} ${r.len()}")
+
+    final_under(TWO, Checks[ToyT](true, Some(hook))).unwrap()
+
+    assert_eq(seen.join("; "),
+        "the input IR 0 0; the legalised IR 0 0; the flattened IR 0 0; the selected MIR 2 0; the allocated MIR 2 2; the final MIR 2 2")
+
+@test
+pipe_toy_declarations_are_not_selected()
+    val fm = final_under(DECLARED, Checks[ToyT](true, None)).unwrap()
+
+    assert_eq(fm.mm.funcs.len(), 1)
+    assert_eq(fm.mm.funcs[0].name, "main")
+    assert_eq(fm.regs.len(), 1)
+    assert_eq(fm.frames.len(), 1)
+
+@test
+pipe_toy_a_module_with_no_functions_is_empty_at_every_stage()
+    val fm = final_under(NONE, Checks[ToyT](true, None)).unwrap()
+
+    assert_eq(fm.mm.funcs.len(), 0)
+    assert_eq(fm.regs.len(), 0)
+    assert_eq(fm.frames.len(), 0)
+
+@test
+pipe_toy_each_function_has_its_own_registers_and_frame()
+    val fm = final_under(TWO, Checks[ToyT](true, None)).unwrap()
+
+    assert_eq(fm.mm.funcs.len(), 2)
+    assert_eq(fm.regs.len(), 2)
+    assert_eq(fm.frames.len(), 2)
+    assert_eq(fm.mm.funcs[0].name, "f")
+    assert_eq(fm.mm.funcs[1].name, "main")
+
+@test
+pipe_toy_the_target_s_table_legalises_what_it_cannot_hold()
+    val seen: Buf[u32] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) ->
+        if s == StInput || s == StLegalised then seen.push(mm.m.funcs[0].block_at(mm.m.funcs[0].entry()).nparams)
+
+    final_under(WIDE_PARAM, Checks[ToyT](true, Some(hook))).unwrap()
+
+    // An `i64` is two limbs of the table's 32-bit register.
+    assert_eq(seen[0], 1)
+    assert_eq(seen[1], 2)
+
+@test
+pipe_toy_the_allocator_gives_every_value_a_register_of_the_target()
+    val fm = final_under(ONE, Checks[ToyT](true, None)).unwrap()
+    val r = fm.regs[0][0]
+
+    assert(holds(ToyT.allocatable(0), r))
+
+// -- the checkers, by stage -----------------------------------------------------------------------------
+
+@test
+pipe_toy_the_input_is_checked_by_the_ir_verifier()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StInput then ret_to_yield(mm.m))
+
+    assert(got.starts_with(HEAD + "IR verifier refuses the input IR:\n@main:"))
+
+@test
+pipe_toy_the_legalised_ir_is_checked_by_the_ir_verifier()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StLegalised then ret_to_yield(mm.m))
+
+    assert(got.starts_with(HEAD + "IR verifier refuses the legalised IR:\n@main:"))
+
+@test
+pipe_toy_the_flattened_ir_is_checked_by_the_ir_verifier()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StFlattened then ret_to_yield(mm.m))
+
+    assert(got.starts_with(HEAD + "IR verifier refuses the flattened IR:\n@main:"))
+
+@test
+pipe_toy_the_selected_code_is_checked_by_the_levels_verifier()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StSelected then unterminate(mm))
+
+    assert(got.starts_with(HEAD + "MIR verifier refuses the selected MIR:\n@main:"))
+
+@test
+pipe_toy_the_allocated_code_is_checked_by_the_levels_verifier()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StAllocated then unterminate(mm))
+
+    assert(got.starts_with(HEAD + "MIR verifier refuses the allocated MIR:\n@main:"))
+
+@test
+pipe_toy_the_allocation_is_checked_against_the_targets_registers()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StAllocated then r[0][0] = 77)
+
+    assert(got.starts_with(HEAD + "allocation checker refuses the allocated MIR:\n"))
+
+@test
+pipe_toy_the_final_code_is_checked_by_the_levels_verifier()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StFinal then unterminate(mm))
+
+    assert(got.starts_with(HEAD + "MIR verifier refuses the final MIR:\n@main:"))
+
+@test
+pipe_toy_the_final_registers_are_checked_against_the_targets_registers()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StFinal then r[0][0] = 77)
+
+    assert(got.starts_with(HEAD + "final register checker refuses the final MIR:\n"))
+
+@test
+pipe_toy_the_final_code_is_checked_by_the_targets_frame_rules()
+    val text = "emit 1\nfunc @unframed(%a: i32) -> i32 export {\n    ret %a\n}\n"
+
+    assert_eq(final_under(text, Checks[ToyT](true, None)).unwrap_err(),
+        HEAD + "frame checker refuses the final MIR:\n@unframed: the toy frame is not laid")
+
+@test
+pipe_toy_the_frame_rules_name_each_function_that_breaks_them()
+    val text = "emit 1\nfunc @unframed(%a: i32) -> i32 {\n    ret %a\n}\nfunc @main(%a: i32) -> i32 export {\n    ret %a\n}\n"
+
+    assert_eq(final_under(text, Checks[ToyT](true, None)).unwrap_err(),
+        HEAD + "frame checker refuses the final MIR:\n@unframed: the toy frame is not laid")
+
+@test
+pipe_toy_no_checker_runs_when_verify_is_off()
+    assert(final_under(ONE, Checks[ToyT](false, Some((s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> if s == StSelected then unterminate(mm)))).is_ok())
+    assert(final_under("emit 1\nfunc @unframed(%a: i32) -> i32 export {\n    ret %a\n}\n", Checks[ToyT](false, None)).is_ok())
+
+@test
+pipe_toy_a_refusal_stops_the_stages_after_it()
+    val seen: Buf[Stage] = buf()
+    val got = refused_with(ONE, (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) ->
+        seen.push(s)
+
+        if s == StLegalised then ret_to_yield(mm.m))
+
+    assert(got.starts_with(HEAD + "IR verifier refuses the legalised IR"))
+    assert(seen.len() == 2 && seen[0] == StInput && seen[1] == StLegalised)
+
+// -- what the target says of the stages ------------------------------------------------------------------
+
+@test
+pipe_toy_the_target_s_boundary_rule_refuses_after_the_input_is_checked()
+    val seen: Buf[Stage] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(s)
+    val got = final_under("emit 1\nfunc @wide(%a: i32) -> i32 export {\n    ret %a\n}\n", Checks[ToyT](true, Some(hook)))
+
+    assert_eq(got.unwrap_err(), "@wide: the toy convention places no such function")
+    assert(seen.len() == 1 && seen[0] == StInput)
+
+@test
+pipe_toy_the_boundary_rule_is_asked_before_legalisation_not_after_the_optimiser_only()
+    val seen: Buf[Stage] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(s)
+    val got = final_under("emit 1\nfunc @wide(%a: i32) -> i32 export {\n    ret %a\n}\n", Checks[ToyT](true, Some(hook), O1))
+
+    assert_eq(got.unwrap_err(), "@wide: the toy convention places no such function")
+    assert(seen.len() == 7 && seen[2] == StLooped && seen[4] == StCarried && seen[5] == StUnrolled && seen[6] == StRewritten)
+
+// At `-O2` three stages more: before the session `spread` has what `vectorise` left (D2596), and `slp` what the session left (D2718).
+@test
+pipe_toy_o2_vectorises_and_spreads_before_the_session_and_packs_after_it()
+    val seen: Buf[Stage] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(s)
+    val got = final_under("emit 1\nfunc @wide(%a: i32) -> i32 export {\n    ret %a\n}\n", Checks[ToyT](true, Some(hook), O2))
+
+    assert_eq(got.unwrap_err(), "@wide: the toy convention places no such function")
+    assert(seen.len() == 10 && seen[5] == StUnrolled && seen[6] == StVectorised && seen[7] == StSpread && seen[8] == StRewritten && seen[9] == StPacked)
+
+@test
+pipe_toy_a_target_without_a_boundary_rule_refuses_nothing()
+    assert(final_under(ONE, Checks[ToyT](true, None)).is_ok())
+
+@test
+pipe_toy_the_selector_s_refusal_is_the_pipeline_s()
+    val seen: Buf[Stage] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(s)
+    val got = final_under("emit 1\nfunc @unselectable(%a: i32) -> i32 export {\n    ret %a\n}\n", Checks[ToyT](true, Some(hook)))
+
+    assert_eq(got.unwrap_err(), "@unselectable: the toy selector has no rule for it")
+    assert(seen.len() == 3 && seen[2] == StFlattened)
+
+@test
+pipe_toy_a_legalisation_refusal_stops_before_flattening()
+    val seen: Buf[Stage] = buf()
+    val hook: Hook = (s: Stage, mm: MModule[ToyL], r: Buf[Buf[PReg]]) -> seen.push(s)
+    val got = final_under("emit 1\nfunc @main(%a: f32) -> f32 export {\n    ret %a\n}\n", Checks[ToyT](true, Some(hook)))
+
+    assert_eq(got.unwrap_err(), "@main: its signature: the pass legalises integers, pointers, no float; f32 is outside it")
+    assert(seen.len() == 1 && seen[0] == StInput)
+
+@test
+pipe_toy_the_targets_costs_are_the_ones_the_optimiser_is_told()
+    assert(ToyT.address_costs().indexed.is_none())
+    assert(ToyT.address_costs().scaled.is_none())
+
+// -- the pieces ----------------------------------------------------------------------------------------
+
+@test
+pipe_toy_checked_and_unchecked()
+    assert(checked[ToyT]().verify)
+    assert(checked[ToyT]().tamper.is_none())
+    assert(checked[ToyT]().opt == O0)
+    assert(!unchecked[ToyT]().verify)
+    assert(unchecked[ToyT]().tamper.is_none())
+
+@test
+pipe_stage_codes_name_each_stage()
+    assert_eq(stage_code(StInput), "the input IR")
+    assert_eq(stage_code(StPromoted), "the promoted IR")
+    assert_eq(stage_code(StLooped), "the looped IR")
+    assert_eq(stage_code(StRotated), "the rotated IR")
+    assert_eq(stage_code(StCarried), "the carried IR")
+    assert_eq(stage_code(StUnrolled), "the unrolled IR")
+    assert_eq(stage_code(StSpread), "the spread IR")
+    assert_eq(stage_code(StRewritten), "the rewritten IR")
+    assert_eq(stage_code(StVectorised), "the vectorised IR")
+    assert_eq(stage_code(StPacked), "the packed IR")
+    assert_eq(stage_code(StLegalised), "the legalised IR")
+    assert_eq(stage_code(StShared), "the legal IR with shared slots")
+    assert_eq(stage_code(StLegalRewritten), "the rewritten legal IR")
+    assert_eq(stage_code(StFlattened), "the flattened IR")
+    assert_eq(stage_code(StSelected), "the selected MIR")
+    assert_eq(stage_code(StHoisted), "the hoisted MIR")
+    assert_eq(stage_code(StAllocated), "the allocated MIR")
+    assert_eq(stage_code(StFinal), "the final MIR")
+
+@test
+pipe_a_pass_ends_the_stage_of_its_name()
+    assert(stage_after("promote") == StPromoted)
+    assert(stage_after("rotate") == StRotated)
+    assert(stage_after("carry") == StCarried)
+    assert(stage_after("unroll") == StUnrolled)
+    assert(stage_after("selfcalls") == StLooped)
+    assert(stage_after("spread") == StSpread)
+    assert(stage_after("egraph") == StRewritten)
+    assert(stage_after("vectorise") == StVectorised)
+    assert(stage_after("slp") == StPacked)
+    assert(stage_after("share") == StShared)
+    assert(stage_after("back") == StLegalRewritten)
+
+@test
+pipe_a_refusal_with_no_lines_is_none()
+    assert_eq(refusal(StFinal, "frame checker", ""), "")
+    assert_eq(refusal(StInput, "IR verifier", "@f: x\n@g: y"), HEAD + "IR verifier refuses the input IR:\n@f: x\n@g: y")
+
+@test
+pipe_join_lines_keeps_whichever_side_is_there()
+    assert_eq(join_lines("", ""), "")
+    assert_eq(join_lines("a", ""), "a")
+    assert_eq(join_lines("", "b"), "b")
+    assert_eq(join_lines("a", "b"), "a\nb")
+    assert_eq(join_lines("a\nb", "c"), "a\nb\nc")
+
+@test
+pipe_a_stage_with_nothing_to_refuse_has_no_errors()
+    val m = module_of(ONE)
+    val none: Buf[Buf[PReg]] = buf()
+
+    assert_eq(stage_errors[ToyT](StInput, MModule[ToyL](m, buf()), none), "")
+    assert_eq(stage_errors[ToyT](StSelected, MModule[ToyL](m, buf()), none), "")
+
+@test
+pipe_every_register_of_every_bank_a_callee_keeps_is_kept_across_calls()
+    assert(keeps_across_calls[ToyT](3))
+    assert(!keeps_across_calls[ToyT](0))
+    assert(!keeps_across_calls[ToyT](2))
+    assert(!keeps_across_calls[ToyT](255))
+
+// A pick as `rule:root(ops)`, a function's picks joined by spaces, a line a function.
+private picks_text(ps: Buf[Buf[Pick]]) -> string
+    var out = ""
+
+    for f in ps
+        var line = ""
+
+        for p in f
+            var ops = ""
+
+            for o in p.ops
+                ops = ops + (if ops == "" then "" else ",") + s"${u32(o)}"
+
+            line = line + (if line == "" then "" else " ") + s"${p.rule}:${u32(p.root)}(${ops})"
+
+        out = out + line + "\n"
+
+    out
+
+private pick(root: u32, rule: u32, ops: []const u32) -> Pick
+    var vs: Buf[ValueId] = buf()
+
+    for o in ops
+        vs.push(ValueId(o))
+
+    Pick(ValueId(root), rule, vs)
+
+// `carried` renumbers each pick's root and operands through its function's map; a pick whose root or
+// any operand is gone (`0xffffffff`) is dropped; a function past the picks gets none, and picks past
+// the maps are ignored. The rule and the operand order are kept.
+@test
+carried_renumbers_picks_and_drops_what_is_gone()
+    val gone: u32 = 0xffffffff
+    var maps: Buf[Buf[u32]] = buf()
+    var m0: Buf[u32] = buf()
+    var m1: Buf[u32] = buf()
+
+    for v in [5, 6, gone, 7]
+        m0.push(v)
+    for v in [gone, 0]
+        m1.push(v)
+
+    maps.push(m0)
+    maps.push(m1)
+    maps.push(buf())
+
+    var picks: Buf[Buf[Pick]] = buf()
+    var f0: Buf[Pick] = buf()
+    var f1: Buf[Pick] = buf()
+
+    f0.push(pick(3, 1, [1, 0]))
+    f0.push(pick(2, 4, [0]))
+    f0.push(pick(3, 2, [2]))
+    f0.push(pick(0, 0, []))
+    f1.push(pick(0, 9, [1]))
+    f1.push(pick(1, 8, [1, 1]))
+    picks.push(f0)
+    picks.push(f1)
+
+    assert_eq(picks_text(carried(picks, maps)), "1:7(6,5) 0:5()\n8:0(0,0)\n\n")
+    // No back session: no picks for any function, where one that picked nothing has an empty list for each.
+    assert(carried(buf(), maps).is_empty())
+
+    var none: Buf[Buf[Pick]] = buf()
+
+    none.push(buf())
+    assert_eq(picks_text(carried(none, maps)), "\n\n\n")
+    assert_eq(picks_text(carried(picks, buf())), "")

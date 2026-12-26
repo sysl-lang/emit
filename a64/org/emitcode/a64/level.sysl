@@ -1,0 +1,497 @@
+module org.emitcode.a64
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.text.{str_builder}
+import org.emitcode.backend.{NOREG, stateFaults}
+import org.emitcode.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, SlotId, ValueId, DResult, Module, Func, SymGlobal, SymFunc, SymLabel, VerifyError,
+    verify_func, error_text, count_of, Loc}
+
+// AArch64's level of the skeleton (`docs/mir.md § Overview`): `Func[A64]` is a function of machine
+// operations on virtual registers typed by register class, beside the IR module it was selected from.
+// The skeleton's verifier checks placement, dominance, terminators, operand counts and targets; this
+// level adds what `docs/mir.md § The verifier, for MIR` asks of the stage `selected`: each operand's
+// and result's class, each immediate against its encoding, the arguments at the top of the entry, and
+// the registers a return and a call name; `verify_mir` adds the rule for the flags as values.
+struct A64
+end A64
+
+type MFunc = Func[A64]
+
+impl Level for A64
+    type Op = MOp
+    type Ty = RegClass
+    type Rule = ARule
+    // The IR module it was selected from: its functions, globals and slots' names.
+    type Env = &Module
+
+    desc(op: MOp) -> OpDesc[ARule] =
+        OpDesc(op_effects(op), op_commutative(op), op_terminator(op), op_targets(op) > 0, RkNone, 0, 0, false, op_operands(op), op_rule(op))
+
+    word(op: MOp) -> string = mword(op)
+
+    ty_text(env: &Module, t: RegClass) -> string = class_name(t)
+
+    refers(c: *Checker[A64], i: InstId) -> string = c.f.inst_at(i).op match
+        MCall(CeFunc(f), _, _, _) -> if f.ix() >= c.env.funcs.len() then s"calls function ${u32(f)}, which does not exist" else ""
+        MAdr(SymGlobal(g), _) ->
+            if g.ix() >= c.env.globals.len() then s"names global ${u32(g)}, which does not exist"
+            else if c.env.globals[g.ix()].thread_local then s"names thread-local @${c.env.globals[g.ix()].name}, whose address is the running thread's, which `tlv` gives"
+            else ""
+        MAdr(SymFunc(f), _) -> if f.ix() >= c.env.funcs.len() then s"names function ${u32(f)}, which does not exist" else ""
+        MAdr(SymLabel(f, k), _) -> s"names label ${k} of function ${u32(f)}, whose address `adr.label` gives"
+        MAdrLabel(f, k, _) ->
+            if f.ix() >= c.env.funcs.len() then s"names function ${u32(f)}, which does not exist"
+            else if !c.env.funcs[f.ix()].is_defined() then s"names label ${k} of @${c.env.funcs[f.ix()].name}, which is not defined here"
+            else ""
+        // A thread-local's access (D615) reaches a thread-local global, and only one.
+        MTlv(SymGlobal(g), _) ->
+            if g.ix() >= c.env.globals.len() then s"names global ${u32(g)}, which does not exist"
+            else if !c.env.globals[g.ix()].thread_local then s"names @${c.env.globals[g.ix()].name}, which is not thread-local"
+            else ""
+        MTlv(SymFunc(f), _) -> s"names function ${u32(f)}, which is not a thread-local global"
+        MTlv(SymLabel(f, _), _) -> s"names a label of function ${u32(f)}, which is not a thread-local global"
+        MLdr(_, _, m) -> frame_refers(c, m)
+        MStr(_, m) -> frame_refers(c, m)
+        MLdPair(_, PaFrame(FrSlot(s), _)) -> slot_refers(c, s)
+        MStPair(_, PaFrame(FrSlot(s), _)) -> slot_refers(c, s)
+        MStrZ(_, m) -> frame_refers(c, m)
+        MStPairZ(_, _, PaFrame(FrSlot(s), _)) -> slot_refers(c, s)
+        MFrameAddr(FrSlot(s), _) -> slot_refers(c, s)
+        _ -> ""
+
+    check(c: *Checker[A64], b: BlockId, i: InstId)
+        val n = c.f.inst_at(i)
+        val op = n.op
+        val w = mword(op)
+        val r = op_rule(op)
+        val ts = c.types_of(c.f.args(i))
+        val rs = c.results_of(i)
+
+        r.def match
+            CrNone -> c.agree(i, "gives", "result", rs.view(), [], s"`${w}`", false)
+            CrOne(k) -> c.agree(i, "gives", "result", rs.view(), [k], s"`${w}`", false)
+            CrOwn -> ()
+
+        r.uses match
+            CrOne(k) ->
+                for j in 0..<ts.len()
+                    if ts[j] != k then c.fail(i, s"operand ${j} is ${c.ty(ts[j])} where `${w}` wants ${c.ty(k)}")
+            _ -> ()
+
+        val want = op_targets(op)
+
+        if op == MBrLabel
+            if n.succ_len == 0 then c.fail(i, "has no label to go to")
+        elif n.succ_len != want then c.fail(i, s"has ${count_of(usize(n.succ_len), "target")} where `${w}` has ${want}")
+
+        val bad = imm_error(op)
+
+        if bad != "" then c.fail(i, bad)
+
+        own(c, b, i, ts, rs)
+    end check
+end Level
+
+private slot_refers(c: *Checker[A64], s: SlotId) -> string = if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
+
+private frame_refers(c: *Checker[A64], m: AMode) -> string = m match
+    AmFrame(FrSlot(s), _) -> slot_refers(c, s)
+    _ -> ""
+
+// Why a value of class `k` cannot travel in register `r`, or "": a general class goes in a general
+// register and a floating-point class in a floating-point one.
+private file_error(c: *Checker[A64], what: string, k: RegClass, r: PReg) -> string =
+    if is_fpr(k) == is_vreg(r) then "" else s"${what} is ${c.ty(k)}, not a ${if is_vreg(r) then "floating-point" else "general"} register"
+
+// Whether `i` may stand before an `arg` (D139, D2315). Allocation puts a copy of an argument, or the store
+// that spills it, beside its `arg`; the frame pass puts its prologue before the first, and the address of a
+// spill slot too far for the store to encode just before the store. That address is a distance from `sp` or
+// `x29`, which no operation has before the frame pass, and perhaps the rest of the distance added to it.
+// That none of these takes a register an argument still waits in is `final_arrivals`'s to say.
+private among_args(c: *Checker[A64], i: InstId) -> bool = c.f.inst_at(i).op match
+    MArg(_) -> true
+    MCopy -> true
+    MVMov -> true
+    MStr(_, _) -> true
+    MFrameAddr(o, _) -> o == FrSp || o == FrFp
+    MAluI(k, SzX, _) -> (k == AlAdd || k == AlSub) && c.f.inst_at(i).args_len == 1 && from_frame(c, c.f.arg(i, 0))
+    op -> frame_op(op)
+
+// Whether `v` is a frame address, which among the `arg`s is held to be a distance from `sp` or `x29` itself.
+private from_frame(c: *Checker[A64], v: ValueId) -> bool = c.f.value_at(v).def match
+    DResult(j, _) -> c.f.inst_at(j).op is MFrameAddr(_, _)
+    _ -> false
+
+// The rules of the operations whose classes are their own, and where some may stand.
+private own(c: *Checker[A64], b: BlockId, i: InstId, ts: Buf[RegClass], rs: Buf[RegClass])
+    val n = c.f.inst_at(i)
+    val w = mword(n.op)
+
+    n.op match
+        MCopy ->
+            if rs.len() != 1 then return c.agree(i, "gives", "result", rs.view(), [RcGpr64], "`copy`", false)
+
+            // A whole vector is `mov.16b`'s, and between it and a narrower view the low bits move.
+            if rs[0] == RcFpr128 && ts[0] == RcFpr128 then return c.fail(i, "copies a `fpr128`, which `mov.16b` does")
+
+            val view = is_fpr(rs[0]) && is_fpr(ts[0]) && (rs[0] == RcFpr128 || ts[0] == RcFpr128)
+
+            // A `gpr32` is its `x` register too, where what wrote it cleared the upper half (D2600).
+            if rs[0] == RcGpr64 && ts[0] == RcGpr32
+                if !upper_clear(c.f, c.f.arg(i, 0)) then c.fail(i, "copies a `gpr32` whose upper half nothing cleared into a `gpr64`")
+
+                return
+
+            if !(rs[0] == ts[0] || (rs[0] == RcGpr32 && ts[0] == RcGpr64) || view)
+                c.fail(i, s"copies ${c.ty(ts[0])} into ${c.ty(rs[0])}; only the same class, the `gpr32` view of a `gpr64` or a view of a `fpr128` is a copy")
+        MArg(r) ->
+            if rs.len() != 1 then return c.agree(i, "gives", "result", rs.view(), [RcGpr64], s"`${w}`", false)
+
+            val e = file_error(c, "result 0", rs[0], r)
+
+            if e != "" then c.fail(i, e)
+
+            if b != c.f.entry() then return c.fail(i, "is outside the entry block")
+
+            for j in c.f.block_at(b).insts
+                if j == i then break
+
+                if !among_args(c, j)
+                    return c.fail(i, "follows an operation that is not an `arg`, a `copy`, a `str`, the address of a far slot or part of the prologue")
+        MRet(regs) ->
+            if ts.len() != regs.len() then return c.fail(i, s"returns ${count_of(ts.len(), "value")} in ${count_of(regs.len(), "register")}")
+
+            for j in 0..<ts.len()
+                val e = file_error(c, s"operand ${j}", ts[j], regs[j])
+
+                if e != "" then c.fail(i, e)
+        MCall(callee, args, results, _) ->
+            val first = if callee == CeReg then 1 else 0
+
+            if ts.len() != args.len() + first
+                return c.fail(i, s"passes ${count_of(ts.len() - first, "argument")} in ${count_of(args.len(), "register")}")
+
+            if first == 1 && ts[0] != RcGpr64 then c.fail(i, s"calls through ${c.ty(ts[0])}, not a `gpr64`")
+
+            for j in first..<ts.len()
+                val e = file_error(c, s"operand ${j}", ts[j], args[j - first])
+
+                if e != "" then c.fail(i, e)
+
+            if rs.len() != results.len() then return c.fail(i, s"gives ${count_of(rs.len(), "result")} from ${count_of(results.len(), "register")}")
+
+            for j in 0..<rs.len()
+                val e = file_error(c, s"result ${j}", rs[j], results[j])
+
+                if e != "" then c.fail(i, e)
+        MBfx(_, sz, lsb, width) ->
+            val narrow = sz == SzX && u32(lsb) + u32(width) <= 32
+
+            if !(ts[0] == class_of(sz) || (narrow && ts[0] == RcGpr32))
+                c.fail(i, s"operand 0 is ${c.ty(ts[0])} where `${w}` wants ${c.ty(class_of(sz))}")
+        MStr(a, mode) ->
+            val k = access_class(a, if a == AcX then SzX else SzW)
+
+            if ts[0] != k then c.fail(i, s"stores ${c.ty(ts[0])} where `${w}` wants ${c.ty(k)}")
+
+            address_operands(c, i, ts, 1, mode)
+        MLdr(_, _, AmExt(s, k)) -> address_operands(c, i, ts, 0, AmExt(s, k))
+        MLdPair(k, _) -> c.agree(i, "gives", "result", rs.view(), [pair_class(k), pair_class(k)], s"`${w}`", false)
+        MStPair(k, _) ->
+            for j in 0..<ts.len()
+                val want = if j < 2 then pair_class(k) else RcGpr64
+
+                if ts[j] != want then c.fail(i, s"operand ${j} is ${c.ty(ts[j])} where `${w}` wants ${c.ty(want)}")
+        MStrZ(_, mode) -> address_operands(c, i, ts, 0, mode)
+        MStPairZ(k, z, _) ->
+            for j in 0..<ts.len()
+                val want = if j == 0 && z != ZhBoth then pair_class(k) else RcGpr64
+
+                if ts[j] != want then c.fail(i, s"operand ${j} is ${c.ty(ts[j])} where `${w}` wants ${c.ty(want)}")
+        MAluX(_, _, _) -> extended_operands(c, i, ts)
+        MCmpX(_, _) -> extended_operands(c, i, ts)
+        MStlr(a) -> atomic_operands(c, i, ts, a)
+        MLdOp(_, a, _, _) -> atomic_operands(c, i, ts, a)
+        MCas(a, _, _) -> atomic_operands(c, i, ts, a)
+        MCasp(_, _) -> c.agree(i, "gives", "result", rs.view(), [RcGpr64, RcGpr64], s"`${w}`", false)
+        MLdp -> c.agree(i, "gives", "result", rs.view(), [RcGpr64, RcGpr64], s"`${w}`", false)
+        _ -> ()
+end own
+
+// The operands of address `mode` of `i`, from operand `first` on: each a `gpr64`, but for an index the access
+// extends, which is a `gpr32`.
+private address_operands(c: *Checker[A64], i: InstId, ts: Buf[RegClass], first: usize, mode: AMode)
+    for j in first..<ts.len()
+        val want = if mode is AmExt(_, _) && j == first + 1 then RcGpr32 else RcGpr64
+
+        if ts[j] != want then c.fail(i, s"operand ${j} is ${c.ty(ts[j])} where an address wants ${c.ty(want)}")
+
+// The operands of an operation whose second register is extended: a `gpr64` and a `gpr32`.
+private extended_operands(c: *Checker[A64], i: InstId, ts: Buf[RegClass])
+    for j in 0..<ts.len()
+        val want = if j == 1 then RcGpr32 else RcGpr64
+
+        if ts[j] != want then c.fail(i, s"operand ${j} is ${c.ty(ts[j])} where `${mword(c.f.inst_at(i).op)}` wants ${c.ty(want)}")
+
+// An atomic's operands: each value of `a`'s class, then the address, a `gpr64`.
+private atomic_operands(c: *Checker[A64], i: InstId, ts: Buf[RegClass], a: Access)
+    val w = mword(c.f.inst_at(i).op)
+    val k = atomic_class(a)
+
+    for j in 0..<ts.len()
+        val want = if j + 1 == ts.len() then RcGpr64 else k
+
+        if ts[j] != want then c.fail(i, s"operand ${j} is ${c.ty(ts[j])} where `${w}` wants ${c.ty(want)}")
+
+// Why `nzcv` is not a value of the four flags, or "".
+private four_bits(nzcv: u8) -> string = if nzcv > 15 then s"sets the flags to ${nzcv}, which is not four bits" else ""
+
+private pair_at_error(k: Pair, at: PairAt) -> string = at match
+    PaOff(off) -> if is_pair_offset(off, pair_bytes(k)) then "" else s"offset ${off} is out of range for two of ${pair_bytes(k)} bytes"
+    PaFrame(_, _) -> ""
+
+// Why an extended register cannot be shifted by `amount`, or "".
+private extend_amount(amount: u8) -> string = if amount > 4 then s"shifts an extended register by ${amount}, not 0 to 4" else ""
+
+// Whether the upper half of the register holding `v`, a `gpr32` of `f`, is 0 (D2600): what wrote it is an
+// instruction of a `w` register, all of which clear it, or a copy of such a value. An argument's upper half is
+// whatever the caller left, a call's result's whatever the callee did, and the `gpr32` view of a `gpr64` keeps
+// the wide value's; what a block parameter was given is not looked into.
+upper_clear(f: &MFunc, v: ValueId) -> bool
+    if f.type_of(v) != RcGpr32 then return false
+
+    f.value_at(v).def match
+        DResult(i, _) -> f.inst_at(i).op match
+            MCopy -> upper_clear(f, f.arg(i, 0))
+            op -> writes_w(op)
+        _ -> false
+
+// Whether `op` is an instruction that computes a `w` register, and so clears the upper half of the `x` one.
+writes_w(op: MOp) -> bool = op match
+    MMovz(sz, _, _) -> sz == SzW
+    MMovn(sz, _, _) -> sz == SzW
+    MMovk(sz, _, _) -> sz == SzW
+    MMovI(sz, _) -> sz == SzW
+    MAlu(_, sz, _, _) -> sz == SzW
+    MAluI(_, sz, _) -> sz == SzW
+    MNeg(sz, _, _, _) -> sz == SzW
+    MNgc(sz, _) -> sz == SzW
+    MAdc(_, sz, _, _) -> sz == SzW
+    MMvn(sz) -> sz == SzW
+    MMul(sz) -> sz == SzW
+    MMadd(sz) -> sz == SzW
+    MMsub(sz) -> sz == SzW
+    MMneg(sz) -> sz == SzW
+    MDiv(_, sz) -> sz == SzW
+    MShiftV(_, sz) -> sz == SzW
+    MShiftI(_, sz, _) -> sz == SzW
+    MBfx(_, sz, _, _) -> sz == SzW
+    MClz(sz) -> sz == SzW
+    MRbit(sz) -> sz == SzW
+    MRev(sz) -> sz == SzW
+    MCset(_, sz) -> sz == SzW
+    MCsel(_, sz) -> sz == SzW
+    MCneg(_, sz) -> sz == SzW
+    MLdr(a, sz, _) -> sz == SzW && !access_float(a)
+    MLdPair(k, _) -> k == PkW
+    _ -> false
+
+// Why an immediate of `op` cannot be encoded, or "".
+imm_error(op: MOp) -> string = op match
+    MMovz(sz, _, sh) -> move_shift(sz, sh)
+    MMovn(sz, _, sh) -> move_shift(sz, sh)
+    MMovk(sz, _, sh) -> move_shift(sz, sh)
+    MMovI(sz, v) -> logical(sz, v)
+    MAluI(k, sz, v) -> if alu_logical(k) then logical(sz, v) else arith(sz, v)
+    MCmpI(sz, v) -> arith(sz, v)
+    MCmnI(sz, v) -> arith(sz, v)
+    MTstI(sz, v) -> logical(sz, v)
+    MTb(_, sz, bit) -> if u32(bit) >= sz_bits(sz) then s"tests bit ${bit}, outside its ${sz_bits(sz)}" else ""
+    MAlu(k, sz, sh, amount) ->
+        if sh == SkRor && !alu_logical(k) then s"rotates its second operand, which only `and`, `orr` and `eor` may"
+        else shift_amount(sz, amount)
+    MNeg(sz, sh, _, amount) -> if sh == SkRor then "rotates its operand, which only `and`, `orr` and `eor` may" else shift_amount(sz, amount)
+    MCmp(sz, sh, amount) -> if sh == SkRor then "rotates its second operand, which only `and`, `orr` and `eor` may" else shift_amount(sz, amount)
+    MAluX(_, _, amount) -> extend_amount(amount)
+    MCmpX(_, amount) -> extend_amount(amount)
+    MShiftI(_, sz, amount) -> shift_amount(sz, amount)
+    MBfx(_, sz, lsb, width) ->
+        if width == 0 || u32(lsb) + u32(width) > sz_bits(sz) then s"takes ${width} bits from bit ${lsb}, outside its ${sz_bits(sz)}" else ""
+    MLdr(a, sz, m) ->
+        if (a == AcX || a == AcSW) && sz == SzW then s"loads ${access_bytes(a)} bytes into 32 bits"
+        else if a == AcFQ then (if sz == SzX then mode_error(m, 16) else "loads a vector register at a width of 32 bits")
+        else if access_float(a) && sz_bits(sz) != 8 * access_bytes(a) then s"loads a floating-point register of ${access_bytes(a)} bytes at a width of ${sz_bits(sz)} bits"
+        else mode_error(m, access_bytes(a))
+    MStr(a, m) -> if access_signed(a) then "stores with a sign-extending access" else mode_error(m, access_bytes(a))
+    MLdPair(k, at) -> pair_at_error(k, at)
+    MStPair(k, at) -> pair_at_error(k, at)
+    MStrZ(a, m) ->
+        if access_signed(a) then "stores with a sign-extending access"
+        else if access_float(a) then "stores the zero register as a float"
+        else mode_error(m, access_bytes(a))
+    MStPairZ(k, _, at) -> if is_fpr(pair_class(k)) then "stores the zero register as a float" else pair_at_error(k, at)
+    MLdar(a, _) -> atomic_access(a)
+    MStlr(a) -> atomic_access(a)
+    MLdOp(_, a, _, _) -> atomic_access(a)
+    MCas(a, _, _) -> atomic_access(a)
+    MFCcmp(_, nzcv, _) -> four_bits(nzcv)
+    MCcmp(_, nzcv, _) -> four_bits(nzcv)
+    MCcmpI(_, nzcv, _, imm) -> if imm > 31 then s"compares with ${imm}, which is not five bits" else four_bits(nzcv)
+    MCcmnI(_, nzcv, _, imm) -> if imm > 31 then s"compares with -${imm}, whose negation is not five bits" else four_bits(nzcv)
+    MVAlu(VkMul, LnD) -> NO_MUL64
+    MVShI(k, l, amount) ->
+        val w = lane_bits(l)
+
+        if k == VsShl && u32(amount) >= w then s"shifts lanes by ${amount}, not below ${w}"
+        else if k != VsShl && (amount == 0 || u32(amount) > w) then s"shifts lanes right by ${amount}, not 1 to ${w}"
+        else ""
+    MVIns(l, lane) -> lane_error(l, lane)
+    MVInsF(z, lane) -> lane_error(flane(z), lane)
+    MVLane(s, l, lane) -> if s && lane_bits(l) >= 32 then NO_SMOV else lane_error(l, lane)
+    MVLaneF(z, lane) -> lane_error(flane(z), lane)
+    MVMulLane(lane) -> lane_error(LnS, lane)
+    MVFMulLane(z, lane) -> lane_error(flane(z), lane)
+    MVDupLane(l, lane) -> lane_error(l, lane)
+    MVMla(_, LnD) -> NO_MUL64
+    MVMlaLane(_, lane) -> lane_error(LnS, lane)
+    MVMovMsl(_, _, sh) -> ones_shift(sh)
+    MVMovH(_, _, sh) -> byte_shift(sh, 8)
+    MVMovS(_, _, sh) -> byte_shift(sh, 24)
+    MSubSp(n) -> sp_move(n)
+    MAddSp(n) -> sp_move(n)
+    MSaveRegs(a, b, off, wb) -> pair_error(a, b, off, wb)
+    MLoadRegs(a, b, off, wb) -> pair_error(a, b, off, wb)
+    MSetFp(off) -> if is_arith_imm(u64(off)) then "" else s"${off} is not a 12-bit immediate, shifted by 0 or 12"
+    MSpFromFp(off) -> sp_offset(off, "sets sp")
+    MAlloca(out) -> sp_offset(out, "answers storage")
+    MArg(r) -> if r > 8 && !(is_vreg(r) && r < V0 + 8) then s"receives ${preg_name(r, RcGpr64)}, which carries no argument" else ""
+    MRet(regs) -> regs_error(regs, 7, "returns in")
+    MCall(_, args, results, stack) ->
+        val e = regs_error(args, 8, "passes in")
+
+        if e != "" then e
+        elif stack % 16 != 0 then s"takes ${stack} bytes of stack arguments, not a multiple of 16"
+        else regs_error(results, 7, "returns in")
+    _ -> ""
+end imm_error
+
+// The vector forms the enums spell and the architecture has not.
+val NO_MUL64 = "multiplies lanes of 64 bits, which no instruction does"
+val NO_SMOV = "sign-extends a lane that fills its register"
+
+private lane_error(l: Lane, lane: u8) -> string =
+    if u32(lane) < 128 / lane_bits(l) then "" else s"names lane ${lane} of ${128 / lane_bits(l)}"
+
+// Why a vector constant's byte cannot be shifted by `sh` in a lane whose last byte is at `top`, or "".
+byte_shift(sh: u8, top: u8) -> string = if sh % 8 != 0 || sh > top then s"shifts its byte by ${sh}, not a multiple of 8 up to ${top}" else ""
+
+// Why a vector constant's byte cannot be shifted by `sh` with ones below it, or "".
+ones_shift(sh: u8) -> string = if sh == 8 || sh == 16 then "" else s"shifts ones in below its byte by ${sh}, not by 8 or 16"
+
+// Why an atomic cannot move `a`: only the zero-extending integer accesses `b`, `h`, `w` and `x` have
+// atomic forms.
+private atomic_access(a: Access) -> string =
+    if access_float(a) then "has no atomic form for a floating-point access"
+    else if access_signed(a) then "has no atomic form for a sign-extending access"
+    else ""
+
+// Whether `op` is one the frame pass makes, which sits in the prologue or epilogue.
+frame_op(op: MOp) -> bool = op match
+    MSubSp(_) -> true
+    MAddSp(_) -> true
+    MSaveRegs(_, _, _, _) -> true
+    MLoadRegs(_, _, _, _) -> true
+    MSetFp(_) -> true
+    MProbe(_) -> true
+    MSpFromFp(_) -> true
+    _ -> false
+
+// An offset `what` is from `sp` or `x29` (`sets sp 24 bytes below x29`): a 12-bit immediate, a
+// multiple of 16 so `sp` stays aligned.
+private sp_offset(n: u32, what: string) -> string
+    if n % 16 != 0 then return s"${what} ${n} bytes away, not a multiple of 16"
+
+    if is_arith_imm(u64(n)) then "" else s"${n} is not a 12-bit immediate, shifted by 0 or 12"
+
+private sp_move(n: u32) -> string
+    if n % 16 != 0 then return s"moves sp by ${n} bytes, not a multiple of 16"
+
+    if is_arith_imm(u64(n)) then "" else s"${n} is not a 12-bit immediate, shifted by 0 or 12"
+
+private pair_error(a: PReg, b: PReg, off: i64, wb: Wb) -> string
+    val bad_a = a > 30 && !is_vreg(a)
+    val bad = if bad_a then a else b
+
+    if bad_a || (b != NOREG && b > 30 && !is_vreg(b)) then return s"names x${bad}, not x0–x30 or d0–d31"
+
+    if a == b then return s"names ${preg_name(a, RcGpr64)} twice"
+
+    if b != NOREG && is_vreg(a) != is_vreg(b) then return s"pairs ${preg_name(a, RcGpr64)} with ${preg_name(b, RcGpr64)}, registers of two files"
+
+    if b == NOREG
+        val fits = if wb == WbNone then is_mem_offset(off, 8) else off >= -256 && off <= 255
+
+        return if fits then "" else s"offset ${off} is out of range for 8 bytes"
+
+    if off % 8 == 0 && off >= -512 && off <= 504 then "" else s"offset ${off} is out of range for a pair of registers"
+
+private move_shift(sz: Sz, sh: u8) -> string
+    if sh % 16 == 0 && u32(sh) < sz_bits(sz) then return ""
+
+    if sz == SzW then s"shifts by ${sh}, not 0 or 16" else s"shifts by ${sh}, not 0, 16, 32 or 48"
+
+private logical(sz: Sz, v: u64) -> string =
+    if low(v, sz_bits(sz)) == v && is_logical_imm(v, sz_bits(sz)) then "" else s"${hex(v)} is not a logical immediate of ${sz_bits(sz)} bits"
+
+private arith(sz: Sz, v: u64) -> string = if is_arith_imm(v) then "" else s"${v} is not a 12-bit immediate, shifted by 0 or 12"
+
+private shift_amount(sz: Sz, amount: u8) -> string = if u32(amount) < sz_bits(sz) then "" else s"shifts by ${amount}, not below ${sz_bits(sz)}"
+
+private scale_error(sh: u8, bytes: u32) -> string =
+    if sh == 0 || sh == log2(u64(bytes)) then "" else s"scales its index by ${sh}, not 0 or ${log2(u64(bytes))}"
+
+private mode_error(m: AMode, bytes: u32) -> string = m match
+    AmOff(off) -> if is_mem_offset(off, bytes) then "" else s"offset ${off} is out of range for ${bytes} bytes"
+    AmIdx(sh) -> scale_error(sh, bytes)
+    AmExt(_, sh) -> scale_error(sh, bytes)
+    AmFrame(_, _) -> ""
+
+// A register of `regs` that carries nothing across a boundary, said: a general one above `top`, or a
+// floating-point one above `d7`.
+private regs_error(regs: Buf[PReg], top: PReg, what: string) -> string
+    for r in regs
+        if is_vreg(r)
+            if r >= V0 + 8 then return s"${what} d${r - V0}, not d0–d7"
+        elif r > top
+            return s"${what} x${r}, not x0–x${top}"
+
+    ""
+
+// `0x1fff`.
+hex(v: u64) -> string = "0x" + fmt.hex(v)
+
+// Every error of `f`, at level A64 beside `m`, one a line; "" when there is none. Once the skeleton and
+// the level's rules hold, every use of the flags and of the floating-point registers finds a value
+// (`docs/mir.md § SSA in MIR`, D992, D1182): before allocation a clobber between a setter and its use in
+// one block is the allocator's to repair, and the allocated stage's checker refuses it.
+verify_mir(m: &Module, f: &MFunc) -> string
+    var out: Buf[VerifyError] = buf()
+
+    verify_func(m, f, out)
+
+    if out.is_empty()
+        for sf in stateFaults[A64T](f, false)
+            val n = f.inst_at(sf.inst)
+            val loc = if n.loc.ix() < f.locs.len() then f.loc_at(f.first_place(n.loc)) else Loc(0, 0, 0)
+
+            out.push(VerifyError(f.name, Some(sf.inst), mword(n.op), loc, sf.message))
+
+    var b = str_builder()
+
+    for k in 0..<out.len()
+        if k > 0 then b.push("\n")
+
+        b.push(error_text(out[k]))
+
+    b.finish()

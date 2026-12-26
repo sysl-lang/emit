@@ -1,0 +1,736 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{replace_all}
+import org.emitcode.ir.*
+import org.emitcode.interp.{run_func, default_options}
+
+// The module phase's trials and absorption (`inline.sysl`, D2465–D2469).
+
+// What the module phase at `level` with `costs` did to `text`: the calls inlined, the trials made and the
+// functions absorbed. Each rewrite is validated, the verifier must take the module after, and `@main`,
+// where there is one, must end as it did.
+private did(text: string, costs: Costs = unit_costs(), level: OptLevel = O1) -> string
+    val m = parsed(text)
+    val before = verify_text(m)
+
+    if before != "" then return s"verify before: ${before}"
+
+    val r = module_phase(m, level, costs)
+
+    if r.refused != "" then return s"refused: ${r.refused}"
+
+    val v = verify_text(m)
+
+    if v != "" then return s"verify: ${v}\n${print_module(m)}"
+
+    for f in m.funcs
+        if f.name == "main"
+            val a = run_func(parsed(text), "main", buf(), default_options()).text()
+            val b = run_func(m, "main", buf(), default_options()).text()
+
+            if a != b then return s"main ran ${a} before and ${b} after\n${print_module(m)}"
+
+    // Without validation a trial's body is the copy the callers receive (D2473): the module is the same.
+    val kept = parsed(text)
+    val q = module_phase(kept, level, costs, validation = validation_off())
+
+    if q.refused != "" then return s"refused without validation: ${q.refused}"
+
+    if print_module(kept) != print_module(m) then return s"without validation:\n${print_module(kept)}\nwith it:\n${print_module(m)}"
+
+    s"${r.inlined} ${r.trials} ${r.absorbed}"
+end did
+
+// `text` after the module phase at `-O1`, printed.
+private phased(text: string) -> string
+    val m = parsed(text)
+
+    module_phase(m, O1)
+    as_declared(m, text)
+
+// `ops(n)` and a `ret` of the last of them.
+private chain(n: usize) -> string = ops(n) + s"    ret %v${n - 1}\n"
+
+// `n` operations on `%x` and `%z`, none of which folds whatever number `%z` is, ending in value `%v<n-1>`.
+private ops(n: usize) -> string
+    var body = "    %v0 = xor %x, %z\n"
+
+    for k in 1..<n
+        val op = if k % 2 == 0 then s"xor %v${k - 1}, i32 ${k + 3}" else s"mul.wrap %v${k - 1}, %x"
+
+        body = body + s"    %v${k} = ${op}\n"
+
+    body
+
+// `n` products by `%z`, all of which are 0 when `%z` is.
+private zeroed(n: usize) -> string
+    var body = "    %v0 = mul.wrap %x, %z\n"
+
+    for k in 1..<n
+        body = body + s"    %v${k} = mul.wrap %v${k - 1}, %z\n"
+
+    body + s"    ret %v${n - 1}\n"
+
+// A function `@name` of two numbers with attributes `attrs`.
+private two(name: string, attrs: string, body: string) -> string = s"func @${name}(%x: i32, %z: i32) -> i32${attrs} {\n${body}}\n\n"
+
+// `@use`, exported, adding up what `calls` compute, each a call's text.
+private using(calls: Buf[string]) -> string
+    var out = "func @use(%a: i32, %b: i32) -> i32 export {\n    %s0 = add.wrap %a, %b\n"
+
+    for k in 0..<calls.len()
+        out = out + s"    %c${k} = ${calls[k]}\n    %s${k + 1} = xor %s${k}, %c${k}\n"
+
+    out + s"    ret %s${calls.len()}\n}\n"
+
+private use_of(calls: []const string) -> string
+    var out: Buf[string] = buf()
+
+    for c in calls
+        out.push(c)
+
+    using(out)
+
+// -- trial ------------------------------------------------------------------------------------------
+
+// A call of `(i32, i32) -> i32` costs 5: 2, two arguments and a result. An exported callee stays whatever
+// happens, so its body must come to no more than the call. One that dissolves does, one that does not is
+// left, and one that costs its call already is taken without asking.
+@test
+trial_takes_a_body_the_caller_dissolves_and_leaves_one_it_does_not()
+    assert_eq(did("emit 1\n\n" + two("f", " export", zeroed(8)) + use_of(["call @f(%a, i32 0)"])), "1 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " export", chain(8)) + use_of(["call @f(%a, i32 9)"])), "0 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " export", chain(6)) + use_of(["call @f(%a, i32 9)"])), "0 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " export", chain(5)) + use_of(["call @f(%a, i32 9)"])), "1 0 0")
+
+// What the caller is left holding is the bodies optimised with it, the callee kept as it was.
+@test
+trial_leaves_the_caller_with_the_body_in_it()
+    val f = two("f", " export", zeroed(6))
+
+    assert_eq(phased("emit 1\n\n" + f + use_of(["call @f(%a, i32 0)"])).contains("call @f"), false)
+    assert(phased("emit 1\n\n" + f + use_of(["call @f(%a, i32 0)"])).contains("inlined 1 = @f"))
+    assert(phased("emit 1\n\n" + f + use_of(["call @f(%a, i32 0)"])).contains(f.trim()))
+
+// A function that was tried is itself taken by its callers, and the copy they get is the one with the bodies its trial
+// left it: here `@mid` is `@f` dissolved, or `@g`'s call.
+@test
+trial_leaves_its_result_for_the_callers()
+    val mid = (call: string) -> "func @mid(%x: i32, %z: i32) -> i32 export {\n    %y = " + call + "\n    ret %y\n}\n\n"
+    val top = use_of(["call @mid(%a, %b)", "call @mid(%b, %a)"])
+    val won = "emit 1\n\n" + two("f", " export", zeroed(8)) + mid("call @f(%x, i32 0)") + top
+    val lost = "emit 1\n\n" + two("g", " export", chain(8)) + mid("call @g(%x, i32 9)") + top
+
+    assert_eq(did(won), "3 1 0")
+    assert(!phased(won).contains("call"))
+    assert_eq(did(lost), "2 1 0")
+    assert_eq(phased(lost).split("call @g(").len, 4)
+
+// A trial's sessions are audited: a refusal there stops the phase, and the module is as it was. Nothing calls `@use`, so
+// only its trial optimises it.
+@test
+trial_a_refused_audit_stops_the_phase()
+    val text = "emit 1\n\n" + two("f", " export", chain(8)) +
+        "func @use(%a: i8, %b: i8, %c: i32) -> i8 export {\n    %x = add.wrap %a, %b\n    %y = call @f(%c, i32 9)\n    %z = trunc.wrap i8, %y\n    %w = xor %x, %z\n    ret %w\n}\n"
+    val m = parsed(text)
+    val r = module_phase(m, O1, unit_costs(), true, grows(), validation_off())
+
+    assert_eq(r.refused, "internal error (a bug in EMIT, not in the program): the union audit refuses the graph of @use: g5: rule 'grows' does not make g4 of g2")
+    assert_eq(r.inlined, 0)
+    assert_eq(as_declared(m, text), print_module(parsed(text)))
+
+// Two calls cost 10 and the callee goes with them, so a body `b` stays while `2b <= 10 + b`: 10 does and
+// 11 does not. Exported, called by another function too, `used` or named by an address, it does not go.
+@test
+trial_counts_the_callee_that_goes_with_its_calls()
+    val calls = use_of(["call @f(%a, i32 9)", "call @f(%b, i32 9)"])
+    val other = "\nfunc @other(%a: i32, %b: i32) -> i32 export {\n    %r = call @f(%a, %b)\n    ret %r\n}\n"
+
+    assert_eq(did("emit 1\n\n" + two("f", "", chain(10)) + calls), "2 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", "", chain(11)) + calls), "0 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " export", chain(10)) + calls), "0 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " used", chain(10)) + calls), "0 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", "", chain(10)) + calls + other), "0 1 0")
+    assert_eq(did("emit 1\n\nglobal @fp : ptr = @f, align 8, export\n\n" + two("f", "", chain(10)) + calls), "0 1 0")
+
+// A body past four times its call's cost at `-O1`, and eight at `-O2`, is not asked about.
+@test
+trial_asks_only_about_a_body_within_reach()
+    val f = (n: usize) -> "emit 1\n\n" + two("f", " export", chain(n)) + use_of(["call @f(%a, i32 9)"])
+
+    assert_eq(did(f(20)), "0 1 0")
+    assert_eq(did(f(21)), "0 0 0")
+    assert_eq(did(f(40), unit_costs(), O2), "0 1 0")
+    assert_eq(did(f(41), unit_costs(), O2), "0 0 0")
+
+// A call is asked about when an argument is a number, a null, a struct by value or the caller's own
+// memory; a value the caller does not know, poison and a global's address tell the optimiser nothing.
+@test
+trial_asks_only_where_an_argument_tells_something()
+    val takes = (t: string, arg: string) -> "emit 1\n\nglobal @g : i32 = i32 0, align 4, export\n\n" +
+        s"func @f(%x: i32, %q: ${t}) -> i32 export {\n    %z = add.wrap %x, i32 1\n" + chain(8) + "}\n\n" +
+        s"func @use(%a: i32, %p: ${t}) -> i32 export {\n    slot $$s : 4 align 4\n\n    %m = addr $$s\n    store %a, %m, align 4\n" +
+        s"    %r = call @f(%a, ${arg})\n    ret %r\n}\n"
+
+    assert_eq(did(takes("i32", "%p")), "0 0 0")
+    assert_eq(did(takes("i32", "i32 3")), "0 1 0")
+    assert_eq(did(takes("f32", "f32 1")), "0 1 0")
+    assert_eq(did(takes("ptr", "ptr null")), "0 1 0")
+    assert_eq(did(takes("ptr", "%m")), "0 1 0")
+    assert_eq(did(takes("ptr", "@g")), "0 0 0")
+    assert_eq(did(takes("i32", "poison i32")), "0 0 0")
+
+// One telling call of a callee is enough to ask, whichever call it is.
+@test
+trial_asks_when_any_call_tells()
+    val f = "emit 1\n\n" + two("f", " export", chain(8))
+
+    assert_eq(did(f + use_of(["call @f(%a, %b)", "call @f(%b, i32 9)"])), "0 1 0")
+    assert_eq(did(f + use_of(["call @f(%a, i32 9)", "call @f(%b, %a)"])), "0 1 0")
+    assert_eq(did(f + use_of(["call @f(%a, %b)", "call @f(%b, %a)"])), "0 0 0")
+
+// When all of them together cost more, the half costing least beside their calls is tried, and so on.
+@test
+trial_halves_what_it_asks_until_it_pays()
+    val good = two("g", " export", zeroed(6))
+    val bad = two("h", " export", chain(19))
+
+    // Whichever is written first, and whichever is called first.
+    assert_eq(did("emit 1\n\n" + good + bad + use_of(["call @g(%a, i32 0)", "call @h(%a, i32 9)"])), "1 2 0")
+    assert_eq(did("emit 1\n\n" + bad + good + use_of(["call @h(%a, i32 9)", "call @g(%a, i32 0)"])), "1 2 0")
+    // Both dissolve: one trial takes them.
+    assert_eq(did("emit 1\n\n" + good + two("k", " export", zeroed(7)) + use_of(["call @g(%a, i32 0)", "call @k(%a, i32 0)"])), "2 1 0")
+
+// Three trials a caller at `-O1`, however many callees there are; at `-O2`, down to the last one.
+@test
+trial_stops_at_the_budget()
+    var fs = "emit 1\n\n"
+    var calls: Buf[string] = buf()
+
+    for k in 0..<8
+        fs = fs + two(s"f${k}", " export", chain(12 + usize(k)))
+        // Each works on a number of its own, so no two share an operation.
+        calls.push(s"call @f${k}(%a, i32 ${k + 9})")
+
+    assert_eq(did(fs + using(calls)), "0 3 0")
+    assert_eq(did(fs + using(calls), unit_costs(), O2), "0 4 0")
+
+// What a trial leaves in memory: `@f` hands its slot to `@keep`, and the rest of it folds.
+private keeping(size: string, use_body: string) -> string = "emit 1\n\ndecl @keep(ptr)\n\n" +
+    s"func @f(%x: i32, %z: i32) -> i32 export {\n    slot $$s : ${size} align 1\n\n    %p = addr $$s\n    call @keep(%p)\n" + zeroed(8) + "}\n\n" + use_body
+
+@test
+trial_bounds_what_a_body_adds_to_the_frame()
+    val use = use_of(["call @f(%a, i32 0)"])
+
+    assert_eq(did(keeping("256", use)), "1 1 0")
+    assert_eq(did(keeping("257", use)), "0 1 0")
+    assert_eq(did(keeping("18446744073709551615", use)), "0 1 0")
+
+// A caller that recurses, by itself or through another, keeps one frame a level, so a trial may add none.
+@test
+trial_adds_no_memory_to_a_recursive_caller()
+    val self_calling = "func @use(%a: i32, %b: i32) -> i32 export {\n    %c = call @f(%a, i32 0)\n    %d = call @use(%b, %c)\n    ret %d\n}\n"
+    val by_two = "func @use(%a: i32, %b: i32) -> i32 export {\n    %c = call @f(%a, i32 0)\n    %d = call @back(%b, %c)\n    ret %d\n}\n\n" +
+        "func @back(%a: i32, %b: i32) -> i32 export {\n    %d = call @use(%a, %b)\n    %e = xor %d, %a\n    ret %e\n}\n"
+
+    assert_eq(did(keeping("1", self_calling)), "0 1 0")
+    assert_eq(did(keeping("1", by_two)), "0 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " export", zeroed(8)) + self_calling), "1 1 0")
+    assert_eq(did("emit 1\n\n" + two("f", " export", zeroed(8)) + by_two), "1 1 0")
+
+// A struct helper called twice, whose body costs more than its call where addresses do not fold: its
+// loads and stores of the structs all go, and `@main` is left with its answer.
+private val SUMS = "emit 1\n\n" +
+    "layout %v2 = struct { i32 @0, i32 @4 } size 8 align 4\n\n" +
+    "func @sum(%a: byval %v2, %b: byval %v2) -> sret %v2 into %out export {\n" +
+    "    %ax = load i32, %a, align 4\n    %bx = load i32, %b, align 4\n    %x = add.wrap %ax, %bx\n    store %x, %out, align 4\n" +
+    "    %ay.p = ptr.add.inbounds %a, i64 4\n    %ay = load i32, %ay.p, align 4\n    %by.p = ptr.add.inbounds %b, i64 4\n" +
+    "    %by = load i32, %by.p, align 4\n    %y = add.wrap %ay, %by\n    %oy = ptr.add.inbounds %out, i64 4\n    store %y, %oy, align 4\n    ret\n}\n\n" +
+    "func @main() -> i32 export {\n    slot $p : 8 align 4\n    slot $r : 8 align 4\n\n" +
+    "    %p = addr $p\n    store i32 1, %p, align 4\n    %p4 = ptr.add.inbounds %p, i64 4\n    store i32 2, %p4, align 4\n" +
+    "    %r = addr $r\n    call @sum(%p, %p) into %r\n    call @sum(%r, %p) into %r\n" +
+    "    %rx = load i32, %r, align 4\n    %r4 = ptr.add.inbounds %r, i64 4\n    %ry = load i32, %r4, align 4\n    %s = mul.wrap %rx, %ry\n    ret %s\n}\n"
+
+@test
+trial_dissolves_a_struct_helper_called_twice()
+    assert_eq(did(SUMS), "2 1 0")
+
+    val m = parsed(SUMS)
+
+    module_phase(m, O1)
+    assert_eq(optimise(m, O1, (name: string) -> verify_text(m)), "")
+    assert(as_declared(m, SUMS).ends_with("func @main() -> i32 export {\n    inlined 1 = @sum\n    inlined 2 = @sum\n\n    ret i32 18\n}\n"))
+
+// -- what a caller costs -----------------------------------------------------------------------------
+
+// A call costs what `call_cost` says, a `copy` a load and a store a word and a `fill` a store a word: at
+// least one, and one where the length is not known.
+@test
+trial_function_costs()
+    val cost = (body: string) ->
+        val m = parsed("emit 1\n\ndecl @g(i32, i32) -> i32\n\nfunc @f(%p: ptr, %q: ptr, %n: i64, %x: i32) {\n" + body + "    ret\n}\n")
+
+        function_cost(m, m.funcs[1], unit_costs())
+
+    assert_eq(cost(""), 0)
+    assert_eq(cost("    %y = call @g(%x, %x)\n"), 5)
+    assert_eq(cost("    %y = call.indirect (i32) -> i32, %p(%x)\n"), 4)
+    assert_eq(cost("    %y = add.wrap %x, %x\n"), 1)
+    assert_eq(cost("    copy %p, %q, i64 0, align 1\n"), 2)
+    assert_eq(cost("    copy %p, %q, i64 1, align 1\n"), 2)
+    assert_eq(cost("    copy %p, %q, i64 8, align 1\n"), 2)
+    assert_eq(cost("    copy %p, %q, i64 9, align 1\n"), 4)
+    assert_eq(cost("    copy %p, %q, i64 24, align 1\n"), 6)
+    assert_eq(cost("    copy %p, %q, %n, align 1\n"), 2)
+    assert_eq(cost("    fill %p, i8 0, i64 0, align 1\n"), 1)
+    assert_eq(cost("    fill %p, i8 0, i64 8, align 1\n"), 1)
+    assert_eq(cost("    fill %p, i8 0, i64 9, align 1\n"), 2)
+    assert_eq(cost("    fill %p, i8 0, %n, align 1\n"), 1)
+
+// The slots an operation names, each once; one nothing names takes nothing, and a sum past a `u64` is the
+// most it holds.
+@test
+trial_frame_bytes()
+    val bytes = (body: string) -> frame_bytes(parsed("emit 1\n\nfunc @f() {\n    slot $a : 4 align 4\n    slot $b : 100 align 4\n    slot $c : 18446744073709551615 align 1\n    slot $z : 0 align 1\n\n" + body + "    ret\n}\n").funcs[0])
+
+    assert_eq(bytes(""), 0)
+    assert_eq(bytes("    %p = addr $a\n    %q = addr $a\n"), 4)
+    assert_eq(bytes("    %p = addr $a\n    %q = addr $b\n"), 104)
+    assert_eq(bytes("    %p = addr $z\n"), 0)
+    assert_eq(bytes("    %p = addr $a\n    %q = addr $c\n"), 0xffffffffffffffff)
+
+// Who calls each function, and which go with their calls.
+@test
+trial_callers()
+    val m = parsed("emit 1\n\n" +
+        "layout %pair = struct { ptr @0, ptr @8 } size 16 align 8\n\n" +
+        "global @one : ptr = @in_init, align 8\nglobal @both : %pair = { 8: @in_piece }, align 8\n\n" +
+        "decl @out()\n\nfunc @plain() {\n    ret\n}\n\nfunc @twice() {\n    ret\n}\n\nfunc @shared() {\n    ret\n}\n\nfunc @tailed() {\n    ret\n}\n\n" +
+        "func @in_init() {\n    ret\n}\n\nfunc @in_piece() {\n    ret\n}\n\nfunc @in_body() {\n    ret\n}\n\nfunc @kept() used {\n    ret\n}\n\n" +
+        "func @seen() export {\n    ret\n}\n\nfunc @never() {\n    ret\n}\n\n" +
+        "func @a() -> ptr export {\n    call @plain()\n    call @twice()\n    call @twice()\n    call @shared()\n    call @out()\n    call @in_init()\n    ret @in_body\n}\n\n" +
+        "func @b() export {\n    call @shared()\n    call @seen()\n    call @kept()\n    tail call @tailed()\n}\n")
+    val c = callers_of(m)
+    var got: Buf[string] = buf()
+
+    for k in 0..<m.funcs.len()
+        val who = if c.only[k] == NONE then "-" else m.funcs[usize(c.only[k])].name
+
+        got.push(s"${m.funcs[k].name} ${c.calls[k]} ${who} ${c.goes[k]}")
+
+    assert_eq(got.join("\n"), "out 1 a false\nplain 1 a true\ntwice 2 a true\nshared 2 - true\ntailed 0 - false\nin_init 1 a false\nin_piece 0 - false\n" +
+        "in_body 0 - false\nkept 1 b false\nseen 1 b false\nnever 0 - true\na 0 - false\nb 0 - false")
+
+@test
+trial_budgets()
+    val a = budget_of(O1)
+    val b = budget_of(O2)
+
+    assert_eq(s"${a.trials} ${a.reach} ${a.merged} ${a.frame}", "3 4 2000 256")
+    assert_eq(s"${b.trials} ${b.reach} ${b.merged} ${b.frame}", "6 8 4000 256")
+    // Code grows for speed at `-O2` alone (D2590, D2592, D2594).
+    assert_eq(s"${a.growth} ${a.share} ${a.whole} ${a.spread}", "0 0 0 0")
+    assert_eq(s"${b.growth} ${b.share} ${b.whole} ${b.spread}", "120 30 128 64")
+
+// -- growth for speed ----------------------------------------------------------------------------------
+
+// `@f` of `n` operations, exported, and what `use` does with it, at `level`.
+private grown(n: usize, use: string, level: OptLevel) -> string = did("emit 1\n\n" + two("f", " export", chain(n)) + use, unit_costs(), level)
+
+// A call in a loop is asked about at `-O2` though its arguments tell nothing, and its body taken where a run of the
+// loop saves as much as the code grows; `-O1` never grows the code (D2590, D2591).
+@test
+growth_a_call_in_a_loop()
+    assert_eq(grown(20, round(ONE), O1), "0 0 0")
+    assert_eq(grown(20, round("call @f(%n, i32 9)"), O1), "0 1 0")
+    assert_eq(grown(20, round("call @f(%n, %b)"), O2), "1 1 0")
+    assert_eq(grown(20, round("call @f(%n, i32 9)"), O2), "1 1 0")
+    assert_eq(grown(40, round("call @f(%n, %b)"), O2), "1 1 0")
+    // Past the reach it is not asked about.
+    assert_eq(grown(41, round("call @f(%n, %b)"), O2), "0 0 0")
+
+// A body with a loop of its own does far more than its call costs, so there is nothing to win by it.
+@test
+growth_not_for_a_body_whose_loop_is_its_work()
+    val text = (body: string) -> "emit 1\n\n" + two("f", " export", body) + round("call @f(%n, %b)")
+
+    assert_eq(did(text(chain(12)), unit_costs(), O2), "1 1 0")
+    assert_eq(did(text(DOWN), unit_costs(), O2), "0 1 0")
+
+// Outside a loop a call is one run: its body is taken where it costs no more than two calls.
+@test
+growth_a_call_that_runs_once()
+    assert_eq(grown(10, use_of(["call @f(%a, i32 9)"]), O1), "0 1 0")
+    assert_eq(grown(10, use_of(["call @f(%a, i32 9)"]), O2), "1 1 0")
+    assert_eq(grown(11, use_of(["call @f(%a, i32 9)"]), O2), "0 1 0")
+    // Its arguments tell nothing and it is in no loop: it is not asked about.
+    assert_eq(grown(10, use_of([ONE]), O2), "0 0 0")
+
+// One caller grows by no more than `growth`: four bodies would be 35 each, and two are.
+@test
+growth_of_one_caller_has_a_limit()
+    var fs = "emit 1\n\n"
+    var body = ""
+
+    for k in 0..<4
+        fs = fs + two(s"f${k}", " export", chain(40))
+        body = body + s"        %c${k} = call @f${k}(%n, %u${k})\n        %u${k + 1} = xor %u${k}, %c${k}\n"
+
+    val use = "func @use(%a: i32, %b: i32) -> i32 export {\n    %r = loop 'o (%n = i32 0, %u0 = i32 0) -> i32 {\n" + body +
+        "        %n2 = add.wrap %n, i32 1\n        %d = cmp.sge %n2, %b\n        if %d {\n            break 'o %u4\n        }\n        continue 'o %n2, %u4\n    }\n    ret %r\n}\n"
+
+    assert_eq(did(fs + use, unit_costs(), O2), "2 2 0")
+
+// The callers of a module share what it may grow by: of twenty that would each take a body, some do.
+@test
+growth_of_a_module_has_a_limit()
+    var text = "emit 1\n\n"
+
+    for k in 0..<20
+        text = text + two(s"f${k}", " export", chain(40)) + replace_all(round(s"call @f${k}(%n, %b)"), "@use", s"@use${k}") + "\n"
+
+    val m = parsed(text)
+    val r = module_phase(m, O2, unit_costs())
+
+    assert_eq(r.refused, "")
+    assert(r.inlined > 0 && r.inlined < 20)
+
+// A function that calls itself is not worth its code in a loop: one call of many would go (D2591).
+@test
+growth_takes_no_recursive_body()
+    val again = ops(8) + "    %e = cmp.eq %z, i32 0\n    if %e {\n        ret %v7\n    }\n    %y = sub.wrap %z, i32 1\n    %q = call @f(%x, %y)\n    %w = sub.wrap %v7, %q\n    ret %w\n"
+    val text = (arg: string) -> "emit 1\n\n" + two("f", " export", again) + round(s"call @f(%n, ${arg})")
+
+    assert_eq(did(text("%b"), unit_costs(), O2), "0 0 0")
+    // Asked about for its argument, and refused.
+    assert_eq(did(text("i32 9"), unit_costs(), O2), "0 1 0")
+
+    // Nor through another function, whose call stays as cheap as any to look at.
+    val both = "emit 1\n\n" + two("f", " export", replace_all(again, "call @f", "call @g")) + two("g", " export", again) + round("call @f(%n, i32 9)")
+
+    assert_eq(did(both, unit_costs(), O2), "0 1 0")
+
+// -- absorption ---------------------------------------------------------------------------------------
+
+// `%x` where `%z` is 0, and eight operations where it is not: an `if`, which goes when `%z` is a number.
+private val SIDED = "    %c = cmp.eq %z, i32 0\n    %r = if %c -> i32 {\n        yield %x\n    } else {\n" + ops(8) + "        yield %v7\n    }\n    ret %r\n"
+
+// `%x` times `%z`, times one less, and so on down to 1: a loop.
+private val DOWN = "    %r = loop 'l (%i = %z, %s = %x) -> i32 {\n        %s2 = mul.wrap %s, %i\n        %j = sub.wrap %i, i32 1\n        %d = cmp.eq %j, i32 0\n" +
+    "        if %d {\n            break 'l %s2\n        }\n        continue 'l %j, %s2\n    }\n    ret %r\n"
+
+// `@use`, exported, adding up what `call` gives, `%b` times over.
+private round(call: string) -> string = "func @use(%a: i32, %b: i32) -> i32 export {\n    %r = loop 'o (%n = i32 0, %t = i32 0) -> i32 {\n" +
+    s"        %c = ${call}\n        %t1 = mul.wrap %t, i32 31\n        %t2 = add.wrap %t1, %c\n        %n2 = add.wrap %n, i32 1\n        %d = cmp.sge %n2, %b\n" +
+    "        if %d {\n            break 'o %t2\n        }\n        continue 'o %n2, %t2\n    }\n    ret %r\n}\n"
+
+// A call that leaves its loop runs once, where the body would run each time round: it stays a call, whatever the
+// two cost written down (D2546).
+@test
+trial_leaves_a_call_that_leaves_its_loop()
+    val loops = (body: string, use: string) -> did("emit 1\n\n" + two("f", " export", body) + use)
+
+    // In no loop, or given what the loop changes, the body dissolves and is taken.
+    assert_eq(loops(SIDED, use_of(["call @f(%a, i32 0)"])), "1 1 0")
+    assert_eq(loops(SIDED, round("call @f(%n, i32 0)")), "1 1 0")
+    assert_eq(loops(SIDED, round("call @f(%a, i32 0)")), "0 0 0")
+    // One straight block leaves the loop as well as its call does.
+    assert_eq(loops(zeroed(8), round("call @f(%a, i32 0)")), "1 1 0")
+    // What does more than compute stays where it is.
+    val writes = "emit 1\n\nglobal @g : i32 = i32 0, align 4, export\n\n" + two("f", " export", "    store %x, @g, align 4\n" + SIDED)
+
+    assert_eq(did(writes + round("call @f(%a, i32 0)")), "1 1 0")
+
+    // Nor does it leave a loop that comes apart around it.
+    val once = "func @use(%a: i32) -> i32 export {\n    %r = loop 'o (%n = i32 0) -> i32 {\n        %c = call @f(%a, i32 0)\n        %d = cmp.eq i32 1, i32 1\n        if %d {\n            break 'o %c\n        }\n        continue 'o i32 1\n    }\n    ret %r\n}\n"
+
+    assert_eq(did(writes + once), "1 1 0")
+
+// The same of a function one call names, for which there is no trial.
+@test
+absorb_leaves_a_call_that_leaves_its_loop()
+    val loops = (body: string, use: string) -> did("emit 1\n\n" + two("f", "", body) + use)
+
+    assert_eq(loops(DOWN, use_of(["call @f(%a, %b)"])), "0 0 1")
+    assert_eq(loops(DOWN, round("call @f(%n, %b)")), "0 0 1")
+    assert_eq(loops(DOWN, round("call @f(%a, %b)")), "0 0 0")
+    assert_eq(loops(chain(30), round("call @f(%a, %b)")), "0 0 1")
+
+private val ONE: string = "call @f(%a, %b)"
+
+// A body one call names is written there however much it costs and whatever its arguments are.
+@test
+absorb_takes_a_function_called_once()
+    assert_eq(did("emit 1\n\n" + two("f", "", chain(100)) + use_of([ONE])), "0 0 1")
+
+    val text = "emit 1\n\n" +
+        "func @f(%x: i32, %z: i32) -> i32 file \"t.c\" {\n    %a = mul.wrap %x, %z  #2:3\n    %b = xor %a, i32 5  #2:4\n    %c = mul.wrap %b, %z  #2:5\n" +
+        "    %d = xor %c, i32 6  #2:6\n    %e = mul.wrap %d, %z  #2:7\n    %g = xor %e, i32 7  #2:8\n    ret %g  #2:9\n}\n\n" +
+        "func @main() -> i32 export file \"t.c\" {\n    %v = call @f(i32 2, i32 3)  #5:7\n    ret %v  #5:3\n}\n"
+
+    assert_eq(did(text), "0 0 1")
+    assert_eq(phased(text), "emit 1\n\nfunc @main() -> i32 export file \"t.c\" {\n    inlined 1 = @f  #5:7\n\n" +
+        "    %a = mul.wrap i32 2, i32 3  #2:3 in 1\n    %b = xor %a, i32 5  #2:4 in 1\n    %c = mul.wrap %b, i32 3  #2:5 in 1\n" +
+        "    %d = xor %c, i32 6  #2:6 in 1\n    %e = mul.wrap %d, i32 3  #2:7 in 1\n    %g = xor %e, i32 7  #2:8 in 1\n    ret %g  #5:3\n}\n")
+
+// Two calls, in one function or in two, leave it; so does whatever else names it, and what may never be
+// inlined.
+@test
+absorb_leaves_a_function_something_else_names()
+    val f = (attrs: string) -> two("f", attrs, chain(30))
+    val use = use_of([ONE])
+
+    assert_eq(did("emit 1\n\n" + f("") + use_of([ONE, "call @f(%b, %a)"])), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f("") + use + "\nfunc @other(%a: i32) -> i32 export {\n    %r = call @f(%a, %a)\n    ret %r\n}\n"), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f("") + use + "\nfunc @other(%a: i32) -> i32 export {\n    tail call @f(%a, %a)\n}\n"), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f("") + use + "\nfunc @other() -> ptr export {\n    ret @f\n}\n"), "0 0 0")
+    assert_eq(did("emit 1\n\nglobal @fp : ptr = @f, align 8, export\n\n" + f("") + use), "0 0 0")
+    // A label's address and the distance of two name the function as its own address does.
+    assert_eq(did("emit 1\n\nglobal @t : ptr = label(@f, 0), align 8, export\n\n" + f("") + use), "0 0 0")
+    assert_eq(did("emit 1\n\nglobal @d : i32 = i32 label.diff(@f, 1, 0), align 4, export\n\n" + f("") + use), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f(" export") + use), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f(" weak") + use), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f(" used") + use), "0 0 0")
+    assert_eq(did("emit 1\n\n" + f(" inline.never") + use), "0 0 0")
+
+@test
+absorb_leaves_a_variadic_function_and_one_with_a_tail_call()
+    assert_eq(did("emit 1\n\nfunc @f(%x: i32, ...) -> i32 {\n    %z = add.wrap %x, i32 1\n" + chain(30) + "}\n\nfunc @use(%a: i32) -> i32 export {\n    %r = call @f(%a)\n    ret %r\n}\n"), "0 0 0")
+    assert_eq(did("emit 1\n\ndecl @g(i32, i32) -> i32\n\n" + two("f", "", ops(30) + "    tail call @g(%x, %v29)\n") + use_of([ONE])), "0 0 0")
+
+// A `tail call` is the one mention: it is not a call a body replaces.
+@test
+absorb_leaves_a_tail_call_site()
+    assert_eq(did("emit 1\n\n" + two("f", "", chain(30)) + "func @use(%a: i32, %b: i32) -> i32 export {\n    tail call @f(%a, %b)\n}\n"), "0 0 0")
+
+// `@g` and `@f` call each other, and `@f` has no other caller: it stays, an edge inside a component.
+@test
+absorb_never_along_a_recursive_edge()
+    val f = "func @f(%x: i32, %z: i32) -> i32 {\n    %y = call @g(%x, %z)\n" + chain(30) + "}\n\n"
+    val g = "func @g(%x: i32, %z: i32) -> i32 export {\n    %y = call @f(%z, %x)\n" + chain(30) + "}\n\n"
+
+    assert_eq(did("emit 1\n\n" + f + g), "0 0 0")
+    assert_eq(did("emit 1\n\n" + two("f", "", "    %y = call @f(%z, %x)\n" + chain(30)) + "func @use() export {\n    ret\n}\n"), "0 0 0")
+
+// Callees first: a chain ends up whole in the one function that stays.
+@test
+absorb_takes_a_chain()
+    val h = two("h", "", chain(30))
+    val g = "func @g(%x: i32, %z: i32) -> i32 {\n    %y = call @h(%z, %x)\n" + chain(30) + "}\n\n"
+
+    assert_eq(did("emit 1\n\n" + h + g + use_of(["call @g(%a, %b)"])), "0 0 2")
+    assert_eq(did("emit 1\n\n" + use_of(["call @g(%a, %b)"]) + "\n" + g + h), "0 0 2")
+
+// A location of several places is one location in every caller up a chain, however long: a location left behind by each
+// step of the fusing would be fused again at each call, and their number would grow by a factor a call.
+@test
+absorb_a_chain_brings_each_fused_location_once()
+    var text = "emit 1\n\nfunc @f0(%x: i32) -> i32 file \"t.c\" {\n    %y = mul.wrap %x, %x  #{1:1, 1:2, 1:3, 1:4, 1:5}\n    ret %y\n}\n\n"
+
+    for k in 1..<7
+        text = text + s"func @f${k}(%x: i32) -> i32 file \"t.c\" {\n    %y = call @f${k - 1}(%x)  #${k + 1}:1\n    ret %y\n}\n\n"
+
+    val m = parsed(text + "func @use(%a: i32) -> i32 export file \"t.c\" {\n    %y = call @f6(%a)  #9:1\n    ret %y\n}\n")
+
+    assert_eq(absorb_calls(m, O1, unit_costs()), ("", 7))
+
+    val f = m.funcs[7]
+    var fused = 0
+
+    for l in f.locs
+        if l.is_fused() then fused += 1
+
+    assert_eq(f.name, "use")
+    assert_eq(f.scopes.len(), 7)
+    assert_eq(fused, 1)
+    assert_eq(f.fused.len(), 5)
+
+// How many entries `f`'s tables of locations and scopes have.
+private entries(f: &Function) -> usize = f.locs.len() + f.fused.len() + f.scopes.len()
+
+// `@f<n>` calls `@f<n-1>` twice and folds to what it folds to, so each level has one operation, from twice as many
+// places as the one below. What a body brings is bounded by its operations (D2474), so the tables grow with the depth
+// and do not double with it.
+@test
+inline_a_doubling_chain_brings_a_bounded_table()
+    val chain_of = (n: int) ->
+        var text = "emit 1\n\nfunc @f0(%x: i32) -> i32 file \"t.c\" {\n    %y = mul.wrap %x, i32 3  #1:1\n    ret %y  #1:2\n}\n\n"
+
+        for k in 1..n
+            text = text + s"func @f${k}(%x: i32) -> i32 file \"t.c\" {\n    %a = call @f${k - 1}(%x)  #${k + 1}:1\n    %b = call @f${k - 1}(%x)  #${k + 1}:2\n    %y = and %a, %b  #${k + 1}:3\n    ret %y  #${k + 1}:4\n}\n\n"
+
+        val m = parsed(text + s"func @use(%a: i32) -> i32 export file \"t.c\" {\n    %y = call @f${n}(%a)  #99:1\n    ret %y  #99:2\n}\n")
+
+        assert_eq(module_phase(m, O1, validation = validation_off()).refused, "")
+        assert_eq(verify_text(m), "")
+        assert_eq(m.funcs.len(), 1)
+        m.funcs[0]
+
+    // Every body here has two operations, so `@use` may hold 3 times 64 entries, the scope of its call and its own 3
+    // locations. Eight levels are past that where the number doubles, and still small.
+    for n in [4, 6, 8]
+        assert(entries(chain_of(n)) <= 3 * 64 + 4)
+
+// `@f` has two operations, so a budget of `n` lets its copy bring `3n` entries. Its whole table is 13: 8 locations (one is
+// `nowhere`), 3 members of a set and 2 scopes. What its operations name is 10, without `@h` and its call. Over that, the
+// first place of the set comes alone, in the scope it was in.
+@test
+inline_a_body_over_its_places_brings_the_first_of_each()
+    val text = "emit 1\n\nfunc @f(%x: i32) -> i32 file \"t.c\" {\n    inlined 1 = @g  #8:1\n    inlined 2 = @h  #8:2\n\n" +
+        "    %y = mul.wrap %x, %x  #{2:1 in 1, 3:1, 4:1}\n    ret %y  #5:1\n}\n\n" +
+        "func @use(%a: i32) -> i32 export file \"t.c\" {\n    %y = call @f(%a)  #9:1\n    ret %y  #9:2\n}\n"
+    val with_places = (places: usize) ->
+        val m = parsed(text)
+        var bodies: Buf[Option[&Function]] = buf()
+
+        bodies.push(Some(m.funcs[0]))
+        bodies.push(None)
+
+        var take: Buf[bool] = buf()
+
+        take.push(true)
+        take.push(false)
+        m.funcs[1] = inlined_into(m, m.funcs[1], take, bodies, places).0
+        assert_eq(verify_text(m), "")
+        print_module(m).split("func @use")[1]
+
+    val head = "(%a: i32) -> i32 export file \"t.c\" {\n    inlined 1 = @f  #9:1\n    inlined 2 = @g  #8:1 in 1\n"
+    val tail = "    ret %y  #9:2\n}\n"
+
+    assert_eq(with_places(5), head + "    inlined 3 = @h  #8:2 in 1\n\n    %y = mul.wrap %a, %a  #{2:1 in 2, 3:1 in 1, 4:1 in 1}\n" + tail)
+    assert_eq(with_places(4), head + "\n    %y = mul.wrap %a, %a  #{2:1 in 2, 3:1 in 1, 4:1 in 1}\n" + tail)
+    assert_eq(with_places(3),head + "\n    %y = mul.wrap %a, %a  #2:1 in 2\n" + tail)
+
+// A small function goes to each of its callers before the large one it calls could make it large.
+@test
+absorb_waits_for_the_small_functions()
+    val f = two("f", "", chain(30))
+    val small = "func @small(%x: i32, %z: i32) -> i32 {\n    %r = call @f(%x, %z)\n    ret %r\n}\n\n"
+
+    assert_eq(did("emit 1\n\n" + f + small + use_of(["call @small(%a, %b)", "call @small(%b, %a)"])), "2 0 0")
+    assert_eq(did("emit 1\n\n" + f + small + use_of(["call @small(%a, %b)"])), "1 0 1")
+
+// A call in code no path reaches is not a call to write a body at: that code goes, and the callee with it.
+@test
+absorb_nothing_at_an_unreached_call()
+    val text = "emit 1\n\n" + two("f", "", chain(30)) + "func @use(%a: i32, %b: i32) -> i32 export {\n    ret %a\n^dead:\n    %r = call @f(%a, %b)\n    ret %r\n}\n"
+
+    assert_eq(did(text), "0 0 0")
+    assert_eq(phased(text), "emit 1\n\nfunc @use(%a: i32, %b: i32) -> i32 export {\n    ret %a\n}\n")
+
+// What `absorb_calls` alone does to `text` at `level`.
+private absorbs(text: string, level: OptLevel = O1) -> usize
+    val m = parsed(text)
+    val (refused, n) = absorb_calls(m, level, unit_costs())
+
+    assert_eq(refused, "")
+    assert_eq(verify_text(m), "")
+    n
+
+// The caller and the body together hold at most `merged` operations: 2,000 at `-O1`, 4,000 at `-O2`. `@use` here
+// has 4 and `chain(n)` `n + 1`.
+@test
+absorb_stops_at_the_size_budget()
+    val text = (n: usize) -> "emit 1\n\n" + two("f", "", chain(n)) + use_of([ONE])
+
+    assert_eq(parsed(text(7)).funcs[1].insts.len(), 4)
+    assert_eq(parsed(text(7)).funcs[0].insts.len(), 8)
+    assert_eq(absorbs(text(1995)), 1)
+    assert_eq(absorbs(text(1996)), 0)
+    assert_eq(absorbs(text(3995), O2), 1)
+    assert_eq(absorbs(text(3996), O2), 0)
+
+// Each body taken counts towards the next one's room.
+@test
+absorb_counts_what_it_has_taken()
+    val two_of = (n: usize) -> "emit 1\n\n" + two("f", "", chain(990)) + two("g", "", chain(n)) + use_of([ONE, "call @g(%a, %b)"])
+
+    // `@use` has 6, `@f` 991, `@g` n + 1.
+    assert_eq(absorbs(two_of(1002)), 2)
+    assert_eq(absorbs(two_of(1003)), 1)
+
+// The end of a slot is no instruction, so it takes no room, in the body or in the caller (D2555).
+@test
+absorb_counts_no_slot_ends()
+    val ends = "    slot.end $s\n    slot.end $s\n    slot.end $s\n"
+    val body = (n: usize, more: string) -> s"emit 1\n\nfunc @f(%x: i32, %z: i32) -> i32 {\n    slot $$s : 4 align 4\n\n${more}" + chain(n) + "}\n\n"
+    val caller = (more: string) -> s"func @use(%a: i32, %b: i32) -> i32 export {\n    slot $$s : 4 align 4\n\n${more}    %c = call @f(%a, %b)\n    ret %c\n}\n"
+
+    // `@use` has 2 operations beside the ends, `@f` n + 1.
+    assert_eq(parsed(body(7, ends) + caller(ends)).funcs[0].insts.len(), 11)
+    assert_eq(parsed(body(7, ends) + caller(ends)).funcs[1].insts.len(), 5)
+
+    for more in ["", ends]
+        assert_eq(absorbs(body(1997, more) + caller("")), 1)
+        assert_eq(absorbs(body(1998, more) + caller("")), 0)
+        assert_eq(absorbs(body(1997, "") + caller(more)), 1)
+        assert_eq(absorbs(body(1998, "") + caller(more)), 0)
+
+// A body whose memory `body` uses, called once by `use_text`.
+private framed(size: string, body: string, use_text: string) -> string = "emit 1\n\ndecl @keep(ptr)\n\n" +
+    s"func @f(%x: i32, %z: i32) -> i32 {\n    slot $$s : ${size} align 4\n\n    %p = addr $$s\n${body}" + chain(30) + "}\n\n" + use_text
+
+private val AGAIN: string = "func @use(%a: i32, %b: i32) -> i32 export {\n    %c = call @f(%a, %b)\n    %d = call @use(%b, %c)\n    ret %d\n}\n"
+
+// Memory that stays: 256 bytes a body, and none where the caller recurses.
+@test
+absorb_bounds_what_a_body_adds_to_the_frame()
+    val keeps = "    call @keep(%p)\n"
+
+    assert_eq(did(framed("256", keeps, use_of([ONE]))), "0 0 1")
+    assert_eq(did(framed("257", keeps, use_of([ONE]))), "0 0 0")
+    assert_eq(did(framed("0", keeps, AGAIN)), "0 0 1")
+    assert_eq(did(framed("1", keeps, AGAIN)), "0 0 0")
+    assert_eq(did(framed("18446744073709551615", keeps, use_of([ONE]))), "0 0 0")
+
+// Memory `promote` makes values takes no frame, however large the slot was.
+@test
+absorb_counts_only_memory_that_stays()
+    val held = "    store %x, %p, align 4\n    %w = load i32, %p, align 4\n"
+
+    assert_eq(did(framed("4096", held, use_of([ONE]))), "0 0 1")
+    assert_eq(did(framed("4", held, AGAIN)), "0 0 1")
+
+// A struct by value is a copy in the caller's frame.
+@test
+absorb_counts_a_struct_by_value()
+    val text = (size: u32, more: string) -> s"emit 1\n\nlayout %big = struct { i32 @0 } size ${size} align 4\n\n" +
+        "func @f(%s: byval %big, %z: i32) -> i32 {\n    %x = load i32, %s, align 4\n" + chain(80) + "}\n\n" +
+        s"func @use(%p: ptr, %b: i32) -> i32 export {\n    %c = call @f(%p, %b)\n${more}    ret %c\n}\n"
+
+    assert_eq(did(text(256, "")), "0 0 1")
+    assert_eq(did(text(260, "")), "0 0 0")
+    assert_eq(did(text(4, "    %d = call @use(%p, %c)\n")), "0 0 0")
+
+// A body with an `alloca`, in a loop, gives its stack back each time round.
+@test
+absorb_a_body_with_an_alloca_restores_the_stack()
+    val text = "emit 1\n\ndecl @keep(ptr)\n\n" +
+        "func @f(%x: i32, %z: i32) -> i32 {\n    %n = ext.u i64, %x\n    %p = alloca %n, align 16\n    call @keep(%p)\n" + chain(30) + "}\n\n" + use_of([ONE])
+
+    assert_eq(did(text), "0 0 1")
+    assert(phased(text).contains("stack.save"))
+    assert(phased(text).contains("stack.restore"))
+
+// Nothing at `-O0`; at `-O2`, as at `-O1`.
+@test
+absorb_by_level()
+    val text = "emit 1\n\n" + two("f", "", chain(30)) + use_of([ONE])
+
+    assert_eq(did(text, unit_costs(), O0), "0 0 0")
+    assert_eq(did(text, unit_costs(), O2), "0 0 1")
+
+// Absorption is a rewrite like any: one that changed what its caller does stops the phase.
+@test
+absorb_a_wrong_body_is_refused()
+    val text = "emit 1\n\nfunc @f(%a: i32, %b: i32) -> i32 {\n    %z = xor %b, i32 1\n    %x = mul.wrap %a, i32 1\n" + chain(7) + "}\n\n" +
+        "func @main(%a: i32, %b: i32) -> i32 export {\n    %r = call @f(%a, %b)\n    ret %r\n}\n"
+    val m = parsed(text)
+    val wrong = Validation(true, Some((p: string, g: &Function) -> if p == "inline" then parsed("emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 export {\n    ret %a\n}\n").funcs[0] else g))
+    val r = module_phase(m, O1, unit_costs(), true, rule_table(), wrong)
+
+    assert_eq(r.absorbed, 1)
+    assert_eq(r.refused, "internal error (a bug in EMIT, not in the program): the pass 'inline' changed what @main does: on sample 0, (i32 0, i32 1), it gave ret i32 9 before and ret i32 0 after")

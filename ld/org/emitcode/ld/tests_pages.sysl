@@ -1,0 +1,235 @@
+module org.emitcode.ld
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.push_u32_le
+import sysl.text.str_builder
+import org.emitcode.obj.{Object, Symbol, new_object, SkText, SkData, SkConstRel, SkZero, BdGlobal, DfSection, DfCommon}
+
+// The executable's paths beyond the first page (D568): chained fixups over many pages of pointers in
+// `__DATA` and `__DATA_CONST`, binds that carry an addend, sections aligned above a segment page, and
+// segments whose sections are all empty. Each program is run and checks every pointer itself.
+
+// A program with `n` pointers in each of four tables — to data, to functions, to an import, and a
+// constant table to data — between which lie pages of plain numbers, so the fixups span many pages,
+// some pages hold none, and consecutive pointers cross page boundaries. It prints how many pointers
+// are wrong and the tables' sizes.
+private many_pointers(n: int) -> string
+    var b = str_builder()
+
+    b.push("int printf(const char *, ...);\nint puts(const char *);\n")
+
+    for k in 0..<16
+        b.push(s"static int f${k}(void) { return ${k}; }\n")
+
+    b.push(s"int vals[${n}];\n")
+    b.push(s"int *ptrs[${n}] = {")
+
+    for k in 0..<n
+        b.push(s"&vals[${k}],")
+
+    b.push("};\n")
+    // 40000 bytes of numbers: at least one whole page of `__DATA` with no pointer in it.
+    b.push("int filler[10000] = { 1, 2, 3 };\n")
+    b.push(s"int (*fns[${n}])(void) = {")
+
+    for k in 0..<n
+        b.push(s"f${k % 16},")
+
+    b.push("};\n")
+    b.push(s"int (*imps[${n}])(const char *) = {")
+
+    for _ in 0..<n
+        b.push("puts,")
+
+    b.push("};\n")
+    b.push(s"int *const cptrs[${n}] = {")
+
+    for k in 0..<n
+        b.push(s"&vals[${n - 1 - k}],")
+
+    b.push("};\n")
+    b.push(s"int main(void) {\n    int bad = 0;\n    for (int i = 0; i < ${n}; i++) {\n")
+    b.push("        if (ptrs[i] != &vals[i]) bad++;\n")
+    b.push("        if (fns[i]() != i % 16) bad++;\n")
+    b.push("        if (imps[i] != puts) bad++;\n")
+    b.push(s"        if (cptrs[i] != &vals[${n} - 1 - i]) bad++;\n")
+    b.push("    }\n    if (filler[0] + filler[1] + filler[2] != 6 || filler[9999] != 0) bad++;\n")
+    b.push("    printf(\"%d bad of %d, %d bytes a table\\n\", bad, 4 * (int)(sizeof ptrs / sizeof ptrs[0]), (int)sizeof ptrs);\n")
+    b.push("    return bad != 0;\n}\n")
+    b.finish()
+end many_pointers
+
+@test
+pages_every_pointer_of_many_pages_is_fixed_up()
+    // 2500 pointers a table: 20000 bytes each, so every table spans two or three 16 KiB pages.
+    assert_eq(ran(inputs_of([c_input("t.c", many_pointers(2500))])), "exit 0\n0 bad of 10000, 20000 bytes a table\n")
+
+@test
+pages_the_fixups_as_dyld_reads_them_cover_every_page()
+    val got = with_exe(inputs_of([c_input("t.c", many_pointers(2500))]), (exe) -> run_tool("dyld_info", ["-fixup_chains", exe]))
+
+    // cmit puts every table in `__DATA` (seg[3]): 120000 bytes, eight pages. Page 2 lies inside the
+    // filler and holds no pointer, so `dyld_info` lists no start for it (its start is 0xFFFF); page 3
+    // starts where `fns` does, 10848 bytes in; every other page starts with a pointer.
+    assert_eq(chain_starts(got), "seg[2] pages 1: 0:0x0000 | seg[3] pages 8: 0:0x0000 1:0x0000 3:0x2A60 4:0x0000 5:0x0000 6:0x0000 7:0x0000")
+
+// The segments, page counts and page starts of `dyld_info -fixup_chains` output, on one line.
+private chain_starts(text: string) -> string
+    var out: Buf[string] = buf()
+    var row = ""
+
+    for l in text.split("\n")
+        val f = l.trim().fields()
+
+        if f.len == 0 then continue
+
+        if f[0].starts_with("seg[")
+            if row != "" then out.push(row)
+
+            row = f[0].trim_end_matches(":")
+        else if f[0] == "pages:"
+            row = row + s" pages ${f[1]}:"
+        else if f[0] == "start["
+            row = row + s" ${f[1].trim_end_matches("]:")}:${f[2]}"
+        else if f[0].starts_with("start[")
+            row = row + s" ${f[0][6..<f[0].bytes.len].trim_end_matches("]:")}:${f[1]}"
+
+    if row != "" then out.push(row)
+
+    out.join(" | ")
+end chain_starts
+
+@test
+pages_constant_pointers_over_two_pages_of_data_const()
+    // 2500 constant pointers (IR globals, consecutive in `__DATA_CONST,__const`): 20000 bytes over two
+    // pages after the GOT. The C side reads them as one table and checks each against its target.
+    val n = 2500
+    var ir = str_builder()
+
+    ir.push("emit 1\nglobal @vals : i32, align 4, extern\n")
+
+    for k in 0..<n
+        ir.push(s"global @t${k} : ptr = ptr.add(@vals, i64 ${4 * k}), align 8, export, constant\n")
+
+    val c = s"int printf(const char *, ...);\nint vals[${n}];\nextern int *const t0;\nint main(void) {\n    int bad = 0;\n    for (int i = 0; i < ${n}; i++) if ((&t0)[i] != &vals[i]) bad++;\n    printf(\"%d bad\\n\", bad);\n    return bad != 0;\n}\n"
+    val inputs = inputs_of([c_input("t.c", c), ir_input("t.o", ir.finish())])
+
+    assert_eq(ran(inputs), "exit 0\n0 bad\n")
+    assert_eq(with_exe(inputs, (exe) -> chain_starts(run_tool("dyld_info", ["-fixup_chains", exe]))), "seg[2] pages 2: 0:0x0000 1:0x0000")
+
+@test
+pages_a_chain_ends_at_its_page()
+    // Exactly 16 KiB of pointers starting at a page: the last pointer of one page and the first of the
+    // next are 8 bytes apart, and the chain must end at the boundary and start again.
+    assert_eq(ran(inputs_of([c_input("t.c", many_pointers(2048))])), "exit 0\n0 bad of 8192, 16384 bytes a table\n")
+
+// -- binds with an addend --------------------------------------------------------------------------------
+
+@test
+pages_a_pointer_to_an_import_with_an_addend_is_bound_with_it()
+    val src = raw"""
+        int printf(const char *, ...);
+        extern char __stdoutp[];
+        char *one = __stdoutp + 1;
+        char *eight = __stdoutp + 8;
+        char *most = __stdoutp + 255;
+        char *none = __stdoutp;
+        int main(void) {
+            printf("%d %d %d %d\n", (int)(one - __stdoutp), (int)(eight - __stdoutp), (int)(most - __stdoutp), none == __stdoutp);
+            return 0;
+        }
+        """
+
+    assert_eq(ran(inputs_of([c_input("t.c", src)])), "exit 0\n1 8 255 1\n")
+
+@test
+pages_a_pointer_to_an_import_with_an_addend_past_255_is_refused()
+    val src = "extern char __stdoutp[];\nchar *far = __stdoutp + 256;\nint main(void) { return 0; }\n"
+
+    assert_eq(ran(inputs_of([c_input("t.c", src)])), "link: t.c: data+0x0: '__stdoutp': the addend 256 of a pointer to an import does not fit the loader's 8 bits")
+
+// -- alignment above a page, and empty segments ------------------------------------------------------------
+
+@test
+pages_sections_aligned_above_a_segment_page_keep_the_page_and_say_so()
+    // The loader slides an executable by whole 16 KiB pages, so an alignment above a page cannot hold at
+    // run time; Apple's linker reduces it with a warning, and so does EMIT's (D575). Each object is at a
+    // page boundary, and the program runs.
+    val src = raw"""
+        int printf(const char *, ...);
+        _Alignas(65536) char data[16] = { 7 };
+        _Alignas(32768) char zeros[16];
+        _Alignas(65536) const char ro[16] = { 9 };
+        int main(void) {
+            unsigned long d = (unsigned long)data, z = (unsigned long)zeros, r = (unsigned long)ro;
+            zeros[15] = 3;
+            printf("%lu %lu %lu %d\n", d % 16384, z % 16384, r % 16384, data[0] + zeros[15] + ro[0]);
+            return 0;
+        }
+        """
+    val inputs = inputs_of([c_input("t.c", src)])
+    val img = link(inputs, libsystem(sdk()).unwrap(), LinkOptions()).unwrap()
+
+    // cmit places the `const` array in writable data, so it shares the data section's warning.
+    assert_eq(img.warnings.join("\n"), "t.c: section data asks for alignment 65536, and an executable the loader slides keeps only 16384; it is aligned to 16384\nt.c: section zero asks for alignment 32768, and an executable the loader slides keeps only 16384; it is aligned to 16384")
+    assert_eq(ran(inputs), "exit 0\n0 0 0 19\n")
+
+@test
+pages_a_page_alignment_is_kept_without_a_warning()
+    val src = "_Alignas(16384) char page[16] = { 1 };\nint main(void) { return (int)((unsigned long)page % 16384) + page[0]; }\n"
+    val inputs = inputs_of([c_input("t.c", src)])
+
+    assert_eq(link(inputs, libsystem(sdk()).unwrap(), LinkOptions()).unwrap().warnings.len(), 0)
+    assert_eq(ran(inputs), "exit 1\n")
+
+@test
+pages_a_common_symbol_aligned_above_a_page_is_reduced_with_a_warning()
+    var o = new_object()
+    var t = sec(SkText, 0, 4)
+    val words: [2]u32 = [0x528000e0, 0xd65f03c0]
+
+    for w in words
+        push_u32_le(t.bytes, w)
+
+    t.size = 8
+    o.sections.push(t)
+    o.symbols.push(Symbol("main", DfSection(0, 0, 8), BdGlobal))
+    o.symbols.push(Symbol("big", DfCommon(8, 65536), BdGlobal))
+
+    val inputs = inputs_of([obj_input("a.o", o)])
+
+    assert_eq(link(inputs, libsystem(sdk()).unwrap(), LinkOptions()).unwrap().warnings.join("\n"), "common symbol 'big' asks for alignment 65536, and an executable the loader slides keeps only 16384; it is aligned to 16384")
+    assert_eq(ran(inputs), "exit 7\n")
+
+@test
+pages_a_segment_whose_sections_are_all_empty_is_left_out_and_the_program_runs()
+    // Code that takes the address of a symbol in an empty data section, then returns 5; the data, the
+    // relocated constants and the zero data are all empty, so neither data segment is written.
+    var o = new_object()
+    var t = sec(SkText, 0, 4)
+
+    val words: [4]u32 = [0x90000000, 0x91000000, 0x528000a0, 0xd65f03c0]
+
+    for w in words
+        push_u32_le(t.bytes, w)
+
+    t.size = 16
+    t.relocs.push(rel(0, 1, 2, 0))
+    t.relocs.push(rel(4, 1, 3, 0))
+    o.sections.push(t)
+    o.sections.push(sec(SkData, 0, 8))
+    o.sections.push(sec(SkConstRel, 0, 8))
+    o.sections.push(sec(SkZero, 0, 8))
+    o.symbols.push(Symbol("main", DfSection(0, 0, 16), BdGlobal))
+    o.symbols.push(Symbol("empty", DfSection(1, 0, 0), BdGlobal))
+
+    val got = with_exe(inputs_of([obj_input("a.o", o)]), (exe) -> run_tool("otool", ["-l", "-v", exe]) + run_tool(exe, []))
+    var segs: Buf[string] = buf()
+
+    for l in got.split("\n")
+        val x = l.trim()
+
+        if x.starts_with("segname") || x.starts_with("exit") then segs.push(x)
+
+    assert_eq(segs.join("\n"), "exit 0\nsegname __PAGEZERO\nsegname __TEXT\nsegname __TEXT\nsegname __LINKEDIT\nexit 5")

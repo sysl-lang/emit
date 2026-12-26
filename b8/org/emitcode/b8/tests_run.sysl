@@ -1,0 +1,165 @@
+module org.emitcode.b8
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.{sort}
+import org.emitcode.backend.{BankDesc, SemHost, SemEnd, SeNext, SeGo, SeJump, SemFloat, FrameBase, OkLabel, bind_sem, eval_sem, reads_value,
+    writes_value, parts_of, mask}
+
+// Bitty8's semantics held to `b8emu` (D1078): every case of the table run one step by the description's
+// semantics on a small machine, from each start state `b8_start` gives, leaves the registers, PC, flags
+// and memory that `b8emu`'s machine left (`tests_run_data.sysl`, written by `tools/b8-oracle`). The
+// machine keeps A, B, X and Y and reads and writes D through the bank's parts (D993), so a write of D is
+// a write of A and B.
+
+private struct B8Host
+    bank: BankDesc
+    // The units' values by register number: A, B, (D's place unused), X, Y.
+    units: [5]u64
+    args: Buf[u64]
+    outs: Buf[i64]
+    f: u64
+    sp: u64
+    mem: Buf[u8]
+    written: Buf[u16]
+    next: u64
+
+// Register `r`'s value: its own, or its parts' put together.
+private reg_value(h: B8Host, r: i64) -> u64
+    parts_of(h.bank, u8(r)) match
+        Some(subs) ->
+            var v: u64 = 0
+
+            for s in subs
+                v = v | (reg_value(h, i64(s.reg)) << u64(s.lo))
+
+            v
+        None -> h.units[usize(r)]
+
+// Register `r` set to `v`, through its parts where it has them.
+private set_reg(h: *B8Host, r: i64, v: u64)
+    parts_of(h.bank, u8(r)) match
+        Some(subs) ->
+            for s in subs
+                set_reg(h, i64(s.reg), (v >> u64(s.lo)) & u64.wrap(mask(s.bits)))
+        None -> h.units[usize(r)] = v
+
+impl SemHost for B8Host
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+
+    sem_put(*self, k: u32, v: u64) = set_reg(self, self.outs[usize(k)], v)
+
+    sem_state(*self, i: u32) -> u64 = if i == 0 then self.f else self.sp
+
+    sem_set_state(*self, i: u32, v: u64)
+        if i == 0 then self.f = v else self.sp = v
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+        var v: u128 = 0
+
+        for k in 0..<bytes
+            v = v | (u128(self.mem[usize((addr + u64(k)) & 0xFFFF)]) << u128(8 * k))
+
+        Ok(v)
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        for k in 0..<bytes
+            val at = u16((addr + u64(k)) & 0xFFFF)
+
+            self.mem[usize(at)] = u8((v >> u128(8 * k)) & 0xff)
+
+            if !self.written.contains(at) then self.written.push(at)
+
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+
+    sem_fault(*self, kind: string) -> string = kind
+
+    sem_pc(*self) -> Option[u64] = Some(u64(B8_CODE_AT))
+
+    sem_next(*self) -> Option[u64] = Some(self.next)
+
+// What case `c` does from start `k`, written as `tools/b8-oracle` writes `b8emu`'s answer.
+b8_run(c: B8Case, k: usize) -> string
+    val t = b8_target()
+    val fd = t.forms[c.form]
+    val d = fd.desc
+    val st = b8_start(k)
+    val bytes = org.emitcode.backend.encode_form(t, fd, c.vals.view()).unwrap().le_bytes()
+    var mem: Buf[u8] = buf()
+
+    for i in 0..<65536
+        mem.push(b8_memory(u16(i)))
+
+    for i in 0..<bytes.len()
+        mem[usize(B8_CODE_AT) + i] = bytes[i]
+
+    var h = B8Host(t.banks[0], [u64(st.a), u64(st.b), 0, u64(st.x), u64(st.y)], buf(), buf(), u64(st.f), u64(st.sp), mem, buf(),
+        u64(B8_CODE_AT) + u64(bytes.len()))
+    var label: i64 = 0
+
+    for i in 0..<d.operands.len()
+        val o = d.operands[i]
+
+        if reads_value(o) then h.args.push(reg_value(h, c.vals[i]))
+
+        if writes_value(o) then h.outs.push(c.vals[i])
+
+        if o.kind is OkLabel(_) then label = c.vals[i]
+
+    val s = bind_sem(d.sem.unwrap(), d, case_op(t, c), t.states)
+    var steps: Buf[u128] = buf()
+
+    for _ in 0..<2 * s.steps.len()
+        steps.push(0)
+
+    val pc = eval_sem(s, &h, steps) match
+        SeNext -> h.next
+        SeGo(_) -> u64.wrap(i64(B8_CODE_AT) + label) & 0xFFFF
+        SeJump(a) -> a
+        _ -> panic(s"'${fd.form.name}' ended neither at an address nor at a successor")
+
+    sort(h.written.view_mut())
+
+    var text = ""
+
+    for a in h.written
+        text = text + (if text == "" then "" else ",") + f"${a}%04x=${h.mem[usize(a)]}%02x"
+
+    f"${h.units[0]}%02x ${h.units[1]}%02x ${h.units[3]}%04x ${h.units[4]}%04x ${h.sp}%04x ${pc}%04x ${h.f}%02x|" + text
+
+@test
+b8_every_run_does_what_b8emu_did()
+    val t = b8_target()
+    var n: usize = 0
+
+    for line in B8_RUNS.lines()
+        if line == "" then continue
+
+        val cols = line.split("|")
+        val c = B8Case(form_named(t, cols[0]), vals_of(cols[1]))
+        val k = usize(sysl.text.parse_long(cols[2]).unwrap())
+        val want = cols[3] + "|" + cols[4]
+
+        // The form and case name the row when it fails.
+        assert_eq(s"${cols[0]} ${cols[1]} @${k}: " + b8_run(c, k), s"${cols[0]} ${cols[1]} @${k}: " + want)
+        n += 1
+
+    assert_eq(n, B8_RUN_ROWS)
+
+@test
+b8_every_case_but_the_models_is_run_from_every_start()
+    val t = b8_target()
+    var count: usize = 0
+
+    for c in b8_cases(t)
+        val op = t.forms[c.form].form.op
+
+        if op != BHlt && op != BTrap then count += B8_STARTS
+
+    assert_eq(count, B8_RUN_ROWS)

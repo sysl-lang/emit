@@ -1,0 +1,409 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+import org.emitcode.legal.{LegalTable}
+
+// Static rounding modes set in the environment (`docs/mir.md § Rounding modes`, D2752, D2753). An operation
+// that rounds in a mode of its own (`fadd.rup`) carries it as a property, so every pass before this one moves,
+// merges and folds it as it does any pure operation. A machine whose instructions round by a control register
+// needs that register to hold the mode when the operation runs. This pass, over legal and flat IR and just
+// before selection, writes the changes, `fenv.set.round`, and each such operation in `dyn`.
+//
+// Each operation is one of three kinds:
+// - one that **needs** a mode: it rounds in `rup`, `rdn` or `rtz`, or in `rne` where it observes the
+//   environment (`rne ignore` may assume the mode it runs in is that one, D545);
+// - an **ambient** one, which must run in the mode the program itself has in force: it rounds in `dyn` or
+//   `rne ignore`, reads or writes that mode, calls, or returns;
+// - any other, which no mode concerns and which runs in whichever is set.
+//
+// A change is written as late as it can be, so inside a block operations that need one mode share one change.
+// Between blocks the mode is a choice. The ends of blocks that some branch joins — a block's end and the start
+// of each block it goes to, and every other end that goes to one of those — must agree on it; call such a set a
+// **join**. A block that goes from its start's mode to another costs a write each time it runs, estimated from
+// how many loops it is in. For one mode against the ambient one, the cheapest choice is a minimum cut
+// of the joins, each block an edge between the join it starts in and the join it ends in. For several modes each is
+// cut from all the others; the smallest such cuts are disjoint (Dahlhaus et al., 1994), so each join has one
+// answer. A loop whose operations need one mode thus has it set before the loop and put back after.
+//
+// The mode to put back is the one read where the ambient mode was left. It is that value itself where every path
+// into the stretch leaves the ambient mode at one place, which then dominates the stretch, and a stack slot
+// where there are several.
+
+// What an operation asks of the mode in force: one of the environment's codes, or one of these.
+private val ANY: u32 = 0xffffffff
+private val AMBIENT: u32 = 0xfffffffe
+
+// Whether the environment must hold `op`'s mode for it, and that mode's code.
+private needed(op: Op) -> Option[u32]
+    if !op_rounds(op) then return None
+
+    val e = op_env(op)
+
+    if e.round == RnNearestEven && !e.observe then None else code_of_round(e.round)
+
+// What `op` asks of the mode in force.
+private asks(op: Op) -> u32
+    if op_rounds(op) then return needed(op).unwrap_or(AMBIENT)
+
+    op match
+        OpFenvRound -> AMBIENT
+        OpFenvSetRound -> AMBIENT
+        OpCall(_) -> AMBIENT
+        OpCallIndirect(_) -> AMBIENT
+        OpTailCall(_) -> AMBIENT
+        OpRet -> AMBIENT
+        OpRmw(k, _, _, _) -> if rmw_float(k) then AMBIENT else ANY
+        _ -> ANY
+
+// The mode codes the operations of `f` need, each once.
+private codes_in(f: &Function) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for b in f.blocks
+        for i in b.insts
+            needed(f.insts[i.ix()].op) match
+                Some(c) -> if !out.contains(c) then out.push(c)
+                None -> ()
+
+    out
+
+// Sets the static modes of every function of `m`, which is legal for `t` and flat, in place. A target that names
+// modes on its instructions needs nothing.
+place_modes(m: &Module, t: LegalTable)
+    if t.static_rounding then return
+
+    for f in m.funcs
+        if !f.is_defined() then continue
+
+        val codes = codes_in(f)
+
+        if !codes.is_empty() then place_in(m, f, codes)
+
+// -- the choice between blocks ----------------------------------------------------------------------
+
+// Sets of small numbers, each named by one of its members.
+private struct Sets
+    up: Buf[usize]
+
+    find(*self, x: usize) -> usize
+        var r = x
+
+        while self.up[r] != r
+            self.up[r] = self.up[self.up[r]]
+            r = self.up[r]
+
+        r
+
+    join(*self, a: usize, b: usize)
+        val (x, y) = (self.find(a), self.find(b))
+
+        if x != y then self.up[y] = x
+
+private sets(n: usize) -> Sets
+    var up: Buf[usize] = buf()
+
+    for k in 0..<n
+        up.push(k)
+
+    Sets(up)
+
+// A flow network: edge `e` goes to `to[e]` with room for `room[e]` more, and `e ^ 1` is the way back.
+struct Network
+    out: Buf[Buf[usize]]
+    to: Buf[usize]
+    room: Buf[u64]
+
+    // An edge from `a` to `b` of capacity `ab`, and `ba` the other way.
+    edge(*self, a: usize, b: usize, ab: u64, ba: u64)
+        self.out[a].push(self.to.len())
+        self.to.push(b)
+        self.room.push(ab)
+        self.out[b].push(self.to.len())
+        self.to.push(a)
+        self.room.push(ba)
+
+    // By node, the edge a shortest path with room from `s` comes in by, or `NO_EDGE` where none reaches it. The
+    // search stops at `t`.
+    private reached(self, s: usize, t: usize) -> Buf[usize]
+        var by = buf_filled(self.out.len(), NO_EDGE)
+        var queue: Buf[usize] = buf()
+        var at: usize = 0
+
+        by[s] = START
+        queue.push(s)
+
+        while at < queue.len() && by[t] == NO_EDGE
+            for e in self.out[queue[at]]
+                val v = self.to[e]
+
+                if self.room[e] > 0 && by[v] == NO_EDGE
+                    by[v] = e
+                    queue.push(v)
+
+            at += 1
+
+        by
+    end reached
+
+    // The nodes on `s`'s side of the smallest of the minimum cuts between `s` and `t`: shortest augmenting paths
+    // (Edmonds and Karp), then what `s` still reaches. The network's rooms are used up.
+    cut(*self, s: usize, t: usize) -> Buf[bool]
+        var by = self.reached(s, t)
+
+        while by[t] != NO_EDGE
+            var least = self.room[by[t]]
+            var v = t
+
+            while v != s
+                val e = by[v]
+
+                if self.room[e] < least then least = self.room[e]
+
+                v = self.to[e ^ 1]
+
+            v = t
+
+            while v != s
+                val e = by[v]
+
+                self.room[e] -= least
+                self.room[e ^ 1] += least
+                v = self.to[e ^ 1]
+
+            by = self.reached(s, t)
+        end while
+
+        var side: Buf[bool] = buf()
+
+        for e in by
+            side.push(e != NO_EDGE)
+
+        side
+    end cut
+end Network
+
+private val NO_EDGE: usize = 0xffffffff
+private val START: usize = 0xfffffffe
+
+// A network of `n` nodes and no edges.
+network(n: usize) -> Network
+    var out: Buf[Buf[usize]] = buf()
+
+    for _ in 0..<n
+        out.push(buf())
+
+    Network(out, buf(), buf())
+
+// What a block asks first and what it asks last, `ANY` where it asks nothing.
+private struct Ends
+    first: u32
+    last: u32
+
+private ends_in(f: &Function, b: Block) -> Ends
+    var e = Ends(ANY, ANY)
+
+    for i in b.insts
+        val a = asks(f.insts[i.ix()].op)
+
+        if a == ANY then continue
+
+        if e.first == ANY then e.first = a
+
+        e.last = a
+
+    e
+
+// How often a block in `depth` loops is taken to run.
+private runs(depth: u32) -> u64 = u64(1) << u64(3 * (if depth > 10 then 10 else depth))
+
+// Above every cost a cut may have.
+private val FIXED: u64 = 0x4000000000000000
+
+// The mode in force at each join, by the set's name: a code, or `AMBIENT`. Block `b` starts in join `2b` and
+// ends in join `2b + 1` of `js`.
+private choose(g: Cfg, ends: Buf[Ends], js: *Sets, codes: Buf[u32]) -> Buf[u32]
+    val nb = ends.len()
+    var out = buf_filled(2 * nb, AMBIENT)
+
+    for c in codes
+        // What each join gains by holding `c`, and by not.
+        var want: Buf[u64] = buf_filled(2 * nb, 0)
+        var shun: Buf[u64] = buf_filled(2 * nb, 0)
+        var net = network(2 * nb + 2)
+        val (s, t) = (2 * nb, 2 * nb + 1)
+
+        shun[js.find(2 * g.rpo[0])] = FIXED
+
+        for b in g.rpo
+            val w = runs(g.depth[b])
+            val (i, o) = (js.find(2 * b), js.find(2 * b + 1))
+
+            if ends[b].first == ANY
+                if i != o && !g.succs[b].is_empty() then net.edge(i, o, w, w)
+
+                continue
+
+            if ends[b].first == c then want[i] += w else shun[i] += w
+
+            if !g.succs[b].is_empty()
+                if ends[b].last == c then want[o] += w else shun[o] += w
+        end for
+
+        // What a join is pulled both ways by is lost whichever way it goes.
+        for j in 0..<2 * nb
+            if want[j] > shun[j] then net.edge(s, j, want[j] - shun[j], 0) elif shun[j] > want[j] then net.edge(j, t, shun[j] - want[j], 0)
+
+        val side = net.cut(s, t)
+
+        for j in 0..<2 * nb
+            if side[j] then out[j] = c
+    end for
+
+    out
+end choose
+
+// -- the writing ------------------------------------------------------------------------------------
+
+// Function `f`'s blocks being written with their changes of mode.
+private struct Placer
+    b: Builder
+    // The mode in force where writing stands: a code, or `AMBIENT`.
+    cur: u32
+    // The ambient mode read, where this block or a dominating one of the stretch read it.
+    old: Option[ValueId]
+    // The slot the ambient mode is kept in where a stretch is entered at several places.
+    slot: Option[SlotId]
+
+    // The slot, made where it is first asked for.
+    kept(*self) -> SlotId = self.slot match
+        Some(s) -> s
+        None ->
+            val s = self.b.f.slot("", 4, 4)
+
+            self.slot = Some(s)
+            s
+
+    // Puts mode `want` in force, keeping the ambient mode it leaves in the slot too where `keep`.
+    turn(*self, want: u32, keep: bool)
+        if want == self.cur then return
+
+        if want == AMBIENT
+            val v = self.old match
+                Some(v) -> v
+                None ->
+                    val p = self.b.addr(self.kept())
+
+                    self.b.load(self.b.m.int(32), p, 4, false)
+
+            self.b.fenv_set_round(v)
+            self.old = None
+        else
+            if self.cur == AMBIENT
+                val v = self.b.fenv_round()
+
+                self.old = Some(v)
+
+                if keep
+                    val p = self.b.addr(self.kept())
+
+                    self.b.store(v, p, 4, false)
+
+            self.b.fenv_set_round(self.b.int(32, i64(want)))
+
+        self.cur = want
+    end turn
+end Placer
+
+// The place a block leaves the ambient mode for the last time and stays out of it to its end, if it does, given the
+// mode `into` it starts in and `out` it ends in.
+private enters(e: Ends, has_ambient: bool, into: u32, out: u32) -> bool = out != AMBIENT && (into == AMBIENT || has_ambient)
+
+private place_in(m: &Module, f: &Function, codes: Buf[u32])
+    val g = cfg_of(f)
+    val nb = f.blocks.len()
+    var ends: Buf[Ends] = buf()
+    // Whether each block asks for the ambient mode anywhere.
+    var ambient: Buf[bool] = buf()
+
+    for b in f.blocks
+        var any = false
+
+        for i in b.insts
+            if asks(f.insts[i.ix()].op) == AMBIENT then any = true
+
+        ends.push(ends_in(f, b))
+        ambient.push(any)
+
+    var js = sets(2 * nb)
+
+    for b in 0..<nb
+        for s in g.succs[b]
+            js.join(2 * b + 1, 2 * s)
+
+    val mode = choose(g, ends, &js, codes)
+
+    // A stretch: the joins outside the ambient mode that blocks which never return to it connect. It is entered at
+    // one place or at several.
+    var stretch = sets(2 * nb)
+    var entries: Buf[u32] = buf_filled(2 * nb, 0)
+    var read: Buf[Option[ValueId]] = buf()
+
+    for b in 0..<nb
+        val (i, o) = (js.find(2 * b), js.find(2 * b + 1))
+
+        read.push(None)
+        read.push(None)
+
+        if mode[i] != AMBIENT && mode[o] != AMBIENT && !ambient[b] then stretch.join(i, o)
+
+    for b in g.rpo
+        val (i, o) = (js.find(2 * b), js.find(2 * b + 1))
+
+        if !g.succs[b].is_empty() && enters(ends[b], ambient[b], mode[i], mode[o]) then entries[stretch.find(o)] += 1
+
+    var p = Placer(Builder(m, f, f.entry(), NOWHERE), AMBIENT, None, None)
+
+    // In reverse postorder, so the one place a stretch is entered at is written before the rest of it.
+    for b in g.rpo
+        val (i, o) = (js.find(2 * b), js.find(2 * b + 1))
+        val was = f.blocks[b].insts
+        val goes = !g.succs[b].is_empty()
+        val end_mode = if goes then mode[o] else ANY
+        val several = goes && mode[o] != AMBIENT && entries[stretch.find(o)] > 1
+
+        f.blocks[b].insts = buf()
+        p.b.at(BlockId(u32(b)))
+        p.cur = mode[i]
+        p.old = if mode[i] == AMBIENT then None else read[stretch.find(i)]
+
+        for k in 0..<was.len()
+            val x = f.insts[was[k].ix()]
+            val a = asks(x.op)
+
+            p.b.loc = x.loc
+
+            if a != ANY then p.turn(a, several)
+
+            if goes && k + 1 == was.len() then p.turn(end_mode, several)
+
+            if a != ANY && a != AMBIENT then to_dynamic(f, was[k])
+
+            f.blocks[b].insts.push(was[k])
+        end for
+
+        if goes && !several && enters(ends[b], ambient[b], mode[i], mode[o]) then read[stretch.find(o)] = p.old
+    end for
+
+    // A block nothing reaches runs in no mode; its operations take the form selection knows all the same.
+    for b in f.blocks
+        for i in b.insts
+            if needed(f.insts[i.ix()].op).is_some() then to_dynamic(f, i)
+end place_in
+
+// Has the operation `i` round in the mode in force.
+private to_dynamic(f: &Function, i: InstId)
+    val op = f.insts[i.ix()].op
+    val e = op_env(op)
+
+    f.insts[i.ix()].op = with_env(op, FpEnv(RnDynamic, e.observe, e.flags))

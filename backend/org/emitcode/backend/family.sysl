@@ -1,0 +1,887 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.fmt
+import org.emitcode.ir.{SlotId}
+
+// Location-polymorphic operands (`docs/retro-targets.md` § 2.3, D994, D1450–D1459). A use operand of a
+// form may take its value from more than a register: an immediate, a frame object, memory through an
+// address. The description states each such set once, as a **family**: a form that reads the operand
+// from a register (the family's form), the operand, and the forms that compute the same with the
+// operand's value somewhere else (its members). Everything else is derived and checked:
+//
+// - which **location** each member reads the value from, found in its semantics: the member must be the
+//   family's form with every read of the operand replaced by one term of its own, term for term, and that
+//   term is the location (an immediate it holds, a load from its frame object, a load from an address);
+// - the members' shapes (the same other operands in the same order, the same effects and constraints);
+// - each member's meaning, run with the family's form on boundary values (`family_check`);
+// - the **fold table**: each member reading a frame object, the twin of a frame access, is a form the
+//   allocator may write in place of a reload and the family's form (`fold_table`), and the spiller prices
+//   a spill by the uses that still need a register (`spill.sysl`).
+//
+// No target keeps a fold table of its own: the families are the only statement, and their members are
+// proved against the forms they stand for.
+
+// A family as a description states it (D1450): form `form` reads operand `operand` from a register, and
+// each of `members` computes the same with that value in another location.
+struct FamilyDesc[F]
+    form: F
+    operand: string
+    members: Buf[F]
+
+family[F](form: F, operand: string, members: []const F) -> FamilyDesc[F]
+    var ms: Buf[F] = buf()
+
+    ms.extend(members)
+    FamilyDesc(form, operand, ms)
+
+// Where a member reads the operand's value (D1451): an immediate it holds, named; `offset` bytes into
+// its frame object `slot`, both named; or memory through an address its own operands make.
+enum Loc derives Eq
+    LcImm(name: string)
+    LcSlot(slot: string, offset: string)
+    LcMem
+
+loc_word(l: Loc) -> string = l match
+    LcImm(n) -> s"immediate '${n}'"
+    LcSlot(s, o) -> s"frame object '${s}' at offset '${o}'"
+    LcMem -> "memory"
+
+// A member and the location it reads the operand from.
+struct Member[F]
+    form: F
+    loc: Loc
+
+// A family as derivation reads it: its form, the operand, its place among the values the form reads,
+// its class, and each member with its location.
+struct Family[F, C]
+    form: F
+    operand: string
+    arg: u32
+    class: C
+    members: Buf[Member[F]]
+
+// The name a family's messages give it: its form's, then the operand's.
+family_name[F](f: FamilyDesc[F]) -> string = s"${form_name(f.form)}.${f.operand}"
+
+// -- deriving the families ---------------------------------------------------------------------------------
+
+// Every family of `t` as derivation reads it, or every refusal, one line each.
+families_of[F, C: Eq](t: TargetDesc[F, C]) -> Result[Buf[Family[F, C]], Buf[string]]
+    var out: Buf[Family[F, C]] = buf()
+    var bad: Buf[string] = buf()
+
+    for i in 0..<t.families.len()
+        val fd = t.families[i]
+        val who = s"family '${family_name(fd)}'"
+
+        for j in 0..<i
+            if same_form(t.families[j].form, fd.form) && t.families[j].operand == fd.operand then bad.push(s"${who} is stated twice")
+
+        family_of(t, fd) match
+            Ok(f) -> out.push(f)
+            Err(es) ->
+                for e in es
+                    bad.push(s"${who}: ${e}")
+
+    if bad.is_empty() then Ok(out) else Err(bad)
+
+// Family `fd` of `t` read, or its refusals.
+private family_of[F, C: Eq](t: TargetDesc[F, C], fd: FamilyDesc[F]) -> Result[Family[F, C], Buf[string]]
+    var bad: Buf[string] = buf()
+    val d = desc_of(t, fd.form)
+    var arg: u32 = 0
+    var place: i64 = -1
+    var cls: Option[C] = None
+
+    for o in d.operands
+        if o.name == fd.operand
+            o.kind match
+                OkReg(c) ->
+                    if o.dir != DUse then bad.push(s"operand '${o.name}' is ${if o.dir == DDef then "written" else "read and written"}; a family varies an operand its form only reads")
+
+                    cls = Some(c)
+                    place = i64(arg)
+                _ -> bad.push(s"operand '${o.name}' is ${a_kind_of(o.kind)}; a family varies a register its form reads")
+
+        if reads_value(o) then arg += 1
+
+    if place < 0 && bad.is_empty() then bad.push(s"its form has no operand '${fd.operand}'")
+
+    for c in d.constraints
+        c match
+            Fixed(n, _) -> if n == fd.operand then bad.push(s"operand '${n}' is fixed to a register")
+            Tied(a, b) -> if b == fd.operand then bad.push(s"operand '${b}' is tied to '${a}'")
+            Placed(v, _) -> if v == fd.operand then bad.push(s"operand '${v}' is placed in a register an operand names")
+
+    if fd.members.is_empty() then bad.push("it has no members")
+
+    d.sem match
+        Some(s) ->
+            var read = false
+
+            for st in s.steps
+                if st.op == SoRead(fd.operand) then read = true
+
+            if !read && place >= 0 && bad.is_empty() then bad.push(s"its form's semantics never reads '${fd.operand}'")
+        None -> bad.push(s"its form '${form_name(fd.form)}' has no semantics")
+
+    if !bad.is_empty() then return Err(bad)
+
+    var members: Buf[Member[F]] = buf()
+
+    for k in 0..<fd.members.len()
+        val m = fd.members[k]
+        val mw = s"member '${form_name(m)}'"
+
+        if same_form(m, fd.form)
+            bad.push(s"${mw} is the family's own form")
+            continue
+
+        var twice = false
+
+        for j in 0..<k
+            if same_form(fd.members[j], m) then twice = true
+
+        if twice
+            bad.push(s"${mw} is listed twice")
+            continue
+
+        member_of(t, fd, d, cls.unwrap(), m) match
+            Ok(l) -> members.push(Member(m, l))
+            Err(e) -> bad.push(s"${mw} ${e}")
+
+    if bad.is_empty() then Ok(Family(fd.form, fd.operand, u32(place), cls.unwrap(), members)) else Err(bad)
+end family_of
+
+// A kind of operand as a message names it: a register of any class told apart from one of a class.
+private a_kind_of[C](k: OperandKind[C]) -> string
+    if k is OkAnyReg then return "a register of any class"
+
+    val w = kind_word(k)
+
+    (if w.starts_with("i") then "an " else "a ") + w
+
+// The location member `m` of family `fd`, whose form `d` reads the operand as class `c`, reads it from;
+// or why it is no member.
+private member_of[F, C: Eq](t: TargetDesc[F, C], fd: FamilyDesc[F], d: Desc[C], c: C, m: F) -> Result[Loc, string]
+    val e = desc_of(t, m)
+    val ms = e.sem match
+        Some(s) -> s
+        None -> return Err("has no semantics")
+    val rs = d.sem.unwrap()
+    val (j, term) = location_term(rs, fd.operand, ms) match
+        Some(x) -> x
+        None -> return Err(s"does not compute what its form does with '${fd.operand}' read from somewhere else: no one term of its semantics stands for every read of it")
+
+    // The operands the location's term reads are the member's own; the rest are the form's.
+    val own = term_reads(ms, j)
+
+    for n in own
+        if n != fd.operand && operand_of(d, n).is_some() then return Err(s"reads '${fd.operand}' as ${term}, which reads '${n}', an operand of its form")
+
+    val loc = location_of(e, ms, j)?
+
+    shape_errors(t, fd, d, c, e, own, loc)?
+    Ok(loc)
+end member_of
+
+// The location the term at step `j` of `ms`, a member described `e`, is: an immediate it reads as it
+// is; a load from its frame object at an immediate offset; a load from any other address. Anything else
+// refused.
+private location_of[C](e: Desc[C], ms: Sem, j: u32) -> Result[Loc, string]
+    val st = ms.steps[usize(j)]
+
+    st.op match
+        SoRead(n) -> operand_of(e, n) match
+            Some(o) -> return if is_imm_kind(o.kind) then Ok(LcImm(n)) else Err(s"reads its value from ${a_kind_of(o.kind)} '${n}'; a family's register is its own form's")
+            None -> ()
+        SoLoad(a, _) ->
+            val at = ms.steps[usize(a)].op
+
+            at match
+                SoFrame(BaSlot(s), off) ->
+                    val o = ms.steps[usize(off)].op
+
+                    if o is SoRead(n)
+                        operand_of(e, n) match
+                            Some(x) -> if is_imm_kind(x.kind) then return Ok(LcSlot(s, n))
+                            None -> ()
+
+                    return Err(s"reads frame object '${s}' at ${term_of(ms, usize(off))}; a frame object is read at an immediate offset")
+                SoFrame(_, _) -> return Err(s"reads ${term_of(ms, usize(a))}, a frame area no allocation places a value in")
+                _ -> return Ok(LcMem)
+        _ -> ()
+
+    Err(s"reads its value as ${term_of(ms, usize(j))}, which is no location: an immediate, a frame object or memory")
+
+// The operand `name` of `d`, if it has one.
+private operand_of[C](d: Desc[C], name: string) -> Option[OperandDesc[C]]
+    for o in d.operands
+        if o.name == name then return Some(o)
+
+    None
+
+// The member's shape against its form's (D1452): the same register operands but the varied one, by
+// name, direction and order, each of a class holding at least the form's registers; beside them only
+// registers the location's term reads (an address); the same constraints but those naming the varied
+// operand; and the same effects, but a read a memory location adds (its address may read the stack
+// pointer).
+private shape_errors[F, C: Eq](t: TargetDesc[F, C], fd: FamilyDesc[F], d: Desc[C], c: C, e: Desc[C], own: Buf[string], loc: Loc) -> Result[(), string]
+    var mine: Buf[OperandDesc[C]] = buf()
+    var theirs: Buf[OperandDesc[C]] = buf()
+
+    for o in d.operands
+        if is_value_kind(o.kind) && o.name != fd.operand then theirs.push(o)
+
+    for o in e.operands
+        if is_value_kind(o.kind) && !(o.dir == DUse && own.contains(o.name)) then mine.push(o)
+
+    for o in theirs
+        if operand_of(e, o.name).is_none() || !is_value_kind(operand_of(e, o.name).unwrap().kind) then return Err(s"has no register operand '${o.name}', which its form has")
+
+    for o in mine
+        if o.name == fd.operand then return Err(s"reads '${o.name}' from a register, which is its form's location")
+
+        val there = operand_of(d, o.name)
+
+        if there.is_none() || !is_value_kind(there.unwrap().kind) then return Err(s"has register operand '${o.name}', which its form does not")
+
+    for k in 0..<theirs.len()
+        val a = theirs[k]
+        val b = mine[k]
+
+        if a.name != b.name then return Err(s"has its register operands in another order than its form: '${b.name}' where its form has '${a.name}'")
+
+        if a.dir != b.dir then return Err(s"has '${b.name}' as a ${dir_word(b.dir)}, and its form as a ${dir_word(a.dir)}")
+
+        val (ka, kb) = (a.kind, b.kind)
+
+        if ka is OkReg(x) && kb is OkReg(y)
+            if !class_within(t, x, y) then return Err(s"takes '${b.name}' of class '${class_desc_of(t, y).name}', which lacks a register of its form's class '${class_desc_of(t, x).name}'")
+        elif ka != kb then return Err(s"has '${b.name}' as ${a_kind_of(kb)}, and its form as ${a_kind_of(ka)}")
+
+    val dc = constraint_texts(d, fd.operand)
+    val ec = constraint_texts(e, fd.operand)
+
+    for x in ec
+        if !dc.contains(x) then return Err(s"has constraint ${x}, and its form does not")
+
+    for x in dc
+        if !ec.contains(x) then return Err(s"lacks its form's constraint ${x}")
+
+    for x in e.effects
+        if !d.effects.contains(x) && !(loc == LcMem && x is EfReads(_)) then return Err(s"${effect_text(x)}, and its form does not")
+
+    for x in d.effects
+        if !e.effects.contains(x) then return Err(s"does not ${effect_verb(x)}, as its form does")
+
+    Ok(())
+end shape_errors
+
+// Whether every register of class `inner` is one of class `outer`'s.
+private class_within[F, C: Eq](t: TargetDesc[F, C], inner: C, outer: C) -> bool
+    val o = class_desc_of(t, outer)
+
+    for r in class_desc_of(t, inner).regs
+        if !o.regs.contains(r) then return false
+
+    true
+
+// `d`'s constraints, as text, but those naming operand `skip`.
+private constraint_texts[C](d: Desc[C], skip: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for c in d.constraints
+        val (names, text) = c match
+            Tied(a, b) -> ([a, b], s"tied('${a}', '${b}')")
+            Fixed(n, r) -> ([n, n], s"fixed('${n}', ${r})")
+            Placed(v, r) -> ([v, r], s"placed('${v}', '${r}')")
+
+        if names[0] != skip && names[1] != skip then out.push(text)
+
+    out
+
+private effect_text(e: Effect) -> string = e match
+    EfSets(s) -> s"sets state '${s}'"
+    EfReads(s) -> s"reads state '${s}'"
+    EfClobbers(s) -> s"leaves state '${s}' unspecified"
+
+private effect_verb(e: Effect) -> string = e match
+    EfSets(s) -> s"set state '${s}'"
+    EfReads(s) -> s"read state '${s}'"
+    EfClobbers(s) -> s"leave state '${s}' unspecified"
+
+// -- the term that is the location (D1451) -----------------------------------------------------------------
+
+// The text of every step of `s`, its operands' texts in place of their numbers and its width after it;
+// a step `loc` answers true for is written `LOC` and its width instead.
+private term_texts(s: Sem, loc: &Fn(u32, string) -> bool) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<s.steps.len()
+        val full = substituted(step_body(s, i), out) + s":${s.steps[i].w}"
+
+        out.push(if loc(u32(i), full) then s"LOC:${s.steps[i].w}" else full)
+
+    out
+
+// The term step `i` of `s` computes, each operand written out, as a message names it.
+private term_of(s: Sem, i: usize) -> string = term_texts(s, (k: u32, t: string) -> false)[i]
+
+// Step `i` of `s` as `step_text` writes it, without the `%i:w = ` naming a value step.
+private step_body(s: Sem, i: usize) -> string
+    val t = step_text(s, i)
+
+    if s.steps[i].w == 0 then return t
+
+    val b = t.bytes
+
+    for k in 0..<b.len
+        if b[k] == u8('=') then return t[k + 2..<b.len]
+
+    t
+
+// `text` with each `%k` replaced by `(` the text of step `k` `)`.
+private substituted(text: string, texts: Buf[string]) -> string
+    val b = text.bytes
+    val n = b.len
+    var out = ""
+    var from: usize = 0
+    var k: usize = 0
+
+    while k < n
+        if b[k] == u8('%')
+            var e = k + 1
+            var j: usize = 0
+
+            while e < n && b[e] >= u8('0') && b[e] <= u8('9')
+                j = j * 10 + usize(b[e] - u8('0'))
+                e += 1
+
+            if e > k + 1 && j < texts.len()
+                out = out + text[from..<k] + "(" + texts[j] + ")"
+                from = e
+                k = e
+                continue
+
+        k += 1
+
+    out + text[from..<n]
+end substituted
+
+// Whether step `i` of `s` is an effect rather than a value.
+private is_effect_step(s: Sem, i: usize) -> bool = s.steps[i].op match
+    SoSet(_, _) | SoSetState(_, _) | SoStore(_, _, _) | SoRequire(_, _) | SoBranch(_) | SoBranchIf(_, _) | SoJump(_) | SoTrap(_) | SoModel(_) -> true
+    _ -> false
+
+// The effects of `s` as `texts` writes them, in order.
+private effect_texts(s: Sem, texts: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<s.steps.len()
+        if is_effect_step(s, i) then out.push(texts[i])
+
+    out
+
+// The first step of member semantics `ms` whose term, put for every read of `operand` in the form's
+// semantics `rs`, makes the two the same term for term, and that term's text; `None` where none does.
+location_term(rs: Sem, operand: string, ms: Sem) -> Option[(u32, string)]
+    val want = effect_texts(rs, term_texts(rs, (i: u32, t: string) -> rs.steps[usize(i)].op == SoRead(operand)))
+    val full = term_texts(ms, (i: u32, t: string) -> false)
+
+    for j in 0..<ms.steps.len()
+        if is_effect_step(ms, j) then continue
+
+        var earlier = false
+
+        for k in 0..<j
+            if full[k] == full[j] then earlier = true
+
+        if earlier then continue
+
+        val cand = full[j]
+        val got = effect_texts(ms, term_texts(ms, (i: u32, t: string) -> t == cand))
+
+        if same_texts(want, got) then return Some((u32(j), cand))
+
+    None
+
+private same_texts(a: Buf[string], b: Buf[string]) -> bool
+    if a.len() != b.len() then return false
+
+    for k in 0..<a.len()
+        if a[k] != b[k] then return false
+
+    true
+
+// The operands the term at step `j` of `s` reads, each once, in the order first read.
+private term_reads(s: Sem, j: u32) -> Buf[string]
+    var out: Buf[string] = buf()
+    var on: Buf[bool] = buf_filled(s.steps.len(), false)
+
+    on[usize(j)] = true
+
+    var i = usize(j) + 1
+
+    while i > 0
+        i -= 1
+
+        if !on[i] then continue
+
+        for c in step_children(s.steps[i].op)
+            if usize(c) < on.len() then on[usize(c)] = true
+
+    for k in 0..<s.steps.len()
+        if !on[k] then continue
+
+        s.steps[k].op match
+            SoRead(n) -> if !out.contains(n) then out.push(n)
+            SoFrame(BaSlot(n), _) -> if !out.contains(n) then out.push(n)
+            _ -> ()
+
+    out
+end term_reads
+
+// The steps value step `op` reads.
+private step_children(op: SemOp) -> Buf[u32]
+    var out: Buf[u32] = buf()
+    val add = (x: u32) -> if x != NO_STEP then out.push(x)
+
+    val two = (a: u32, b: u32) ->
+        add(a)
+        add(b)
+
+    op match
+        SoArith(_, a, b) -> two(a, b)
+        SoDiv(_, a, b) -> two(a, b)
+        SoBitwise(_, a, b) -> two(a, b)
+        SoShift(_, a, b) -> two(a, b)
+        SoCount(_, a, b) -> two(a, b)
+        SoCmp(_, a, b) -> two(a, b)
+        SoConcat(a, b) -> two(a, b)
+        SoSelect(c, a, b) ->
+            add(c)
+            two(a, b)
+        SoZext(a) -> add(a)
+        SoSext(a) -> add(a)
+        SoTrunc(a) -> add(a)
+        SoExtract(a, _) -> add(a)
+        SoLoad(a, _) -> add(a)
+        SoFrame(_, a) -> add(a)
+        SoSym(_, a) -> add(a)
+        SoRaised(a) -> add(a)
+        SoFloat(_, a, b, c, rm) ->
+            two(a, b)
+            two(c, rm)
+        _ -> ()
+
+    out
+end step_children
+
+// -- the check of the members (D1453) ----------------------------------------------------------------------
+
+// What the check of a target's families did: its refusals, how many members it ran, and how many runs.
+struct FamilyReport
+    errors: Buf[string]
+    members: u32
+    runs: u64
+
+// Where the check's frame objects lie, how far apart, and what an access anywhere else answers.
+private val FAM_BASE: u64 = 0x1000
+private val FAM_SPAN: u64 = 64
+private val FAM_SLOTS: u64 = 4
+
+// What every state holds at the start of a run: all zeros, all ones, alternate bits.
+private val STATE_PATTERNS: []const u64 = [0, 0xffffffffffffffff, 0x5555555555555555]
+
+// The machine the check runs a member and its form on: the instance's values and results, the states,
+// the frame objects' bytes, the value a load anywhere else answers, and each store anywhere else.
+private struct FamHost
+    args: Buf[u64]
+    res: Buf[u64]
+    states: Buf[u64]
+    mem: Buf[u8]
+    other: u64
+    stored: Buf[string]
+
+impl SemHost for FamHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+
+    sem_put(*self, k: u32, v: u64)
+        self.res[usize(k)] = v
+
+    sem_state(*self, i: u32) -> u64 = self.states[usize(i)]
+
+    sem_set_state(*self, i: u32, v: u64)
+        self.states[usize(i)] = v
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+        if addr >= FAM_BASE && addr + u64(bytes) <= FAM_BASE + FAM_SPAN * FAM_SLOTS
+            var v: u128 = 0
+
+            for k in 0..<bytes
+                v = v | (u128(self.mem[usize(addr - FAM_BASE) + usize(k)]) << u128(8 * k))
+
+            return Ok(v)
+
+        Ok(u128(self.other))
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        if addr >= FAM_BASE && addr + u64(bytes) <= FAM_BASE + FAM_SPAN * FAM_SLOTS
+            for k in 0..<bytes
+                self.mem[usize(addr - FAM_BASE) + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+        else
+            self.stored.push(s"${bytes} bytes of ${v}")
+
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = base match
+        BaSlot(_) -> FAM_BASE + u64(slot) * FAM_SPAN +% off
+        _ -> 0x8000 +% off
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0x9000 +% off
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+
+    sem_fault(*self, kind: string) -> string = ""
+
+    sem_pc(*self) -> Option[u64] = None
+
+    sem_next(*self) -> Option[u64] = None
+
+    override sem_unspec(*self) -> u64 = 0x5a5a5a5a5a5a5a5a
+
+// Runs instance `op` of `t` on `h` with its values `args`: how it ended and what it wrote.
+private run_inst[F, C](t: TargetDesc[F, C], op: F, args: Buf[u64], h: *FamHost) -> string
+    val d = desc_of(t, op)
+    val bound = bind_sem(d.sem.unwrap(), d, op, t.states)
+    var n: usize = 0
+
+    for o in d.operands
+        if writes_value(o) then n += 1
+
+    h.args = args
+    h.res = buf_filled(n, u64(0))
+
+    var scratch: Buf[u128] = buf_filled(2 * bound.steps.len(), u128(0))
+    val end = eval_sem(bound, h, scratch)
+    val how = end match
+        SeNext -> "on"
+        SeGo(k) -> s"to successor ${k}"
+        SeJump(a) -> s"to 0x${a}"
+        SeTrap(v) -> s"trap ${v}"
+        SeModel -> "the model's"
+        SeFault(w) -> s"fault: ${w}"
+    var rs: Buf[string] = buf()
+
+    for r in h.res
+        rs.push(s"${r}")
+
+    s"${how}, writing [${rs.join(", ")}]"
+
+// What `h` holds after a run: the states, the frame objects' bytes that are not zero (by their place in
+// the frame) and the stores elsewhere.
+private host_text(h: FamHost) -> string
+    var ss: Buf[string] = buf()
+    var ms: Buf[string] = buf()
+
+    for v in h.states
+        ss.push(s"${v}")
+
+    for k in 0..<h.mem.len()
+        if h.mem[k] != 0 then ms.push(s"${k}: ${h.mem[k]}")
+
+    s"states [${ss.join(", ")}], frame [${ms.join(", ")}], stores [${h.stored.join("; ")}]"
+
+// The values an input of `w` bits takes in the check: 0, 1, the largest and least signed, one below the
+// largest unsigned, all ones, and alternate bits.
+private boundary_values(w: u32) -> Buf[u64]
+    val m = if w >= 64 then ~u64(0) else (u64(1) << u64(w)) - 1
+    val top = if w == 0 then 0 else u64(1) << u64(if w > 64 then 63 else w - 1)
+    var out: Buf[u64] = buf()
+    val each: [7]u64 = [0, 1, top - 1, top, m - 1, m, 0x5555555555555555]
+
+    for v in each
+        val x = v & m
+
+        if !out.contains(x) then out.push(x)
+
+    out
+
+// Every state of `t` set to `p`'s bits it has.
+private states_at[F, C](t: TargetDesc[F, C], p: u64) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    for s in t.states
+        out.push(if s.bits >= 64 then p else p & ((u64(1) << u64(s.bits)) - 1))
+
+    out
+
+// The check of every family of `t` (D1453): each member and its form run on the same inputs — each other
+// register the form reads at its boundary values, every state at all zeros, all ones and alternate bits,
+// and the operand at its location's values — must end the same way, write the same results and leave the
+// same states, frame objects and stores. A member reading a frame object runs after the spill role has
+// stored the value there, and so does the form; an immediate member holds the value, and memory answers
+// a member's load with it. A family `families_of` refuses is reported as it says.
+family_check[F, C: Eq](t: TargetDesc[F, C]) -> FamilyReport
+    val fams = families_of(t) match
+        Ok(x) -> x
+        Err(es) -> return FamilyReport(es, 0, 0)
+    var errors: Buf[string] = buf()
+    var members: u32 = 0
+    var runs: u64 = 0
+
+    for i in 0..<fams.len()
+        val fam = fams[i]
+        val who = s"family '${family_name(t.families[i])}'"
+        val d = desc_of(t, fam.form)
+        var others: Buf[(string, u32)] = buf()
+
+        // The other values the form reads, by name and their class's width.
+        for o in d.operands
+            if reads_value(o) && o.name != fam.operand
+                others.push((o.name, o.kind match
+                    OkReg(c) -> class_desc_of(t, c).bits
+                    _ -> 64))
+
+        val vbits = class_desc_of(t, fam.class).bits
+
+        for m in fam.members
+            members += 1
+
+            val (e, n) = member_check(t, fam, d, others, vbits, m)
+
+            runs += n
+
+            if e != "" then errors.push(s"${who}: member '${form_name(m.form)}' ${e}")
+
+    FamilyReport(errors, members, runs)
+end family_check
+
+// Where an address register of a member reading memory points in the check: away from the frame objects.
+private val FAM_ADDRESS: u64 = 0x8000
+
+// The names of the values `d` reads, in order.
+private read_names[C](d: Desc[C]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for o in d.operands
+        if reads_value(o) then out.push(o.name)
+
+    out
+
+// The check of member `m` of family `fam`, whose form `d` reads `others` (by name and width) beside the
+// operand, of `vbits` bits: its first disagreement, or "", and how many runs it took. A register only the
+// member reads, an address, holds `FAM_ADDRESS`.
+private member_check[F, C: Eq](t: TargetDesc[F, C], fam: Family[F, C], d: Desc[C], others: Buf[(string, u32)], vbits: u32, m: Member[F]) -> (string, u64)
+    val e = desc_of(t, m.form)
+    val rnames = read_names(d)
+    val mnames = read_names(e)
+    var vals: Buf[(u64, i128)] = buf()
+    var spill: Option[F] = None
+    var op = m.form
+
+    m.loc match
+        LcImm(n) ->
+            val range = operand_of(e, n).unwrap().kind match
+                OkImm(r) -> Some(r)
+                _ -> None
+            val pred = operand_of(e, n).unwrap().kind match
+                OkPred(p) -> pred_of(t, p)
+                _ -> None
+
+            for v in imm_samples(ImmCheck(range, pred, vbits))
+                vals.push((u64.wrap(v) & mask64_of(vbits), v))
+        LcSlot(s, o) ->
+            spill = spill_of(t, fam.class, SlotId(0))
+
+            if spill.is_none() then return (s"reads a frame object, and the description has no spill role for class '${class_desc_of(t, fam.class).name}'", 0)
+
+            op = with_operand(with_operand(op, s, OvId("Slot", 0)).unwrap_or(op), o, OvInt(0)).unwrap_or(op)
+
+            for v in boundary_values(vbits)
+                vals.push((v, 0))
+        LcMem ->
+            for v in boundary_values(vbits)
+                vals.push((v, 0))
+
+    var runs: u64 = 0
+    var idx: Buf[usize] = buf_filled(others.len(), usize(0))
+
+    loop
+        for (v, imm) in vals
+            for p in STATE_PATTERNS
+                var theirs: Buf[u64] = buf()
+                var mine: Buf[u64] = buf()
+                val value = (n: string) ->
+                    var x = FAM_ADDRESS
+
+                    for k in 0..<others.len()
+                        if others[k].0 == n then x = boundary_values(others[k].1)[idx[k]]
+
+                    x
+
+                for n in rnames
+                    theirs.push(if n == fam.operand then v else value(n))
+
+                for n in mnames
+                    mine.push(value(n))
+
+                var hr = FamHost(buf(), buf(), states_at(t, p), buf_filled(usize(FAM_SPAN * FAM_SLOTS), u8(0)), v, buf())
+                var hm = FamHost(buf(), buf(), states_at(t, p), buf_filled(usize(FAM_SPAN * FAM_SLOTS), u8(0)), v, buf())
+
+                spill match
+                    Some(sp) ->
+                        var one: Buf[u64] = buf()
+
+                        one.push(v)
+                        run_inst(t, sp, one, &hr)
+                        run_inst(t, sp, one.copy(), &hm)
+                    None -> ()
+
+                val inst = m.loc match
+                    LcImm(n) -> with_operand(op, n, OvInt(imm)).unwrap_or(op)
+                    _ -> op
+                val a = run_inst(t, fam.form, theirs, &hr) + "; " + host_text(hr)
+                val b = run_inst(t, inst, mine, &hm) + "; " + host_text(hm)
+
+                runs += 1
+
+                if a != b
+                    var ins: Buf[string] = buf()
+
+                    for x in theirs
+                        ins.push(s"0x${fmt_hex(x)}")
+
+                    return (s"disagrees with its form on [${ins.join(", ")}] and states 0x${fmt_hex(p)}: it goes ${b}; its form goes ${a}", runs)
+
+        // The next combination of the other values.
+        var k = others.len()
+        var carried = true
+
+        while carried && k > 0
+            k -= 1
+            idx[k] += 1
+
+            if idx[k] < boundary_values(others[k].1).len() then carried = false
+            else idx[k] = 0
+
+        if carried then break
+
+    ("", runs)
+end member_check
+
+private mask64_of(w: u32) -> u64 = if w >= 64 then ~u64(0) else (u64(1) << u64(w)) - 1
+
+private fmt_hex(v: u64) -> string = fmt.hex(v)
+
+// The predicate named `name` that `t` describes, if any.
+private pred_of[F, C](t: TargetDesc[F, C], name: string) -> Option[ImmPred]
+    for p in t.preds
+        if p.name == name then return Some(p)
+
+    None
+
+// Every refusal of `t`'s families, the check's included: what `verify_target` reports of them.
+family_errors[F, C: Eq](t: TargetDesc[F, C]) -> Buf[string] = family_check(t).errors
+
+// -- the fold table (D1454) --------------------------------------------------------------------------------
+
+// One row of the fold table: where an instance of `form` reads value `arg` (by its place among the values
+// it reads) from a register, `member` reads it from frame object `slot` at offset `offset`, with no reload.
+struct Fold[F]
+    form: F
+    arg: u32
+    member: F
+    slot: string = ""
+    offset: string = ""
+
+// The fold table of `t`, derived from its families: each member reading a frame object, by its family's
+// form and operand. A description `verify_target` passed is read as it is.
+fold_table[F, C: Eq](t: TargetDesc[F, C]) -> Buf[Fold[F]]
+    var out: Buf[Fold[F]] = buf()
+
+    for fd in t.families
+        var arg: u32 = 0
+        var place: i64 = -1
+
+        for o in desc_of(t, fd.form).operands
+            if o.name == fd.operand && reads_value(o) then place = i64(arg)
+
+            if reads_value(o) then arg += 1
+
+        if place < 0 then continue
+
+        for m in fd.members
+            val s = slot_operand(desc_of(t, m))
+
+            if s == "" then continue
+
+            access_of(t, m) match
+                Some(r) -> out.push(Fold(fd.form, u32(place), m, s, r.offset))
+                None -> ()
+
+    out
+
+// The rows of `folds` for `op`'s form.
+folds_for[F](folds: Buf[Fold[F]], op: F) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    if folds.is_empty() then return out
+
+    val k = form_index(op)
+
+    for i in 0..<folds.len()
+        if form_index(folds[i].form) == k then out.push(u32(i))
+
+    out
+
+// Instance `op` of fold row `f`'s form, its value `f.arg` read from slot `s` instead: the member, each
+// operand field the two share by name copied from `op`, its frame object `s` at offset 0.
+fold_into[F](f: Fold[F], op: F, s: SlotId) -> F
+    var out = f.member
+
+    for g in operand_fields(f.member)
+        if g.path == f.slot || g.path == f.offset then continue
+
+        operand_value(op, g.path) match
+            Some(v) -> out = with_operand(out, g.path, v).unwrap_or(out)
+            None -> ()
+
+    out = with_operand(out, f.slot, OvId("Slot", u32(s))).unwrap_or(out)
+    with_operand(out, f.offset, OvInt(0)).unwrap_or(out)
+
+// The fold table as text, a row a line: `form.operand -> member`.
+fold_text[F, C: Eq](t: TargetDesc[F, C]) -> string
+    var out: Buf[string] = buf()
+
+    for f in fold_table(t)
+        var name = ""
+        var k: u32 = 0
+
+        for o in desc_of(t, f.form).operands
+            if reads_value(o)
+                if k == f.arg then name = o.name
+
+                k += 1
+
+        out.push(s"${form_name(f.form)}.${name} -> ${form_name(f.member)}")
+
+    out.join("\n")
+
+// Every family of `t` as text, a family a line: `form.operand: member at location, …`; or the refusals.
+families_text[F, C: Eq](t: TargetDesc[F, C]) -> string = families_of(t) match
+    Ok(fs) ->
+        var out: Buf[string] = buf()
+
+        for f in fs
+            var ms: Buf[string] = buf()
+
+            for m in f.members
+                ms.push(s"${form_name(m.form)} ${loc_word(m.loc)}")
+
+            out.push(s"${form_name(f.form)}.${f.operand}: ${ms.join(", ")}")
+
+        out.join("\n")
+    Err(es) -> es.join("\n")

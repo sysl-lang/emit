@@ -1,0 +1,340 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.text.{replace_all, split}
+import org.emitcode.ir.*
+
+// Thread-local addresses as nodes of the back session (`reach.sysl`, D2285–D2290): each computed once,
+// where it dominates its uses, off the paths that do not need it and out of the loops that do; an offset
+// one sum over it; nothing where the target counts the address as a constant or before legalisation; the
+// audit and the samples holding each node to its address; and the entry's operations where no session
+// runs.
+
+private val GLOBALS = ("emit 1\n\nglobal @t : i32 = i32 5, align 4, thread_local\nglobal @p : i64 = i64 2, align 8, thread_local\n"
+    + "global @e : i32, align 4, thread_local, extern\nglobal @g : i32 = i32 7, align 4\n\nfunc @take(%p: ptr) {\n    ret\n}\n\n")
+
+// A 64-bit machine that takes every operation and computes a thread-local's address in `forms` forms.
+private threads(m: &Module, forms: u64, table: Option[MachTable] = None) -> Legality =
+    Legality((ty: TypeId) -> m.type_at(ty) match
+            TInt(bits) -> bits == 1 || bits == 32 || bits == 64
+            _ -> true,
+        (op: Op, args: Buf[TypeId], amount: Option[u64]) -> true, table, buf(), forms)
+
+// The session over the last function of `m`, on legal IR for `l` where one is given.
+private over(m: &Module, l: Option[Legality]) -> &Session
+    val f = subject(m)
+    val g = flow_of(f)
+    val d = dominators(g)
+
+    session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, l)
+
+// The session over `@main` as `head` declares it, with body `text`.
+private session_at(head: string, text: string, forms: u64) -> &Session
+    val m = parsed(s"${GLOBALS}func @main${head} {\n${text}}\n")
+
+    over(m, Some(threads(m, forms)))
+
+// The last function of `m`, its lines joined by `; `, without its head and its closing brace.
+private lines_of(m: &Module) -> string
+    val all = replace_all(replace_all(print_module(m), "\n", "; "), "    ", "")
+    val main = split(all, "func @main")[1]
+
+    main[split(main, "{; ")[0].len + 3..<main.len - 5]
+
+// `@main` as `head` declares it with body `text`, after a session audited and sampled, verified: its body's
+// lines joined by `; `.
+private reached_at(head: string, text: string, forms: u64) -> string
+    val s = session_at(head, text, forms)
+    val a = s.audit()
+
+    if a != "" then return s"audit: ${a}"
+
+    val c = s.consistent(24)
+
+    if c != "" then return s"consistency: ${c}"
+
+    s.m.funcs[s.m.funcs.len() - 1] = s.elaborate()
+
+    val v = verify_text(s.m)
+
+    if v != "" then s"verify: ${v}" else lines_of(s.m)
+
+private reached(head: string, text: string) -> string = reached_at(head, text, 4)
+
+// -- where the address is computed --------------------------------------------------------------------
+
+@test
+reach_one_use_is_computed_at_the_use()
+    assert_eq(reached("() -> i32", "%a = load i32, @t, align 4\nret %a\n"), "%0 = ptr.add @t, i64 0; %a = load i32, %0, align 4; ret %a")
+
+@test
+reach_several_uses_in_a_block_share_one()
+    assert_eq(reached("(%v: i32) -> i32", "%a = load i32, @t, align 4\nstore %v, @t, align 4\ncall @take(@t)\n%b = load i32, @t, align 4\n%c = add.wrap %a, %b\nret %c\n"),
+        "%0 = ptr.add @t, i64 0; %a = load i32, %0, align 4; store %v, %0, align 4; call @take(%0); %b = load i32, %0, align 4; %c = add.wrap %a, %b; ret %c")
+
+// Uses in two arms and none before them: once, before the branch, the latest point both arms see.
+@test
+reach_uses_in_two_arms_share_the_one_before_them()
+    assert_eq(reached("(%c: i1, %v: i32)", "if %c {\nstore %v, @t, align 4\nyield\n} else {\nstore i32 1, @t, align 4\nyield\n}\nret\n"),
+        "%0 = ptr.add @t, i64 0; if %c {; store %v, %0, align 4; yield; } else {; store i32 1, %0, align 4; yield; }; ret")
+
+// The arm that does not use it does not compute it.
+@test
+reach_a_use_in_one_arm_is_computed_there()
+    assert_eq(reached("(%c: i1, %v: i32)", "if %c {\nstore %v, @t, align 4\nyield\n} else {\nstore i32 1, @g, align 4\nyield\n}\nret\n"),
+        "if %c {; %0 = ptr.add @t, i64 0; store %v, %0, align 4; yield; } else {; store i32 1, @g, align 4; yield; }; ret")
+
+@test
+reach_a_use_after_an_early_return_is_computed_after_it()
+    assert_eq(reached("(%c: i1) -> i32", "br.if %c, ^out, ^work\n^out:\nret i32 0\n^work:\n%a = load i32, @t, align 4\nret %a\n"),
+        "br.if %c, ^out, ^work; ^out:; ret i32 0; ^work:; %0 = ptr.add @t, i64 0; %a = load i32, %0, align 4; ret %a")
+
+private val COUNT = "br ^l(i32 0)\n^l(%i: i32):\nBODY%j = add.wrap %i, i32 1\n%c = cmp.slt %j, %n\nbr.if %c, ^l(%j), ^out\n^out:\nret\n"
+private val COUNTED = "br ^l(i32 0); ^l(%i: i32):; BODY%j = add.wrap %i, i32 1; %c = cmp.slt %j, %n; br.if %c, ^l(%j), ^out; ^out:; ret"
+
+@test
+reach_a_use_in_a_loop_is_computed_before_it()
+    assert_eq(reached("(%n: i32)", replace_all(COUNT, "BODY", "store %i, @t, align 4\ncall @take(@t)\n")),
+        "%0 = ptr.add @t, i64 0; " + replace_all(COUNTED, "BODY", "store %i, %0, align 4; call @take(%0); "))
+
+// The use is on one path of the loop alone, and still the address is computed once, outside.
+@test
+reach_a_use_in_an_arm_of_a_loop_is_computed_before_the_loop()
+    assert_eq(reached("(%n: i32)", replace_all(COUNT, "BODY", "%d = cmp.eq %i, i32 3\nif %d {\nstore %i, @t, align 4\nyield\n}\n")),
+        "%0 = ptr.add @t, i64 0; " + replace_all(COUNTED, "BODY", "%d = cmp.eq %i, i32 3; if %d {; store %i, %0, align 4; yield; }; "))
+
+@test
+reach_a_use_in_a_nested_loop_is_computed_before_both()
+    assert_eq(reached("(%n: i32)", "br ^o(i32 0)\n^o(%i: i32):\nbr ^l(i32 0)\n^l(%k: i32):\nstore %k, @t, align 4\n%k2 = add.wrap %k, i32 1\n%d = cmp.slt %k2, %n\nbr.if %d, ^l(%k2), ^x\n^x:\n%j = add.wrap %i, i32 1\n%c = cmp.slt %j, %n\nbr.if %c, ^o(%j), ^out\n^out:\nret\n"),
+        "%0 = ptr.add @t, i64 0; br ^o(i32 0); ^o(%i: i32):; br ^l(i32 0); ^l(%k: i32):; store %k, %0, align 4; %k2 = add.wrap %k, i32 1; %d = cmp.slt %k2, %n; br.if %d, ^l(%k2), ^x; ^x:; %j = add.wrap %i, i32 1; %c = cmp.slt %j, %n; br.if %c, ^o(%j), ^out; ^out:; ret")
+
+// A loop on one side of a branch: computed on that side, before the loop, and not on the other.
+@test
+reach_a_loop_in_one_arm_computes_it_in_that_arm()
+    assert_eq(reached("(%b: i1, %n: i32)", "br.if %b, ^pre, ^out\n^pre:\n" + replace_all(COUNT, "BODY", "store %i, @t, align 4\n")),
+        "br.if %b, ^pre, ^out; ^pre:; %0 = ptr.add @t, i64 0; " + replace_all(COUNTED, "BODY", "store %i, %0, align 4; "))
+
+// A load no write in the loop reaches leaves it, and the address it reads is computed before it.
+@test
+reach_a_load_moved_out_of_its_loop_has_its_address_before_it()
+    assert_eq(reached("(%n: i32)", replace_all(COUNT, "BODY", "%a = load i32, @t, align 4\nstore %a, @g, align 4\n")),
+        "%0 = ptr.add @t, i64 0; %a = load i32, %0, align 4; " + replace_all(COUNTED, "BODY", "store %a, @g, align 4; "))
+
+// -- which addresses ----------------------------------------------------------------------------------
+
+// Two variables are two nodes, each placed for its own uses.
+@test
+reach_two_variables_are_placed_apart()
+    assert_eq(reached("(%c: i1)", "store i32 1, @t, align 4\nif %c {\nstore i64 2, @p, align 8\nyield\n}\nret\n"),
+        "%0 = ptr.add @t, i64 0; store i32 1, %0, align 4; if %c {; %1 = ptr.add @p, i64 0; store i64 2, %1, align 8; yield; }; ret")
+
+@test
+reach_a_declared_variable_is_computed_as_a_defined_one_is()
+    assert_eq(reached("() -> i32", "%a = load i32, @e, align 4\nret %a\n"), "%0 = ptr.add @e, i64 0; %a = load i32, %0, align 4; ret %a")
+
+@test
+reach_an_ordinary_global_is_the_constant_it_was()
+    assert_eq(reached("() -> i32", "%a = load i32, @g, align 4\nret %a\n"), "%a = load i32, @g, align 4; ret %a")
+
+// The address itself is the value: returned, stored, passed to a block, an operand of an operation.
+@test
+reach_an_escaping_address_is_the_node()
+    assert_eq(reached("() -> ptr", "ret @t\n"), "%0 = ptr.add @t, i64 0; ret %0")
+    assert_eq(reached("(%q: ptr)", "store @t, %q, align 8\nret\n"), "%0 = ptr.add @t, i64 0; store %0, %q, align 8; ret")
+    assert_eq(reached("(%c: i1, %q: ptr) -> ptr", "br.if %c, ^x(@t), ^x(%q)\n^x(%r: ptr):\nret %r\n"),
+        "%0 = ptr.add @t, i64 0; br.if %c, ^x(%0), ^x(%q); ^x(%r: ptr):; ret %r")
+    assert_eq(reached("(%i: i64) -> i32", "%q = ptr.add @t, %i\n%a = load i32, %q, align 4\nret %a\n"),
+        "%0 = ptr.add @t, i64 0; %q = ptr.add %0, %i; %a = load i32, %q, align 4; ret %a")
+
+// An offset is a sum over the variable's one node: positive, negative, with and without a use of the
+// variable itself, and shared by its own uses.
+@test
+reach_an_offset_is_a_sum_over_the_node()
+    assert_eq(reached("()", "store i32 1, ptr.add(@p, i64 4), align 4\nret\n"), "%0 = ptr.add @p, i64 0; %1 = ptr.add %0, i64 4; store i32 1, %1, align 4; ret")
+    assert_eq(reached("()", "store i32 1, ptr.add(@p, i64 -4), align 4\nret\n"), "%0 = ptr.add @p, i64 0; %1 = ptr.add %0, i64 -4; store i32 1, %1, align 4; ret")
+    assert_eq(reached("()", "store i32 1, ptr.add(@p, i64 4), align 4\nstore i32 2, @p, align 4\ncall @take(ptr.add(@p, i64 4))\nret\n"),
+        "%0 = ptr.add @p, i64 0; %1 = ptr.add %0, i64 4; store i32 1, %1, align 4; store i32 2, %0, align 4; call @take(%1); ret")
+
+// The sum is placed for its own uses, apart from the variable's.
+@test
+reach_an_offset_is_placed_for_its_own_uses()
+    assert_eq(reached("(%c: i1)", "store i32 2, @p, align 4\nif %c {\nstore i32 1, ptr.add(@p, i64 4), align 4\nyield\n}\nret\n"),
+        "%0 = ptr.add @p, i64 0; store i32 2, %0, align 4; if %c {; %1 = ptr.add %0, i64 4; store i32 1, %1, align 4; yield; }; ret")
+
+// A branch settled one way does not compute what only the other way was passed.
+@test
+reach_a_side_never_taken_computes_nothing()
+    assert_eq(reached("(%q: ptr) -> ptr", "br.if i1 0, ^x(@t), ^x(%q)\n^x(%r: ptr):\nret %r\n"), "br ^x(%q); ^x(%r: ptr):; ret %r")
+
+// -- where there is no node ---------------------------------------------------------------------------
+
+@test
+reach_a_target_whose_address_is_a_constant_keeps_it()
+    assert_eq(reached_at("() -> i32", "%a = load i32, @t, align 4\nret %a\n", 0), "%a = load i32, @t, align 4; ret %a")
+    assert_eq(reached_at("() -> i32", "%a = load i32, @t, align 4\nret %a\n", 1), "%0 = ptr.add @t, i64 0; %a = load i32, %0, align 4; ret %a")
+
+@test
+reach_the_session_before_legalisation_makes_no_node()
+    val m = parsed(GLOBALS + "func @main() -> i32 {\n%a = load i32, @t, align 4\nret %a\n}\n")
+    val s = over(m, None)
+
+    assert_eq(s.thread_local_cost(), 0)
+    assert(s.reached.is_empty())
+    m.funcs[m.funcs.len() - 1] = s.elaborate()
+    assert_eq(lines_of(m), "%a = load i32, @t, align 4; ret %a")
+
+// -- the graph, its price and its checks --------------------------------------------------------------
+
+private val OFFSET = "store i32 1, ptr.add(@p, i64 4), align 4\nret\n"
+
+@test
+reach_the_graph_shows_the_nodes_beside_the_constant()
+    assert_eq(session_at("()", OFFSET, 4).text(), "g0 = const\ng1 = const\ng2 = const\ng3 = reach @p\ng4 = const\ng5 = ptr.add g2 g4")
+
+// The value whose address is `@p` plus `off`, and what stands for it.
+private at_offset(s: &Session, off: i64) -> (u32, u32)
+    for v in 0..<u32(s.vals.len())
+        val here = s.vals[usize(v)].kind == K_CONST && thread_address(s.m, ConstId(s.vals[usize(v)].a)).unwrap_or((GlobalId(0), off + 1)).1 == off
+
+        if here then return (v, s.reached.get(v).unwrap())
+
+    panic("no such address")
+
+// One a node without machine rules; with them the target's forms, each weighed as every price is; nothing
+// once needed; the offset one node, or one form, more.
+@test
+reach_the_price_is_the_targets_forms()
+    val s = session_at("()", OFFSET, 4)
+    val (_, base) = at_offset(s, 0)
+    val (_, sum) = at_offset(s, 4)
+    val none = buf_filled(s.vals.len(), false)
+    val all = buf_filled(s.vals.len(), true)
+    var reach_only = buf_filled(s.vals.len(), false)
+
+    reach_only[usize(base)] = true
+    assert_eq((s.reached_price(base, none), s.reached_price(sum, none)), (1, 2))
+    assert_eq((s.reached_price(base, all), s.reached_price(sum, all)), (0, 0))
+    assert_eq(s.reached_price(sum, reach_only), 1)
+
+    val m = parsed(s"${GLOBALS}func @main() {\n${OFFSET}}\n")
+    val ms: Buf[MachRule] = buf()
+    val t = over(m, Some(threads(m, 4, Some(mach_table(ms)))))
+    val (_, b) = at_offset(t, 0)
+    val (_, o) = at_offset(t, 4)
+
+    assert_eq((t.reached_price(b, none), t.reached_price(o, none)), (256, 320))
+    assert_eq((t.reached_price(b, all), t.reached_price(o, all)), (0, 0))
+
+// Extraction gives the constant its node and the node's price: what nothing needs keeps it, and what is
+// written is free in the last round.
+@test
+reach_extraction_prices_the_address_as_its_node()
+    val s = session_at("(%i: i64)", "%x = ptr.add ptr.add(@p, i64 4), %i\n%y = ptr.add @t, %i\nstore i32 1, @t, align 4\nret\n", 4)
+    val (far, sum) = at_offset(s, 4)
+    val (near, reach) = at_offset(s, 0)
+
+    // `@p` is met for the offset alone, after `@t`.
+    val start = s.vals[usize(sum)].a
+    val base = s.reached.get(start).unwrap()
+
+    assert_eq((s.res[usize(far)], s.res[usize(near)], s.res[usize(start)]), (sum, reach, base))
+    assert_eq((s.cost[usize(far)], s.cost[usize(sum)], s.cost[usize(start)], s.cost[usize(base)]), (2, 2, 1, 1))
+    assert_eq((s.cost[usize(near)], s.cost[usize(reach)]), (0, 0))
+
+// A load moved out of its loop is written after the address it reads.
+@test
+reach_the_audit_refuses_a_load_before_its_address()
+    val s = session_at("(%n: i32)", replace_all(COUNT, "BODY", "%a = load i32, @t, align 4\nstore %a, @g, align 4\n"), 4)
+    val (_, base) = at_offset(s, 0)
+
+    assert_eq(s.mem.hoists.len(), 1)
+    assert_eq(s.audit(), "")
+    s.place[usize(base)] = NONE
+    assert_eq(s.audit(), s"load g${s.mem.hoists[0].node} is written before its address g${base}")
+
+@test
+reach_the_audit_and_the_samples_refuse_a_node_that_is_another_address()
+    val s = session_at("()", "store i32 1, @t, align 4\n" + OFFSET, 4)
+    val (v, sum) = at_offset(s, 4)
+    val (_, base) = at_offset(s, 0)
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(4), "")
+
+    // The variable itself for its offset.
+    s.reached.put(v, base)
+    assert_eq(s.audit(), s"g${base} does not compute the thread-local address g${v}")
+    assert_eq(s.consistent(4), s"g${base} is not the thread-local address g${v} on sample 0")
+
+    // Another offset.
+    val x = s.vals[usize(sum)]
+    val off = s.const_int(s.m.int(64), 8)
+    val wrong = s.push(GVal(K_NODE, x.ty, OpPtrAdd(false), x.a, off, NONE, 2, NOWHERE))
+
+    s.reached.put(v, wrong)
+    assert_eq(s.audit(), s"g${wrong} does not compute the thread-local address g${v}")
+    assert_eq(s.consistent(4), s"g${wrong} is not the thread-local address g${v} on sample 0")
+    s.reached.put(v, sum)
+    assert_eq(s.audit(), "")
+
+    // Another variable's reach for `@p`'s own.
+    val start = s.vals[usize(sum)].a
+    var other = NONE
+
+    for k in 0..<u32(s.vals.len())
+        if s.vals[usize(k)].kind == K_REACH && k != s.reached.get(start).unwrap() then other = k
+
+    s.reached.put(start, other)
+    assert_eq(s.audit(), s"g${other} does not compute the thread-local address g${start}")
+    assert_eq(s.consistent(4), s"g${other} is not the thread-local address g${start} on sample 0")
+
+// -- a function no session takes ----------------------------------------------------------------------
+
+// `^x` and `^y` enter one cycle from outside, so it is no natural loop (D282).
+private val TANGLED = "br.if %a, ^x, ^y\n^x:\nstore i32 1, @t, align 4\nbr ^y\n^y:\nstore i32 2, ptr.add(@p, i64 4), align 4\ncall @take(@t)\nbr ^x\n^dead:\nstore i32 3, @e, align 4\nret\n"
+
+// `@main` with body `text` after `optimise_legal` at `-O1`, every check and the validation on.
+private passed(head: string, text: string, forms: u64) -> string
+    val m = parsed(s"${GLOBALS}func @main${head} {\n${text}}\n")
+    val e = optimise_legal(m, O1, true, unit_costs(), threads(m, forms), (name: string) -> verify_text(m))
+
+    if e != "" then e else lines_of(m)
+
+// Each address a path reaches is computed once at the entry, an offset over it; dead code keeps its own.
+@test
+reach_a_tangled_cycle_computes_each_address_at_the_entry()
+    assert_eq(passed("(%a: i1)", TANGLED, 4),
+        "%0 = ptr.add @p, i64 0; %1 = ptr.add %0, i64 4; %2 = ptr.add @t, i64 0; br.if %a, ^x, ^y; ^x:; store i32 1, %2, align 4; br ^y; ^y:; store i32 2, %1, align 4; call @take(%2); br ^x; ^dead:; store i32 3, @e, align 4; ret")
+
+// An address passed to a block is replaced too, and what the entry held comes after the new operations.
+@test
+reach_a_tangled_cycle_replaces_what_a_branch_passes()
+    assert_eq(passed("(%a: i1, %n: i32)", "%m = add.wrap %n, i32 1\nbr.if %a, ^x(@t), ^y(ptr.add(@t, i64 4))\n^x(%q: ptr):\nstore %m, %q, align 4\nbr ^y(%q)\n^y(%r: ptr):\nbr ^x(%r)\n", 4),
+        "%0 = ptr.add @t, i64 0; %1 = ptr.add %0, i64 4; %m = add.wrap %n, i32 1; br.if %a, ^x(%0), ^y(%1); ^x(%q: ptr):; store %m, %q, align 4; br ^y(%q); ^y(%r: ptr):; br ^x(%r)")
+
+@test
+reach_a_tangled_cycle_is_left_alone_without_an_address_to_compute()
+    val plain = "br.if %a, ^x, ^y\n^x:\nstore i32 1, @g, align 4\nbr ^y\n^y:\nbr ^x\n"
+
+    assert_eq(passed("(%a: i1)", TANGLED, 0), "br.if %a, ^x, ^y; ^x:; store i32 1, @t, align 4; br ^y; ^y:; store i32 2, ptr.add(@p, i64 4), align 4; call @take(@t); br ^x; ^dead:; store i32 3, @e, align 4; ret")
+    assert_eq(passed("(%a: i1)", plain, 4), "br.if %a, ^x, ^y; ^x:; store i32 1, @g, align 4; br ^y; ^y:; br ^x")
+
+    val m = parsed(GLOBALS + "func @main(%a: i1) {\n" + plain + "}\n")
+    val g = flow_of(subject(m))
+
+    assert(reach_at_entry(m, subject(m), g, dominators(g)).is_none())
+
+// The function written again keeps its slots, its locations and what it is told, and the old one is whole.
+@test
+reach_at_the_entry_keeps_the_rest_of_the_function()
+    val m = parsed(GLOBALS + "func @main(%a: i1) export {\nslot $s : 8 align 8\n%q = addr $s  #3:1\nbr.if %a, ^x, ^y\n^x:\nstore i32 1, @t, align 4  #4:2\nbr ^y\n^y:\nstore i32 2, %q, align 4\nbr ^x\n}\n")
+    val before = print_module(m)
+    val f = subject(m)
+    val g = flow_of(f)
+    val made = reach_at_entry(m, f, g, dominators(g)).unwrap()
+
+    assert_eq(print_module(m), before)
+    m.funcs[m.funcs.len() - 1] = made
+    assert_eq(verify_text(m), "")
+    assert_eq(replace_all(replace_all(print_module(m), "%0 = ptr.add @t, i64 0\n        ", ""), "    %0 = ptr.add @t, i64 0\n", ""), replace_all(before, "store i32 1, @t", "store i32 1, %0"))

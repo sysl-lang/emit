@@ -1,0 +1,809 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import org.emitcode.ir.*
+import org.emitcode.interp.{IVal, eval_int, RVals, RTrap, same, op_name}
+
+// Judgments (`docs/optimizer.md § Correctness`, D971, D1150–D1156). A rule of the table is proved
+// (D261). Every other rewrite a session makes records a **judgment** when it is made: the values, the
+// fact or truth it relied on, and the place where it holds.
+//
+// - **The audit** (`claims_audit`, every checked compile) takes each judgment against its stated
+//   premise and against what elaboration writes from: the recurrence or exit it names as recorded,
+//   the truth or the access it names in force where it says, the facts as recorded. It never calls
+//   the code that made the rewrite. It also finds every rewrite of these kinds the session made from
+//   what it made — the unions, the dropped operations, the operands read as constants, the settled
+//   branches — and refuses one with no judgment.
+// - **The samples** (`claims_sampled`, class consistency in the tests) evaluate each judgment where
+//   its premise holds on the sample: a use-site constant and a settled branch against their
+//   condition's value wherever the truths in force at their place hold; a `trap` made `poison`
+//   against the operation, which must not trap there; a dropped `freeze` against its operand, which
+//   must not be poison; an exit union on the arrivals the sample's trip count reaches.
+
+// The kinds of rewrite that are no rule of the table.
+// - `J_REC`: a recurrence joined to a parameter its loop gains (`recur.sysl`, D405);
+// - `J_SHARE`: a recurrence joined to another's parameter plus a constant (D950);
+// - `J_EXIT`: an exit's condition joined to a test on another recurrence (D405);
+// - `J_KNOWN`: a value joined to the one number its facts allow (D695);
+// - `J_UNTRAP`: a `trap`-mode operation that cannot trap where it stands made the `poison`-mode node
+//   (D694);
+// - `J_UNFREEZE`: a `freeze` of a value that is never poison dropped (D694);
+// - `J_CONST`: a use of the skeleton reading a condition known where it stands as its constant (D697);
+// - `J_SETTLED`: a branch whose condition the session settles keeping one side (D750).
+val J_REC: u8 = 1
+val J_SHARE: u8 = 2
+val J_EXIT: u8 = 3
+val J_KNOWN: u8 = 4
+val J_UNTRAP: u8 = 5
+val J_UNFREEZE: u8 = 6
+val J_CONST: u8 = 7
+val J_SETTLED: u8 = 8
+
+// What a judgment relied on.
+// - `P_TRUTH`: entry `why` of the known conditions (`Phase.known`);
+// - `P_FACTS`: the facts recorded with the values, which have no scope;
+// - `P_ACCESS`: entry `why` of the addresses accessed before (`Phase.accessed`);
+// - `P_FOLD`: the operands are constants;
+// - `P_SCOPE`: the truths and facts in force at the place, together;
+// - `P_REC`: recurrence `why` (`Phase.recs`);
+// - `P_EXIT`: exit `why` (`Phase.exits`);
+// - `P_CLASS`: the constant extraction picked for the condition;
+// - `P_USE`: the constant a use read the condition as, itself a judgment.
+val P_NONE: u8 = 0
+val P_TRUTH: u8 = 1
+val P_FACTS: u8 = 2
+val P_ACCESS: u8 = 3
+val P_FOLD: u8 = 4
+val P_SCOPE: u8 = 5
+val P_REC: u8 = 6
+val P_EXIT: u8 = 7
+val P_CLASS: u8 = 8
+val P_USE: u8 = 9
+
+// What makes a comparison known where it is read: a premise kind and its entry.
+struct Premise
+    by: u8
+    why: u32
+
+no_premise() -> Premise = Premise(P_NONE, NONE)
+
+// One judgment. `u` is the union it made, or `NONE`; `at` and `pos` its place, a flow node and an
+// operation of it, or for a loop's union the loop and `NONE`; `inst` the operation it rewrote, or
+// `NONE`. By kind:
+// - `J_REC`: `a` the node, `b` the parameter's leaf, `c` what the parameter steps to;
+// - `J_SHARE`: `a` the recurrence, `b` the parameter plus the constant `k`, `c` the parameter's leaf,
+//   `inst` the value the parameter stands for;
+// - `J_EXIT`: `a` the exit's condition, `b` the test, `c` the comparison before its newest
+//   alternative, `inst` the value the test compares;
+// - `J_KNOWN`: `a` the value, `b` the constant, `k` its number, `why` the value whose facts say so;
+// - `J_UNTRAP`: `a` the `poison`-mode node;
+// - `J_UNFREEZE`: `a` the operand, never poison;
+// - `J_CONST`: `a` the condition, `b` the constant it is read as, `c` the operand, `k` 0 or 1;
+// - `J_SETTLED`: `a` the condition as the session writes it, `b` the constant it reads as, `c` the
+//   condition as the program computes it, `k` the side taken.
+struct Claim
+    kind: u8
+    by: u8
+    why: u32
+    u: u32
+    a: u32
+    b: u32
+    c: u32
+    at: u32
+    pos: u32
+    inst: u32
+    k: i64
+
+// The place of operation `i` among its block's operations.
+place_in_block(f: &Function, i: InstId) -> u32
+    val is = f.block_at(f.inst_at(i).block).insts
+
+    for k in 0..<is.len()
+        if is[k] == i then return u32(k)
+
+    NONE
+
+// Whether rule `k` is no rule of the table, so that what it joins is held by a judgment.
+judged_rule(k: u32) -> bool = k == RULE_REC || k == RULE_EXIT || k == RULE_SHARE || k == RULE_KNOWN
+
+// The judgment kind a union by rule `k` records.
+private kind_of_rule(k: u32) -> u8 = if k == RULE_REC then J_REC else if k == RULE_EXIT then J_EXIT else if k == RULE_SHARE then J_SHARE else J_KNOWN
+
+// -- the audit ---------------------------------------------------------------------------------------
+
+// Why the judgments of `s` are not what it may hold, or "": the first judgment its premise does not
+// support, or the first rewrite of a judged kind with no judgment.
+claims_audit(s: *Session) -> string
+    val n = s.vals.len()
+    var by_union: Buf[u32] = buf_filled(n, NONE)
+    var by_inst: Buf[u32] = buf_filled(s.f.insts.len(), NONE)
+    var uses: Map[u64, u32] = map()
+
+    for j in 0..<s.x.claims.len()
+        val c = s.x.claims[j]
+
+        if c.u != NONE
+            if usize(c.u) < n then by_union[usize(c.u)] = u32(j)
+        else if c.kind == J_CONST
+            uses.put((u64(c.inst) << 16) | u64(c.c), u32(j))
+        else if c.inst != NONE && usize(c.inst) < by_inst.len()
+            by_inst[usize(c.inst)] = u32(j)
+
+    for c in s.x.claims
+        val why = claim_error(s, c, uses)
+
+        if why != "" then return why
+
+    for v in 0..<n
+        val x = s.vals[v]
+
+        if x.kind == K_UNION && judged_rule(x.c)
+            if by_union[v] == NONE || s.x.claims[usize(by_union[v])].kind != kind_of_rule(x.c) then return s"g${v}: its union by '${s.rule_name(x.c)}' has no judgment"
+
+    for k in 0..<s.f.insts.len()
+        val i = InstId(u32(k))
+        val x = s.f.inst_at(i)
+
+        if s.dropped[k] && s.inst_node[k] != NONE && x.nresults == 1
+            val r = s.of[x.result(0).ix()]
+
+            if r != NONE && x.op == OpFreeze && r == s.of[s.f.arg(i, 0).ix()] && by_inst[k] == NONE then return s"operation ${k}: its freeze was dropped with no judgment"
+
+            if r != NONE && poison_mode(x.op) != x.op && s.vals[usize(r)].kind != K_LEAF && by_inst[k] == NONE then return s"operation ${k}: its trap was made poison with no judgment"
+
+        for j in 0..<x.args_len
+            if s.x.settled_args.get((u64(k) << 16) | u64(j)).is_some() && uses.get((u64(k) << 16) | u64(j)).is_none() then return s"operation ${k}: operand ${j} is read as a constant with no judgment"
+
+        if k < s.found.len() && s.found[k] != NONE && s.choice[k] == NONE && by_inst[k] == NONE then return s"operation ${k}: its branch was settled with no judgment"
+
+    ""
+end claims_audit
+
+// Why judgment `c` of `s` does not hold by its premise, or ""; `uses` finds the judgment of each
+// operand read as a constant.
+private claim_error(s: *Session, c: Claim, uses: Map[u64, u32]) -> string
+    if c.kind == J_REC then return rec_error(s, c)
+
+    if c.kind == J_SHARE then return share_error(s, c)
+
+    if c.kind == J_EXIT then return exit_error(s, c)
+
+    if c.kind == J_KNOWN then return known_error(s, c)
+
+    if c.kind == J_UNTRAP || c.kind == J_UNFREEZE then return pinned_error(s, c)
+
+    if c.kind == J_CONST then return const_error(s, c)
+
+    if c.kind == J_SETTLED then return settled_error(s, c, uses)
+
+    s"a judgment of no kind (${c.kind})"
+
+// The union judgment `c` records: one by the rule of its kind, of the value it says.
+private union_error(s: *Session, c: Claim, rule: u32) -> string
+    if c.u == NONE || usize(c.u) >= s.vals.len() then return s"a judgment by '${s.rule_name(rule)}' names no union"
+
+    val x = s.vals[usize(c.u)]
+
+    if x.kind != K_UNION || x.c != rule || x.a != c.a then return s"g${c.u} is not the union by '${s.rule_name(rule)}' its judgment records"
+
+    ""
+
+// The `Iv` union `u` stands for, as an index, or `NONE`.
+private iv_of_union(s: *Session, u: u32) -> u32
+    for j in 0..<s.x.ivs.len()
+        if s.x.ivs[j].joined == u then return u32(j)
+
+    NONE
+
+// The `Iv` of the parameter whose leaf is `leaf`, as an index, or `NONE`.
+private iv_of_leaf(s: *Session, leaf: u32) -> u32
+    for j in 0..<s.x.ivs.len()
+        if s.x.ivs[j].leaf == leaf then return u32(j)
+
+    NONE
+
+// Whether graph value `v` is `op` over `args`: its node is, the operands of a commutative operation in
+// either order; or `v` is the constant the interpreter gives for constant `args`. An operand matches
+// as the same value or as a constant of the same number.
+private computes(s: *Session, v: u32, op: Op, args: Buf[u32]) -> bool
+    val r = root_of(s, v)
+    val x = s.vals[usize(r)]
+
+    if x.kind == K_NODE && x.op == op && usize(x.n) == args.len()
+        if args.len() == 1 then return operand_is(s, x.a, args[0])
+
+        if operand_is(s, x.a, args[0]) && operand_is(s, x.b, args[1]) then return true
+
+        return desc(op).commutative && operand_is(s, x.a, args[1]) && operand_is(s, x.b, args[0])
+
+    val got = s.ival(r)
+
+    if got.is_none() then return false
+
+    var vs: Buf[IVal] = buf()
+
+    for a in args
+        val y = s.ival(root_of(s, a))
+
+        if y.is_none() then return false
+
+        vs.push(y.unwrap())
+
+    eval_int(fold_mode(op), vs, s.width(x.ty)) match
+        RVals(out) -> out[0].poison == got.unwrap().poison && same(out[0].w, got.unwrap().w)
+        _ -> false
+end computes
+
+// Whether operand `o` of a node is the value `want`: the same value, or both constants of one number.
+private operand_is(s: *Session, o: u32, want: u32) -> bool
+    if o == want || root_of(s, o) == root_of(s, want) then return true
+
+    val a = s.ival(root_of(s, o))
+    val b = s.ival(root_of(s, want))
+
+    a.is_some() && b.is_some() && !a.unwrap().poison && !b.unwrap().poison && same(a.unwrap().w, b.unwrap().w)
+
+// Whether graph value `v` is `p` plus the constant `k`, modulo 2 to the width of `v`'s offset: `p` itself
+// for 0, `add.wrap` over an integer, `ptr.add` over a pointer. The loop phase works out `k` as a
+// 64-bit difference, and an `i7` constant of 63 is `k` = -65 too.
+private plus_constant(s: *Session, v: u32, p: u32, k: i64) -> bool
+    val w = s.width(s.type_of(v))
+
+    if w <= 64 && u64.wrap(k) & umax_of(w) == 0 then return v == p
+
+    val x = s.vals[usize(root_of(s, v))]
+
+    if x.kind != K_NODE || x.n != 2 || !(x.op == OpArith(ArAdd, OvWrap) || x.op == OpPtrAdd(false)) then return false
+
+    // A pointer is the first operand of `ptr.add`; `add.wrap` takes its constant either side.
+    val other = if x.a == p then x.b else if x.b == p && x.op != OpPtrAdd(false) then x.a else NONE
+
+    if other == NONE then return false
+
+    val c = signed_const(s, other)
+    val bits = s.width(s.type_of(other))
+
+    c.is_some() && bits <= 64 && (u64.wrap(c.unwrap()) -% u64.wrap(k)) & umax_of(bits) == 0
+
+// Whether `step` is the parameter `leaf` stepped by `by`, as a recurrence's parameter steps.
+private steps_by(s: *Session, step: u32, leaf: u32, by: u32) -> bool
+    val b = signed_const(s, by)
+
+    if step == leaf then return b.is_some() && b.unwrap() == 0
+
+    var args: Buf[u32] = buf()
+
+    args.push(leaf)
+    args.push(by)
+    computes(s, step, OpArith(ArAdd, OvWrap), args) || computes(s, step, OpPtrAdd(false), args)
+
+// A recurrence union: the node has the recurrence the judgment names; the parameter elaboration writes
+// starts as that recurrence's start and steps by its step, in its loop, from every way in and round;
+// and the samples step it the same way.
+private rec_error(s: *Session, c: Claim) -> string
+    val u = union_error(s, c, RULE_REC)
+
+    if u != "" then return u
+
+    val x = s.vals[usize(c.u)]
+    val j = iv_of_union(s, c.u)
+
+    if j == NONE then return s"g${c.u}: no parameter of a loop stands for g${x.b}"
+
+    if c.why == NONE || usize(c.why) >= s.x.recs.len() || s.x.rec(c.a) != c.why then return s"g${c.u}: g${c.a} has no recurrence for parameter g${x.b} to carry"
+
+    val r = s.x.recs[usize(c.why)]
+    val iv = s.x.ivs[usize(j)]
+
+    if usize(r.lp) >= s.forest.loops.len() then return s"g${c.u}: parameter g${x.b} does not start as and step by the recurrence of g${c.a}"
+
+    val head = s.forest.loops[usize(r.lp)].head
+    val leaf = s.vals[usize(x.b)]
+
+    if x.b != c.b || iv.leaf != c.b || iv.of != c.a || iv.lp != r.lp || r.lp != c.at || iv.init != r.a || iv.step != c.c || leaf.kind != K_LEAF || leaf.b != head || s.x.rec(c.b) != c.why || !steps_by(s, iv.step, iv.leaf, r.b) then return s"g${c.u}: parameter g${x.b} does not start as and step by the recurrence of g${c.a}"
+
+    var stepped = false
+
+    for (p, op, by) in s.x.steps
+        if p == c.b then stepped = by == r.b && (op == OpArith(ArAdd, OvWrap) || op == OpPtrAdd(false))
+
+    if !stepped then return s"g${c.u}: the samples do not step parameter g${c.b} by the recurrence of g${c.a}"
+
+    val edges = s.x.info[usize(r.lp)].edges
+    var carried: usize = 0
+
+    for (cv, node, owner) in s.x.carried
+        if owner == c.b
+            carried += 1
+
+            var ok = false
+
+            for e in edges
+                if e.node == node then ok = cv == (if e.back then iv.step else iv.init)
+
+            if !ok then return s"g${c.u}: parameter g${c.b} is not carried round as the recurrence of g${c.a} says"
+
+    if carried != edges.len() then return s"g${c.u}: parameter g${c.b} is not carried round as the recurrence of g${c.a} says"
+
+    ""
+end rec_error
+
+// A share union: the recurrence is the one named, of the loop and step of the parameter's own, and the
+// value joined is the parameter plus the constant. A start the constant away is held where both starts
+// are constants, and by the samples everywhere.
+private share_error(s: *Session, c: Claim) -> string
+    val u = union_error(s, c, RULE_SHARE)
+
+    if u != "" then return u
+
+    val x = s.vals[usize(c.u)]
+    var at = NONE
+
+    for k in 0..<s.x.shares.len()
+        if s.x.shares[k].joined == c.u then at = u32(k)
+
+    if at == NONE then return s"g${c.u}: no recurrence of a loop is shared as g${x.b}"
+
+    val sh = s.x.shares[usize(at)]
+    val j = iv_of_leaf(s, sh.leaf)
+
+    if j == NONE then return s"g${c.u}: g${sh.leaf} is no parameter of a loop"
+
+    val iv = s.x.ivs[usize(j)]
+    val wrong = s"g${c.u}: g${c.a} is not parameter g${sh.leaf} plus ${sh.k}"
+
+    if sh.of != c.a || sh.k != c.k || sh.leaf != c.c || iv.of != c.inst || iv.lp != c.at || x.b != c.b || !plus_constant(s, x.b, sh.leaf, sh.k) then return wrong
+
+    if c.why == NONE || usize(c.why) >= s.x.recs.len() || s.x.rec(c.a) != c.why || s.x.rec(iv.of) == NONE then return wrong
+
+    val rw = s.x.recs[usize(c.why)]
+    val rv = s.x.recs[usize(s.x.rec(iv.of))]
+
+    if rw.lp != c.at || rv.lp != c.at || !operand_is(s, rw.b, rv.b) then return wrong
+
+    val aw = signed_const(s, rw.a)
+    val av = signed_const(s, rv.a)
+    val bits = s.width(s.type_of(c.a))
+
+    if aw.is_some() && av.is_some() && bits <= 64 && (u64.wrap(aw.unwrap()) -% u64.wrap(av.unwrap())) & umax_of(bits) != u64.wrap(c.k) & umax_of(bits) then return wrong
+
+    ""
+end share_error
+
+// An exit union: the exit and the value are the moved test's; the test is that value against its
+// recurrence's start plus the exit's trip count times its step, which no two arrivals up to the most
+// the exit allows give one value.
+private exit_error(s: *Session, c: Claim) -> string
+    val u = union_error(s, c, RULE_EXIT)
+
+    if u != "" then return u
+
+    val x = s.vals[usize(c.u)]
+    var at = NONE
+
+    for k in 0..<s.x.moved.len()
+        if s.x.moved[k].joined == c.u then at = u32(k)
+
+    if at == NONE then return s"g${c.u}: no exit of a loop was moved to g${x.b}"
+
+    val mv = s.x.moved[usize(at)]
+    val wrong = s"g${c.u}: the trip count of the loop's exit does not make g${x.b} of its test"
+
+    if mv.exit != c.why || mv.on != c.inst || usize(c.why) >= s.x.exits.len() || x.b != c.b || newest(s, c.c) != c.b then return wrong
+
+    val ex = s.x.exits[usize(c.why)]
+    val k = s.x.rec(c.inst)
+
+    if ex.lp != c.at || k == NONE || s.x.recs[usize(k)].lp != ex.lp then return wrong
+
+    val r = s.x.recs[usize(k)]
+    val b = signed_const(s, r.b)
+    val w = s.width(s.type_of(c.inst))
+
+    if b.is_none() || b.unwrap() == 0 || w < ex.bits || w > 64 then return wrong
+
+    val size = if b.unwrap() < 0 then u128(-i128(b.unwrap())) else u128(b.unwrap())
+
+    if w < 64 && size * ex.most >= u128(1) << u128(w) || w == 64 && size * ex.most > u128(umax_of(64)) then return wrong
+
+    // The comparison, its far side, the distance and the trip count, each by its node or, where it
+    // folded, by its number.
+    val cmp = s.vals[usize(root_of(s, c.c))]
+
+    if cmp.kind != K_NODE || cmp.op != OpCmp(if ex.on_true then CcEq else CcNe) then return wrong
+
+    val last = if cmp.a == c.inst then cmp.b else if cmp.b == c.inst then cmp.a else NONE
+
+    if last == NONE || !reaches_last(s, last, r, ex, w, b.unwrap()) then return wrong
+
+    if !never_poison_at_exit(s, c.inst, ex) then return s"g${c.u}: g${c.inst} may be poison where the exit's test stands, and the exit's condition is not"
+
+    ""
+end exit_error
+
+// Whether graph value `last`, of `w` bits, is recurrence `r`'s start plus exit `ex`'s trip count times
+// `step`, its step: by node — `add.wrap` or `ptr.add` of the start and a distance, the distance
+// `mul.wrap` of the trip count, extended to `w` bits where it is narrower, and the step — or, where a
+// side folded to a constant, by its number.
+private reaches_last(s: *Session, last: u32, r: Rec, ex: Exit, w: u32, step: i64) -> bool
+    val lx = s.vals[usize(root_of(s, last))]
+    val t = s.ival(root_of(s, ex.trips))
+
+    // The trip count as a number of `w` bits times the step, where the trip count is a constant.
+    val distance = if t.is_none() || t.unwrap().poison then None else Some((t.unwrap().w[0] & umax_of(ex.bits)) *% u64.wrap(step) & umax_of(w))
+
+    // No distance: the start itself, whatever it is (a global's address has no number).
+    if distance.is_some() && distance.unwrap() == 0 && operand_is(s, last, r.a) then return true
+
+    if lx.kind == K_CONST
+        val a = s.ival(root_of(s, r.a))
+        val got = s.ival(root_of(s, last))
+
+        return a.is_some() && distance.is_some() && got.is_some() && !a.unwrap().poison && !got.unwrap().poison && (a.unwrap().w[0] +% distance.unwrap()) & umax_of(w) == got.unwrap().w[0] & umax_of(w)
+
+    if lx.kind != K_NODE || lx.n != 2 || !(lx.op == OpArith(ArAdd, OvWrap) || lx.op == OpPtrAdd(false)) then return false
+
+    val far = if operand_is(s, lx.a, r.a) then lx.b else if lx.op != OpPtrAdd(false) && operand_is(s, lx.b, r.a) then lx.a else NONE
+
+    if far == NONE then return false
+
+    val fx = s.vals[usize(root_of(s, far))]
+
+    if fx.kind == K_CONST
+        val got = s.ival(root_of(s, far))
+
+        return distance.is_some() && got.is_some() && !got.unwrap().poison && got.unwrap().w[0] & umax_of(w) == distance.unwrap()
+
+    val trips = if fx.kind != K_NODE || fx.n != 2 || fx.op != OpArith(ArMul, OvWrap) then NONE else if operand_is(s, fx.b, r.b) then fx.a else if operand_is(s, fx.a, r.b) then fx.b else NONE
+
+    if trips == NONE then return false
+
+    var args: Buf[u32] = buf()
+
+    args.push(ex.trips)
+
+    w == ex.bits && operand_is(s, trips, ex.trips) || w > ex.bits && computes(s, trips, OpExt(false, s.m.int(w)), args)
+end reaches_last
+
+// Whether graph value `on` is not poison on any arrival at the `if` of exit `ex` (D1152): its facts say
+// it is never poison; it is a loop's parameter that steps without poison from a start never poison;
+// or an access comes before the `if` through an address that is poison wherever it is, where it
+// would be undefined behaviour. A test moved
+// to a value that may be poison where the exit's own condition is not would branch on poison.
+never_poison_at_exit(s: *Session, on: u32, ex: Exit) -> bool
+    if s.x.sound[usize(on)] then return true
+
+    for (leaf, op, _) in s.x.steps
+        if leaf == on && (op == OpArith(ArAdd, OvWrap) || op == OpPtrAdd(false) || op == OpArith(ArSub, OvWrap))
+            val r = s.x.rec(on)
+
+            if r != NONE && s.x.sound[usize(s.x.recs[usize(r)].a)] then return true
+
+    val pos = s.flow.nodes[usize(ex.node)].last
+
+    for (p, since, from) in s.x.accessed
+        if s.dom.dominates(since, ex.node) && (since != ex.node || from <= pos) && poisoned_by(s, p, on, 4) then return true
+
+    false
+
+// Whether graph value `v` is poison wherever `on` is, by at most `depth` operations: it is `on`, the
+// value `on` stands for, or an operation other than `select` over one that is.
+private poisoned_by(s: *Session, v: u32, on: u32, depth: u32) -> bool
+    if v == on || s.x.over_of(v) == on then return true
+
+    val x = s.vals[usize(root_of(s, v))]
+
+    if depth == 0 || x.kind != K_NODE || x.op == OpSelect then return false
+
+    for k in 0..<x.n
+        if poisoned_by(s, if k == 0 then x.a else if k == 1 then x.b else x.c, on, depth - 1) then return true
+
+    false
+
+// A known-number union: the facts recorded for the value pin it to the one number the constant is.
+private known_error(s: *Session, c: Claim) -> string
+    val u = union_error(s, c, RULE_KNOWN)
+
+    if u != "" then return u
+
+    val x = s.vals[usize(c.u)]
+    val r = s.x.ranges[usize(x.a)]
+    val got = s.ival(x.b)
+
+    if c.why != x.a || got.is_none() || got.unwrap().poison || !r.known || r.ulo != r.uhi || got.unwrap().w[0] != r.ulo || c.k != i64.wrap(r.ulo) then return s"g${c.u}: g${x.b} is not the one number the facts of g${x.a} allow"
+
+    ""
+
+// Whether judgment `c` names the place operation `inst` stands at.
+private placed(s: *Session, c: Claim) -> bool = usize(c.inst) < s.f.insts.len() && s.inst_node[usize(c.inst)] == c.at && place_in_block(s.f, InstId(c.inst)) == c.pos
+
+// A `trap` made `poison`: the operation was dropped where it stands and its result is the
+// `poison`-mode operation over its operands. A dropped `freeze`: its result is its operand, which the
+// facts recorded say is never poison. Whether the place is the operation's scope is the samples' to
+// hold, since it rests on every truth and fact in force there.
+private pinned_error(s: *Session, c: Claim) -> string
+    if !placed(s, c) then return s"operation ${c.inst}: its judgment is not where the operation stands"
+
+    val i = InstId(c.inst)
+    val x = s.f.inst_at(i)
+
+    if !s.dropped[usize(c.inst)] || x.nresults != 1 || s.of[x.result(0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
+
+    if c.kind == J_UNFREEZE
+        if x.op != OpFreeze || s.of[s.f.arg(i, 0).ix()] != c.a then return s"operation ${c.inst}: its judgment is not what the operation became"
+
+        if !s.x.sound[usize(c.a)] then return s"operation ${c.inst}: g${c.a} may be poison, so the freeze of it is not the value"
+
+        return ""
+
+    val op = poison_mode(x.op)
+    var args: Buf[u32] = buf()
+
+    for v in s.f.args(i)
+        args.push(s.of[v.ix()])
+
+    if op == x.op || c.by != P_SCOPE || !computes(s, c.a, op, args) then return s"operation ${c.inst}: g${c.a} is not ${op_name(op)} of its operands"
+
+    ""
+end pinned_error
+
+// The comparison condition `v` says where it is `what`: its relation and operands, or `None` for a
+// condition that is no comparison.
+private relation(s: *Session, v: u32, what: bool) -> Option[(Cc, u32, u32)]
+    val r = s.vals[usize(root_of(s, v))]
+
+    if r.kind != K_NODE then return None
+
+    r.op match
+        OpCmp(cc) -> Some((if what then cc else inverse_cc(cc), r.a, r.b))
+        _ -> None
+
+// Whether two relations say one thing: the same, or each the other with its operands swapped.
+private same_relation(p: (Cc, u32, u32), q: (Cc, u32, u32)) -> bool
+    val (c1, x1, y1) = p
+    val (c2, x2, y2) = q
+
+    c1 == c2 && x1 == x2 && y1 == y2 || c1 == swapped_cc(c2) && x1 == y2 && y1 == x2
+
+// A use-site constant: the use reads the constant recorded where its operation stands, and the premise
+// it names makes the condition that constant there — a truth in force there that says the same
+// relation, the facts of the two operands, an access before it through the pointer compared with
+// `null`, or two constants.
+private const_error(s: *Session, c: Claim) -> string
+    if !placed(s, c) then return s"operation ${c.inst}: its judgment is not where the operation stands"
+
+    val i = InstId(c.inst)
+    val key = (u64(c.inst) << 16) | u64(c.c)
+    val read = s.x.settled_args.get(key) match
+        Some(v) -> v
+        None -> NONE
+    val got = s.ival(c.b)
+
+    if read != c.b || c.c >= s.f.inst_at(i).args_len || s.of[s.f.arg(i, c.c).ix()] != c.a || got.is_none() || got.unwrap().poison || i64(got.unwrap().w[0] & 1) != c.k then return s"operation ${c.inst}: operand ${c.c} is not read as the constant its judgment records"
+
+    val yes = c.k == 1
+    val wrong = s"operation ${c.inst}: g${c.a} is not ${c.k} by its premise where it is read"
+
+    if c.by == P_TRUTH
+        if usize(c.why) >= s.x.known.len() then return wrong
+
+        val (cv, since, what) = s.x.known[usize(c.why)]
+
+        if !(s.dom.dominates(since, c.at) && (since != c.at || s.x.known_from[usize(c.why)] <= c.pos)) then return s"operation ${c.inst}: truth ${c.why} does not hold where it reads g${c.a}"
+
+        if cv == c.a then return if what == yes then "" else wrong
+
+        val p = relation(s, cv, what)
+        val q = relation(s, c.a, yes)
+
+        return if p.is_some() && q.is_some() && same_relation(p.unwrap(), q.unwrap()) then "" else wrong
+
+    val q = relation(s, c.a, yes)
+
+    if q.is_none() then return wrong
+
+    val (cc, x, y) = q.unwrap()
+
+    if c.by == P_FACTS then return if facts_say(s, cc, x, y) then "" else wrong
+
+    if c.by == P_ACCESS
+        if usize(c.why) >= s.x.accessed.len() then return wrong
+
+        val (p, since, from) = s.x.accessed[usize(c.why)]
+
+        if !(s.dom.dominates(since, c.at) && (since != c.at || from <= c.pos)) then return s"operation ${c.inst}: access ${c.why} does not come before where it reads g${c.a}"
+
+        return if cc == CcNe && (x == p && is_null_value(s, y) || y == p && is_null_value(s, x)) then "" else wrong
+
+    if c.by == P_FOLD
+        var args: Buf[u32] = buf()
+
+        args.push(x)
+        args.push(y)
+
+        return if s.ival(x).is_some() && s.ival(y).is_some() && computes(s, c.b, OpCmp(cc), args) then "" else wrong
+
+    wrong
+end const_error
+
+// Whether graph value `v` is the null pointer.
+private is_null_value(s: *Session, v: u32) -> bool
+    val c = s.const_in(v)
+
+    c != NONE && s.m.const_at(ConstId(s.vals[usize(c)].a)) is CNull(_)
+
+// The side branch operation `i` takes where its condition is `v`: an `if` or a `br.if` its first on
+// anything but 0; a `switch` the first case `v` is, or its default.
+private side_for(s: *Session, i: InstId, v: IVal) -> u32
+    val x = s.f.inst_at(i)
+
+    if x.op != OpSwitch then return if v.w[0] != 0 then 0 else 1
+
+    for k in 1..<x.args_len
+        val c = s.ival(s.of[s.f.arg(i, k).ix()])
+
+        if c.is_some() && same(c.unwrap().w, v.w) then return k
+
+    0
+
+// A settled branch: this session settled it to the side its judgment says; the constant it reads is
+// what extraction picked for its condition, or the constant a use read it as by a judgment of its own;
+// and that constant takes the side.
+private settled_error(s: *Session, c: Claim, uses: Map[u64, u32]) -> string
+    if !placed(s, c) then return s"operation ${c.inst}: its judgment is not where the operation stands"
+
+    val k = usize(c.inst)
+    val i = InstId(c.inst)
+
+    if k >= s.found.len() || i64(s.found[k]) != c.k || s.choice[k] != NONE then return s"branch ${c.inst} is not settled to side ${c.k} as its judgment says"
+
+    val cond = s.of[s.f.arg(i, 0).ix()]
+    val key = u64(c.inst) << 16
+    val read = s.x.settled_args.get(key) match
+        Some(v) -> v
+        None -> NONE
+    val class = c.by == P_CLASS && c.a == cond && read == NONE && (if usize(c.a) < s.res.len() then s.res[usize(c.a)] else c.a) == c.b
+    val use = c.by == P_USE && read == c.a && c.b == c.a && uses.get(key).is_some()
+
+    if c.c != cond || !class && !use then return s"branch ${c.inst}: g${c.b} is not what its condition reads as"
+
+    val v = s.ival(c.b)
+
+    if v.is_none() || v.unwrap().poison then return s"branch ${c.inst}: g${c.b} is no number"
+
+    val side = side_for(s, i, v.unwrap())
+
+    if i64(side) != c.k then return s"branch ${c.inst} is settled to side ${c.k}, but its condition reads as side ${side}"
+
+    ""
+end settled_error
+
+// -- the samples -------------------------------------------------------------------------------------
+
+// Whether everything known at operation `pos` of flow node `at` holds on a sample that gives each graph
+// value `got` where `known`: each truth in force there is its value, and each address accessed before
+// it is not null. A truth or an address the sample cannot give does not hold.
+private in_force(s: *Session, at: u32, pos: u32, known: Buf[bool], got: Buf[IVal]) -> bool
+    if at == NONE then return true
+
+    for j in 0..<s.x.known.len()
+        if known_here(s, j, at, pos)
+            val (cv, _, what) = s.x.known[j]
+
+            if !known[usize(cv)] || got[usize(cv)].poison || ((got[usize(cv)].w[0] & 1) == 1) != what then return false
+
+    for (p, since, from) in s.x.accessed
+        if s.dom.dominates(since, at) && (since != at || from <= pos)
+            if !known[usize(p)] || got[usize(p)].poison || got[usize(p)].w[0] == 0 then return false
+
+    true
+
+// The first judgment of `s` that sample `k` refutes where its premise holds, or "": `known` and `got`
+// give each graph value on the sample.
+claims_sampled(s: *Session, k: u32, known: Buf[bool], got: Buf[IVal]) -> string
+    for c in s.x.claims
+        val why = claim_sampled(s, c, k, known, got)
+
+        if why != "" then return why
+
+    ""
+
+// What sample `k` says of judgment `c`, as `claims_sampled` asks.
+private claim_sampled(s: *Session, c: Claim, k: u32, known: Buf[bool], got: Buf[IVal]) -> string
+    if c.kind == J_EXIT
+        // The sample's loop parameters are at arrival `k % 4`; the union holds on the arrivals up to the
+        // one the exit leaves on, where what is known at the exit's `if` holds: the loop's entry, and
+        // the accesses that make the value its test reads not poison.
+        val ex = s.x.exits[usize(c.why)]
+        val n = u64(k % 4)
+        val a = usize(c.a)
+        val b = usize(c.b)
+        val t = usize(ex.trips)
+
+        if !known[a] || !known[b] || !known[t] || got[a].poison || got[t].poison || !in_force(s, ex.node, s.flow.nodes[usize(ex.node)].last, known, got) then return ""
+
+        val trips = got[t].w[0] & umax_of(ex.bits)
+
+        if n <= trips && (got[b].poison || !same(got[b].w, got[a].w)) then return s"g${c.u}: g${c.b} does not refine g${c.a} by 'exit' on sample ${k}, arrival ${n} of ${trips}"
+
+        return ""
+
+    if c.kind == J_CONST
+        val a = usize(c.a)
+
+        if known[a] && !got[a].poison && i64(got[a].w[0] & 1) != c.k && in_force(s, c.at, c.pos, known, got) then return s"operation ${c.inst} reads g${c.a} as ${c.k}, but it is ${got[a].w[0] & 1} on sample ${k}, where what it relies on holds"
+
+        return ""
+
+    if c.kind == J_UNFREEZE
+        val a = usize(c.a)
+
+        if known[a] && got[a].poison then return s"operation ${c.inst} dropped a freeze of g${c.a}, which is poison on sample ${k}"
+
+        return ""
+
+    if c.kind == J_UNTRAP
+        val i = InstId(c.inst)
+        val x = s.f.inst_at(i)
+        val n = s.width(s.f.type_of(x.result(0)))
+        var args: Buf[IVal] = buf()
+
+        for v in s.f.args(i)
+            val g = usize(s.of[v.ix()])
+
+            if !known[g] || got[g].poison then return ""
+
+            args.push(got[g])
+
+        if n == 0 || !in_force(s, c.at, c.pos, known, got) then return ""
+
+        return eval_int(x.op, args, n) match
+            RTrap(kind) -> s"operation ${c.inst} traps (${kind}) on sample ${k}, where it was made poison"
+            _ -> ""
+
+    if c.kind == J_SETTLED
+        if c.c == NONE then return ""
+
+        val g = usize(c.c)
+
+        if !known[g] || got[g].poison || !in_force(s, c.at, c.pos, known, got) then return ""
+
+        val side = side_for(s, InstId(c.inst), got[g])
+
+        if i64(side) != c.k then return s"branch ${c.inst} takes side ${side} on sample ${k}, not side ${c.k}, which it was settled to"
+
+    ""
+end claim_sampled
+
+// -- the judgments as text ---------------------------------------------------------------------------
+
+// What judgment kind `k` is called.
+claim_kind_name(k: u8) -> string = if k == J_REC then "recurrence" else if k == J_SHARE then "share" else if k == J_EXIT then "exit" else if k == J_KNOWN then "known" else if k == J_UNTRAP then "untrap" else if k == J_UNFREEZE then "unfreeze" else if k == J_CONST then "constant" else if k == J_SETTLED then "settled" else "none"
+
+// What premise kind `p` is called.
+premise_name(p: u8) -> string = if p == P_TRUTH then "truth" else if p == P_FACTS then "facts" else if p == P_ACCESS then "access" else if p == P_FOLD then "fold" else if p == P_SCOPE then "scope" else if p == P_REC then "recurrence" else if p == P_EXIT then "exit" else if p == P_CLASS then "class" else if p == P_USE then "use" else "none"
+
+// Each judgment of `s`, a line a judgment: `<kind> g<a> g<b> by <premise>`, its entry where it names
+// one, then `union g<u>`, `in loop <l>` or `at <node>:<operation>`, `op <inst>` and `k <number>` where
+// each has one.
+claims_text(s: *Session) -> string
+    var out = ""
+
+    for c in s.x.claims
+        var line = s"${claim_kind_name(c.kind)} g${c.a} g${c.b} by ${premise_name(c.by)}"
+
+        if c.why != NONE then line = line + s" ${c.why}"
+
+        if c.u != NONE then line = line + s" union g${c.u}"
+
+        if c.at != NONE then line = line + (if c.pos == NONE then s" in loop ${c.at}" else s" at ${c.at}:${c.pos}")
+
+        if c.inst != NONE then line = line + s" op ${c.inst}"
+
+        if c.kind == J_SHARE || c.kind == J_KNOWN || c.kind == J_CONST || c.kind == J_SETTLED then line = line + s" k ${c.k}"
+
+        out = if out == "" then line else out + "\n" + line
+
+    out
+end claims_text

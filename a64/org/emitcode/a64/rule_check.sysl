@@ -1,0 +1,792 @@
+module org.emitcode.a64
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.{Module, InstId, DConst, parse_module, verify_text}
+import org.emitcode.legal.{Patterns, patterns}
+import org.emitcode.backend.{RuleSet, RuleCase, RuleCode, RuleBlock, RuleInst, RuleSucc, RuleOut, RoValue, StateEntry, TrapKind, ModelRule,
+    TargetDesc, FloatOp}
+
+// AArch64's selection rules as the selection check reads them (`backend/verify_rules.sysl`, D153,
+// D1030–D1039): each template of `rule_templates` selected by the rule table as it stands, with every
+// rule that ran on it recorded, its code turned into the check's data, and the target's facts — what each
+// state holds where a template starts, the `brk` numbers and their kinds, `i1` kept 0 or 1 in its register
+// (D122) — beside it. `a64_checked` is the description with them, which `verify_target` checks.
+
+// A rule's key as the check names it: the rule's name, and the class of the type it is judged by.
+rule_key(name: string, k: SCls) -> string = k match
+    ScNone -> name
+    ScBool -> name + "@i1"
+    ScNarrow -> name + "@narrow"
+    ScW -> name + "@w"
+    ScX -> name + "@x"
+    ScF32 -> name + "@f32"
+    ScF64 -> name + "@f64"
+    ScV -> name + "@v128"
+    ScM -> name + "@mask"
+    ScV64 -> name + "@v64"
+    ScV32 -> name + "@v32"
+    ScOther -> name + "@other"
+
+// The rule table, each rule recording its key in `log` (once) before it runs.
+private recording(log: Buf[string]) -> Patterns[Selector, SKey]
+    val out: Patterns[Selector, SKey] = patterns()
+
+    for p in select_patterns().list
+        val key = rule_key(p.name, p.key.cls)
+        val r = p.rewrite
+
+        out.add(p.name, p.key, (c: *Selector, i: InstId) ->
+            if !log.contains(key) then log.push(key)
+
+            r(c, i))
+
+    out
+
+// Every key of the rule table.
+rule_keys() -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for p in select_patterns().list
+        out.push(rule_key(p.name, p.key.cls))
+
+    out
+
+// The selected function `g` as the check's data: its blocks in their order, each value's width, the
+// values its `arg`s define (the template's parameters, in order) and each block's `ret` as its exit (the
+// convention is the machine model's, D931); or why it cannot be.
+rule_code(g: &MFunc) -> Result[RuleCode[MOp], string]
+    val order = g.regions[0].blocks
+    var index: Buf[u32] = buf_filled(g.blocks.len(), 0)
+    var widths: Buf[u32] = buf()
+    var inputs: Buf[u32] = buf()
+    var blocks: Buf[RuleBlock[MOp]] = buf()
+    var slots: Buf[u64] = buf()
+
+    for k in 0..<order.len()
+        index[order[k].ix()] = u32(k)
+
+    for v in g.values
+        if v.def is DConst(_) then return Err("a value of the code is a module constant, which the check does not give")
+
+        widths.push(class_bits(v.ty))
+
+    for s in g.slots
+        slots.push(s.size)
+
+    for b in order
+        val blk = g.block_at(b)
+        var params: Buf[u32] = buf()
+        var insts: Buf[RuleInst[MOp]] = buf()
+        var exit: Option[Buf[RuleOut]] = None
+
+        for k in 0..<blk.nparams
+            params.push(u32(blk.param(k).ix()))
+
+        for i in blk.insts
+            val n = g.inst_at(i)
+            var args: Buf[u32] = buf()
+
+            for a in g.args(i)
+                args.push(u32(a.ix()))
+
+            n.op match
+                MArg(_) -> inputs.push(u32(n.result(0).ix()))
+                MRet(_) ->
+                    var o: Buf[RuleOut] = buf()
+
+                    for a in args
+                        o.push(RoValue(a))
+
+                    exit = Some(o)
+                _ ->
+                    var results: Buf[u32] = buf()
+                    var succs: Buf[RuleSucc] = buf()
+
+                    for k in 0..<n.nresults
+                        results.push(u32(n.result(k).ix()))
+
+                    for k in 0..<n.succ_len
+                        val s = g.succ(i, k)
+                        var sa: Buf[u32] = buf()
+
+                        for a in g.succ_args(s)
+                            sa.push(u32(a.ix()))
+
+                        succs.push(RuleSucc(index[s.block.ix()], sa))
+
+                    insts.push(RuleInst(n.op, args, results, succs))
+
+        blocks.push(RuleBlock(params, insts, exit))
+
+    Ok(RuleCode(blocks, widths, inputs, slots))
+end rule_code
+
+// Template `text` (a module whose `@main` is the template) selected by the rule table: the case, with the
+// keys of the rules that ran and the code they made, or their refusal; or why the template is not one.
+rule_case(name: string, text: string) -> Result[RuleCase[MOp], string]
+    val m = parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) -> return Err(s"template '${name}' does not parse: ${d.message}")
+    val bad = verify_text(m)
+
+    if bad != "" then return Err(s"template '${name}' does not verify: ${bad}")
+
+    var log: Buf[string] = buf()
+    val empty: RuleCode[MOp] = RuleCode(buf(), buf(), buf())
+
+    for f in m.funcs
+        if f.name == "main"
+            return select_func(m, f, recording(log)) match
+                Ok(g) -> rule_code(g) match
+                    Ok(code) -> Ok(RuleCase(name, log, m, code))
+                    Err(e) -> Err(s"template '${name}': ${e}")
+                Err(e) -> Ok(RuleCase(name, log, m, empty, e))
+
+    Err(s"template '${name}' has no @main")
+
+// The rules whose meaning is the machine model's (D931, D1034), with the reason.
+private model_rules() -> Buf[ModelRule]
+    var out: Buf[ModelRule] = buf()
+
+    out.push(ModelRule("br.label@x", "`br.label` goes to a label by its address, and where a label is depends on the layout, the machine model's (D931, D2455)"))
+    out.push(ModelRule("call", "a call is the convention's: its arguments, results and clobbers are the machine model's (D124, D931)"))
+    out.push(ModelRule("va", "the variadic area is the caller's argument area, which the machine model places (D220, D931)"))
+    out.push(ModelRule("alloca", "`alloca` moves `sp` and probes the stack, the machine model's (D242, D931)"))
+    out.push(ModelRule("stack.save/restore", "`sp`'s save and restore are the machine model's (D931)"))
+    out
+
+// The traps `brk` stops with, and the IR's kind each is.
+private a64_traps() -> Buf[TrapKind]
+    var out: Buf[TrapKind] = buf()
+
+    for k in [BRK_UNREACHABLE, BRK_TRAP, BRK_OVERFLOW, BRK_DIV_ZERO, BRK_DIV_OVERFLOW, BRK_CONVERSION]
+        out.push(TrapKind(u64(k), brk_kind(k)))
+
+    out
+
+// Where a template starts: the flags any value; `FPCR` and `FPSR` 0, the IR's default environment (to
+// nearest, no traps, no flush to zero, no flag raised; D545, D1033).
+private a64_entry() -> Buf[StateEntry]
+    var out: Buf[StateEntry] = buf()
+
+    out.push(StateEntry(NZCV, None))
+    out.push(StateEntry(FPCR, Some(0)))
+    out.push(StateEntry(FPSR, Some(0)))
+    out
+
+// The rule set over `cases`.
+a64_rules_of(cases: Buf[RuleCase[MOp]]) -> RuleSet[MOp]
+    var clean: Buf[u32] = buf()
+
+    clean.push(1)
+    RuleSet(rule_keys(), model_rules(), cases, a64_entry(), a64_traps(), clean, (op: FloatOp) -> a64_float(op))
+
+// Every template of `rule_templates` as a case, and why each that is not a template is not.
+a64_cases() -> (Buf[RuleCase[MOp]], Buf[string])
+    var cases: Buf[RuleCase[MOp]] = buf()
+    var bad: Buf[string] = buf()
+
+    for (name, text) in rule_templates()
+        rule_case(name, text) match
+            Ok(c) -> cases.push(c)
+            Err(e) -> bad.push(e)
+
+    (cases, bad)
+
+// The description with its rules: what `verify_target` checks every rule of (D1031).
+a64_checked() -> TargetDesc[MOp, RegClass]
+    var t = a64_description()
+
+    t.rules = Some(a64_rules_of(a64_cases().0))
+    t
+
+// -- the templates ---------------------------------------------------------------------------------------
+
+// A template: `@main` of `params` returning `result` (nothing where it is ""), its body `lines`.
+private tpl(params: string, result: string, lines: string) -> string
+    var b = s"emit 1\nfunc @main(${params})" + (if result == "" then "" else s" -> ${result}") + " {\n"
+
+    for l in lines.split("\n")
+        if l != "" then b = b + (if l.starts_with("^") then "" else "    ") + l + "\n"
+
+    b + "}\n"
+
+// `op` of two `ty` operands, returning `result`.
+private two(op: string, ty: string, result: string) -> string = tpl(s"%a: ${ty}, %b: ${ty}", result, s"%r = ${op} %a, %b\nret %r")
+
+// `op` of a `ty` operand and the constant `k`, or of `k` and the operand.
+private with_k(op: string, ty: string, k: string, first: bool, result: string) -> string =
+    tpl(s"%a: ${ty}", result, if first then s"%r = ${op} ${ty} ${k}, %a\nret %r" else s"%r = ${op} %a, ${ty} ${k}\nret %r")
+
+private one(op: string, ty: string, result: string) -> string = tpl(s"%a: ${ty}", result, s"%r = ${op} %a\nret %r")
+
+// The `flag` modes' two results.
+private flagged(op: string, ty: string) -> string = tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, i1)", s"%r, %o = ${op} %a, %b\nret %r, %o")
+
+private flagged_k(op: string, ty: string, k: string) -> string = tpl(s"%a: ${ty}", s"(${ty}, i1)", s"%r, %o = ${op} %a, ${ty} ${k}\nret %r, %o")
+
+private flagged_one(op: string, ty: string) -> string = tpl(s"%a: ${ty}", s"(${ty}, i1)", s"%r, %o = ${op} %a\nret %r, %o")
+
+// The constants each integer template is tried with: the edges of each immediate form and of the width.
+private consts(ty: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val wide = ty == "i64"
+
+    for k in ["0", "1", "2", "3", "7", "8", "4095", "4096", "4097", "16773120", "16777216", "255", "65280", "-1", "-2", "-8", "-4095", "-4096",
+        "-4097", "1431655765", "305419896"]
+        out.push(k)
+
+    if wide
+        for k in ["9223372036854775807", "-9223372036854775808", "6148914691236517205", "4294967295", "4294967296", "63", "64"]
+            out.push(k)
+    else
+        for k in ["2147483647", "-2147483648", "31", "32"]
+            out.push(k)
+
+    out
+
+private val ARITH: []const string = ["add", "sub", "mul"]
+private val MODES: []const string = ["wrap", "poison.s", "poison.u", "poison.su", "trap.s", "trap.u", "trap.su"]
+private val FLAGS: []const string = ["flag.s", "flag.u", "flag.su"]
+private val CCS: []const string = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+private val DIVS: []const string = ["div.s", "div.u", "rem.s", "rem.u"]
+private val PREDS: []const string = ["oeq", "one", "olt", "ole", "ogt", "oge", "ord", "ueq", "une", "ult", "ule", "ugt", "uge", "uno"]
+
+// Every template, by name: each rule's key, at each side condition it distinguishes (an immediate that
+// fits or not, a fold that applies or not, each mode, each width).
+rule_templates() -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    int_templates(out)
+    bool_templates(out)
+    narrow_templates(out)
+    float_templates(out)
+    memory_templates(out)
+    control_templates(out)
+    vector_templates(out)
+    out
+
+private int_templates(out: Buf[(string, string)])
+    for ty in ["i32", "i64"]
+        for op in ARITH
+            for m in MODES
+                out.push((s"${op}.${m} ${ty}", two(s"${op}.${m}", ty, ty)))
+
+            for m in FLAGS
+                out.push((s"${op}.${m} ${ty}", flagged(s"${op}.${m}", ty)))
+
+            for k in consts(ty)
+                out.push((s"${op}.wrap ${ty} %a, ${k}", with_k(s"${op}.wrap", ty, k, false, ty)))
+                out.push((s"${op}.wrap ${ty} ${k}, %a", with_k(s"${op}.wrap", ty, k, true, ty)))
+
+            for k in ["1", "-1", "4096", "2", "0"]
+                out.push((s"${op}.trap.s ${ty} %a, ${k}", with_k(s"${op}.trap.s", ty, k, false, ty)))
+                out.push((s"${op}.trap.u ${ty} %a, ${k}", with_k(s"${op}.trap.u", ty, k, false, ty)))
+                out.push((s"${op}.flag.su ${ty} %a, ${k}", flagged_k(s"${op}.flag.su", ty, k)))
+
+        carry_templates(out, ty)
+
+        for m in ["wrap", "poison.s", "poison.u", "trap.s", "trap.u"]
+            out.push((s"neg.${m} ${ty}", one(s"neg.${m}", ty, ty)))
+
+        for m in ["flag.s", "flag.u"]
+            out.push((s"neg.${m} ${ty}", flagged_one(s"neg.${m}", ty)))
+
+        for m in ["wrap", "poison.s", "trap.s"]
+            out.push((s"abs.${m} ${ty}", one(s"abs.${m}", ty, ty)))
+
+        out.push((s"abs.flag.s ${ty}", flagged_one("abs.flag.s", ty)))
+
+        for d in DIVS
+            for m in ["trap", "poison"]
+                out.push((s"${d}.${m} ${ty}", two(s"${d}.${m}", ty, ty)))
+
+                for k in ["0", "1", "-1", "2", "7", "-8", if ty == "i64" then "-9223372036854775808" else "-2147483648"]
+                    out.push((s"${d}.${m} ${ty} %a, ${k}", with_k(s"${d}.${m}", ty, k, false, ty)))
+
+                out.push((s"${d}.${m} ${ty} 100, %a", with_k(s"${d}.${m}", ty, "100", true, ty)))
+
+        for b in ["and", "or", "xor"]
+            out.push((s"${b} ${ty}", two(b, ty, ty)))
+
+            for k in consts(ty)
+                out.push((s"${b} ${ty} %a, ${k}", with_k(b, ty, k, false, ty)))
+
+        out.push((s"not ${ty}", one("not", ty, ty)))
+
+        for sh in ["shl", "shr.s", "shr.u"]
+            for m in ["mod", "poison"]
+                out.push((s"${sh}.${m} ${ty}", two(s"${sh}.${m}", ty, ty)))
+
+                for k in ["0", "1", "7", "31", "32", "63", "64", "65"]
+                    out.push((s"${sh}.${m} ${ty} %a, ${k}", with_k(s"${sh}.${m}", ty, k, false, ty)))
+
+        for r in ["rotl", "rotr"]
+            out.push((s"${r} ${ty}", two(r, ty, ty)))
+
+            for k in ["0", "1", "7", "31", "32", "63", "64", "65"]
+                out.push((s"${r} ${ty} %a, ${k}", with_k(r, ty, k, false, ty)))
+
+        for cnt in ["clz", "ctz", "bswap", "bitrev", "popcnt"]
+            out.push((s"${cnt} ${ty}", one(cnt, ty, ty)))
+
+        for mm in ["min.s", "min.u", "max.s", "max.u"]
+            out.push((s"${mm} ${ty}", two(mm, ty, ty)))
+
+        // Legalisation leaves one at 64 bits alone (D2603).
+        if ty == "i64"
+            for h in ["mul.high.s", "mul.high.u"]
+                out.push((s"${h} ${ty}", two(h, ty, ty)))
+
+        for cc in CCS
+            out.push((s"cmp.${cc} ${ty}", two(s"cmp.${cc}", ty, "i1")))
+
+            for k in consts(ty)
+                out.push((s"cmp.${cc} ${ty} %a, ${k}", with_k(s"cmp.${cc}", ty, k, false, "i1")))
+                out.push((s"cmp.${cc} ${ty} ${k}, %a", with_k(s"cmp.${cc}", ty, k, true, "i1")))
+
+        for to in ["i1", "i8", "i16", "i32"]
+            if to == ty then continue
+
+            for m in ["wrap", "poison.s", "poison.u"]
+                out.push((s"trunc.${m} ${ty} to ${to}", one(s"trunc.${m} ${to},", ty, to)))
+
+        if ty == "i32"
+            for s in ["s", "u"]
+                out.push((s"ext.${s} i32 to i64", one(s"ext.${s} i64,", "i32", "i64")))
+
+        out.push((s"select ${ty}", tpl(s"%c: i1, %a: ${ty}, %b: ${ty}", ty, "%r = select %c, %a, %b\nret %r")))
+        out.push((s"select ${ty} of constants", tpl("%c: i1", ty, s"%r = select %c, ${ty} 7, ${ty} -1\nret %r")))
+
+        for cc in CCS
+            out.push((s"select ${ty} on cmp.${cc}", tpl(s"%x: ${ty}, %y: ${ty}, %a: ${ty}", ty, s"%c = cmp.${cc} %x, %y\n%r = select %c, %a, %x\nret %r")))
+
+        out.push((s"select ${ty} on cmp.slt with 0", tpl(s"%x: ${ty}, %a: ${ty}", ty, s"%c = cmp.slt %x, ${ty} 0\n%r = select %c, %a, %x\nret %r")))
+        out.push((s"freeze ${ty}", one("freeze", ty, ty)))
+        out.push((s"switch ${ty}", tpl(s"%a: ${ty}", "i32", s"switch %a, ^d [0: ^z, 7: ^s, -1: ^m]\n^z:\nret i32 10\n^s:\nret i32 20\n^m:\nret i32 30\n^d:\nret i32 40")))
+        out.push((s"switch ${ty} of one case", tpl(s"%a: ${ty}", "i32", s"switch %a, ^d [4097: ^s]\n^s:\nret i32 20\n^d:\nret i32 40")))
+        out.push((s"switch ${ty} passing arguments", tpl(s"%a: ${ty}", ty, s"switch %a, ^d(%a) [1: ^j(${ty} 5)]\n^j(%x: ${ty}):\nret %x\n^d(%y: ${ty}):\nret %y")))
+
+    // A select whose condition is folded from a comparison of another width.
+    out.push(("select i32 on cmp.ult i64", tpl("%x: i64, %y: i64, %a: i32, %b: i32", "i32", "%c = cmp.ult %x, %y\n%r = select %c, %a, %b\nret %r")))
+    out.push(("select i64 on cmp.sgt i32", tpl("%x: i32, %y: i32, %a: i64, %b: i64", "i64", "%c = cmp.sgt %x, %y\n%r = select %c, %a, %b\nret %r")))
+end int_templates
+
+// The links of a carry chain at type `ty` (`carry.sysl`): each with its carry in a register, with a 0 for
+// either operand or both, and after each operation that can leave the carry in C; with the flags written
+// between the two; and comparisons folded into a register, a select and a branch.
+private carry_templates(out: Buf[(string, string)], ty: string)
+    for op in ["add.carry", "sub.borrow"]
+        for m in MODES
+            out.push((s"${op}.${m} ${ty}", tpl(s"%a: ${ty}, %b: ${ty}, %c: i1", ty, s"%r = ${op}.${m} %a, %b, %c\nret %r")))
+
+        for m in FLAGS
+            out.push((s"${op}.${m} ${ty}", tpl(s"%a: ${ty}, %b: ${ty}, %c: i1", s"(${ty}, i1)", s"%r, %o = ${op}.${m} %a, %b, %c\nret %r, %o")))
+
+        for (what, args) in [("%a, 0", s"%a, ${ty} 0"), ("0, %a", s"${ty} 0, %a"), ("0, 0", s"${ty} 0, ${ty} 0"), ("%a, 7", s"%a, ${ty} 7")]
+            for m in ["wrap", "trap.s"]
+                out.push((s"${op}.${m} ${ty} ${what}", tpl(s"%a: ${ty}, %c: i1", ty, s"%r = ${op}.${m} ${args}, %c\nret %r")))
+
+            out.push((s"${op}.flag.u ${ty} ${what}", tpl(s"%a: ${ty}, %c: i1", s"(${ty}, i1)", s"%r, %o = ${op}.flag.u ${args}, %c\nret %r, %o")))
+
+        for k in ["0", "1"]
+            out.push((s"${op}.wrap ${ty} carrying ${k}", tpl(s"%a: ${ty}, %b: ${ty}", ty, s"%r = ${op}.wrap %a, %b, i1 ${k}\nret %r")))
+
+        // The carry of each operation that leaves one in C, of the kind the link reads and of the other.
+        for from in ["add.flag.u %a, %b", "sub.flag.u %a, %b", "neg.flag.u %a", "add.carry.flag.u %a, %b, i1 1", "sub.borrow.flag.u %a, %b, i1 1"]
+            out.push((s"${op}.wrap ${ty} after ${from}", tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = ${from}\n%r = ${op}.wrap %b, %a, %f\nret %d, %r")))
+            out.push((s"${op}.wrap ${ty} 0, 0 after ${from}", tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = ${from}\n%r = ${op}.wrap ${ty} 0, ${ty} 0, %f\nret %d, %r")))
+
+        for cc in ["ult", "uge", "ugt"]
+            out.push((s"${op}.wrap ${ty} after cmp.${cc}", tpl(s"%a: ${ty}, %b: ${ty}", ty, s"%f = cmp.${cc} %a, %b\n%r = ${op}.wrap %b, %a, %f\nret %r")))
+            out.push((s"${op}.wrap ${ty} after cmp.${cc} 5, %b", tpl(s"%a: ${ty}, %b: ${ty}", ty, s"%f = cmp.${cc} ${ty} 5, %b\n%r = ${op}.wrap %b, %a, %f\nret %r")))
+
+    out.push((s"sub.borrow ${ty} with the borrow read twice",
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, i1)", s"%d, %f = sub.flag.u %a, %b\n%r = sub.borrow.wrap %b, %a, %f\nret %d, %r, %f")))
+    out.push((s"sub.borrow ${ty} with the flags written between",
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, i1, i1)", s"%d, %f = sub.flag.u %a, %b\n%e = cmp.eq %a, ${ty} 1\n%r = sub.borrow.wrap %b, %a, %f\nret %d, %r, %e, %e")))
+    out.push((s"add.carry ${ty} of an operand that writes the flags",
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})", s"%d, %f = add.flag.u %a, %b\n%m = min.s %a, %b\n%r = add.carry.wrap %m, %a, %f\nret %d, %r")))
+    out.push((s"a chain of three ${ty}",
+        tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty}, ${ty})", s"%x, %f = add.flag.u %a, %b\n%y, %g = add.carry.flag.u %b, %b, %f\n%z = add.carry.wrap %a, ${ty} 0, %g\nret %x, %y, %z")))
+
+    for cc in ["slt", "sge", "ult", "uge"]
+        out.push((s"cmp.borrow.${cc} ${ty}", tpl(s"%a: ${ty}, %b: ${ty}, %c: i1", "i1", s"%r = cmp.borrow.${cc} %a, %b, %c\nret %r")))
+        out.push((s"cmp.borrow.${cc} ${ty} %a, 0", tpl(s"%a: ${ty}, %c: i1", "i1", s"%r = cmp.borrow.${cc} %a, ${ty} 0, %c\nret %r")))
+        out.push((s"cmp.borrow.${cc} ${ty} 7, %a", tpl(s"%a: ${ty}, %c: i1", "i1", s"%r = cmp.borrow.${cc} ${ty} 7, %a, %c\nret %r")))
+        out.push((s"cmp.borrow.${cc} ${ty} after cmp.ult",
+            tpl(s"%a: ${ty}, %b: ${ty}, %d: ${ty}", "i1", s"%c = cmp.ult %a, %b\n%r = cmp.borrow.${cc} %d, %a, %c\nret %r")))
+        out.push((s"cmp.borrow.${cc} ${ty} after two",
+            tpl(s"%a: ${ty}, %b: ${ty}", "i1", s"%c = cmp.ult %a, %b\n%d = cmp.borrow.ult %b, %a, %c\n%r = cmp.borrow.${cc} %a, %b, %d\nret %r")))
+        out.push((s"select ${ty} on cmp.borrow.${cc}",
+            tpl(s"%a: ${ty}, %b: ${ty}, %c: i1", ty, s"%r = cmp.borrow.${cc} %a, %b, %c\n%s = select %r, %a, %b\nret %s")))
+        out.push((s"br.if on cmp.borrow.${cc} ${ty}",
+            tpl(s"%a: ${ty}, %b: ${ty}, %c: i1", "i32", s"%r = cmp.borrow.${cc} %a, %b, %c\nbr.if %r, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2")))
+
+    // Equality of several registers: `cmp` and `ccmp`.
+    for cc in ["eq", "ne"]
+        for (what, y, z) in [("registers", "%b", "%c"), ("5 and 31", s"${ty} 5", s"${ty} 31"), ("4096 and 32", s"${ty} 4096", s"${ty} 32"), ("0 and -1", s"${ty} 0", s"${ty} -1")]
+            out.push((s"cmp.${cc} ${ty} of two differences with ${what}",
+                tpl(s"%a: ${ty}, %b: ${ty}, %c: ${ty}", "i1", s"%x = xor %a, ${y}\n%y = xor %b, ${z}\n%o = or %x, %y\n%r = cmp.${cc} %o, ${ty} 0\nret %r")))
+
+        out.push((s"cmp.${cc} ${ty} of a difference and a value",
+            tpl(s"%a: ${ty}, %b: ${ty}, %c: ${ty}", "i1", s"%x = xor %a, %b\n%o = or %x, %c\n%r = cmp.${cc} %o, ${ty} 0\nret %r")))
+        out.push((s"cmp.${cc} ${ty} of a value and two differences",
+            tpl(s"%a: ${ty}, %b: ${ty}, %c: ${ty}", "i1", s"%x = xor %a, %b\n%y = xor %b, %c\n%o = or %c, %x\n%p = or %o, %y\n%r = cmp.${cc} %p, ${ty} 0\nret %r")))
+        out.push((s"cmp.${cc} ${ty} of two values", tpl(s"%a: ${ty}, %b: ${ty}", "i1", s"%o = or %a, %b\n%r = cmp.${cc} %o, ${ty} 0\nret %r")))
+end carry_templates
+
+private bool_templates(out: Buf[(string, string)])
+    for b in ["and", "or", "xor"]
+        out.push((s"${b} i1", two(b, "i1", "i1")))
+
+        for k in ["0", "1"]
+            out.push((s"${b} i1 %a, ${k}", with_k(b, "i1", k, false, "i1")))
+
+    out.push(("not i1", one("not", "i1", "i1")))
+    out.push(("select i1", tpl("%c: i1, %a: i1, %b: i1", "i1", "%r = select %c, %a, %b\nret %r")))
+    out.push(("select i1 on cmp.eq i1", tpl("%x: i1, %y: i1, %a: i1", "i1", "%c = cmp.eq %x, %y\n%r = select %c, %a, %x\nret %r")))
+    out.push(("freeze i1", one("freeze", "i1", "i1")))
+    out.push(("bitcast i1", one("bitcast i1,", "i1", "i1")))
+
+    for to in ["i8", "i16", "i32", "i64"]
+        for s in ["s", "u"]
+            out.push((s"ext.${s} i1 to ${to}", one(s"ext.${s} ${to},", "i1", to)))
+
+private narrow_templates(out: Buf[(string, string)])
+    for ty in ["i8", "i16"]
+        out.push((s"freeze ${ty}", one("freeze", ty, ty)))
+        out.push((s"bitcast ${ty}", one(s"bitcast ${ty},", ty, ty)))
+
+        for to in ["i32", "i64"]
+            for s in ["s", "u"]
+                out.push((s"ext.${s} ${ty} to ${to}", one(s"ext.${s} ${to},", ty, to)))
+
+    out.push(("ext.s i8 to i16", one("ext.s i16,", "i8", "i16")))
+    out.push(("ext.u i8 to i16", one("ext.u i16,", "i8", "i16")))
+
+private float_templates(out: Buf[(string, string)])
+    for ty in ["f32", "f64"]
+        val other = if ty == "f32" then "f64" else "f32"
+        val int = if ty == "f32" then "i32" else "i64"
+
+        for op in ["fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fminnum", "fmaxnum", "frem"]
+            out.push((s"${op} ${ty}", two(op, ty, ty)))
+            out.push((s"${op}.dyn ${ty}", two(s"${op}.dyn", ty, ty)))
+
+        out.push((s"fadd ${ty} %a, 1.5", with_k("fadd", ty, "1.5", false, ty)))
+        out.push((s"fminnum ${ty} %a, 0", with_k("fminnum", ty, "0", false, ty)))
+
+        for op in ["fneg", "fabs", "fsqrt"]
+            out.push((s"${op} ${ty}", one(op, ty, ty)))
+
+        out.push((s"fma ${ty}", tpl(s"%a: ${ty}, %b: ${ty}, %c: ${ty}", ty, "%r = fma %a, %b, %c\nret %r")))
+
+        for p in PREDS
+            out.push((s"fcmp.${p} ${ty}", two(s"fcmp.${p}", ty, "i1")))
+            out.push((s"fcmp.${p}.signal ${ty}", two(s"fcmp.${p}.signal", ty, "i1")))
+            out.push((s"select ${ty} on fcmp.${p}", tpl(s"%x: ${ty}, %y: ${ty}, %a: ${ty}", ty, s"%c = fcmp.${p} %x, %y\n%r = select %c, %a, %x\nret %r")))
+
+        out.push((s"select ${ty}", tpl(s"%c: i1, %a: ${ty}, %b: ${ty}", ty, "%r = select %c, %a, %b\nret %r")))
+        out.push((s"freeze ${ty}", one("freeze", ty, ty)))
+        out.push((s"bitcast ${ty} to ${int}", one(s"bitcast ${int},", ty, int)))
+        out.push((s"bitcast ${int} to ${ty}", one(s"bitcast ${ty},", int, ty)))
+        out.push((s"bitcast ${ty}", one(s"bitcast ${ty},", ty, ty)))
+        out.push((s"bitcast ${int} 1 to ${ty}", tpl("", ty, s"%r = bitcast ${ty}, ${int} 1065353216\nret %r")))
+        out.push((s"${if ty == "f32" then "fext" else "ftrunc"} ${ty} to ${other}", one(s"${if ty == "f32" then "fext" else "ftrunc"} ${other},", ty, other)))
+
+        for to in ["i32", "i64"]
+            for s in ["s", "u"]
+                for m in ["sat", "trap", "poison"]
+                    out.push((s"ftoi.${s}.${m} ${ty} to ${to}", one(s"ftoi.${s}.${m} ${to},", ty, to)))
+
+                out.push((s"itof.${s} ${to} to ${ty}", one(s"itof.${s} ${ty},", to, ty)))
+                out.push((s"itof.${s}.dyn ${to} to ${ty}", one(s"itof.${s}.dyn ${ty},", to, ty)))
+
+    // The environment: a mode or flags set and read back, and an operation rounding by the mode set.
+    out.push(("fenv.round", tpl("", "i32", "%r = fenv.round\nret %r")))
+    out.push(("fenv.flags", tpl("", "i32", "%r = fenv.flags\nret %r")))
+    out.push(("fenv.set.round", tpl("%a: i32", "i32", "%m = and %a, i32 3\nfenv.set.round %m\n%r = fenv.round\nret %r")))
+    out.push(("fenv.set.flags", tpl("%a: i32", "i32", "%m = and %a, i32 31\nfenv.set.flags %m\n%r = fenv.flags\nret %r")))
+    out.push(("fadd.dyn after fenv.set.round", tpl("%k: i32, %a: f64, %b: f64", "f64", "%m = and %k, i32 3\nfenv.set.round %m\n%r = fadd.dyn %a, %b\nret %r")))
+end float_templates
+
+// The frame objects' names, which an interpolated string cannot spell.
+private val SLOT_s = "$s"
+private val SLOT_d = "$d"
+
+// Memory through one frame object: a value stored and loaded back, at each width, offset and index scale.
+private memory_templates(out: Buf[(string, string)])
+    for ty in ["i8", "i16", "i32", "i64", "f32", "f64"]
+        val size = if ty == "i8" then 1 else if ty == "i16" then 2 else if ty == "i32" || ty == "f32" then 4 else 8
+
+        out.push((s"store and load ${ty}", tpl(s"%a: ${ty}", ty, s"slot ${SLOT_s} : 64 align 8\n%p = addr ${SLOT_s}\nstore %a, %p, align ${size}\n%v = load ${ty}, %p, align ${size}\nret %v")))
+
+        for k in ["1", "8", "24", "56"]
+            out.push((s"store and load ${ty} at ${k}", tpl(s"%a: ${ty}", ty,
+                s"slot ${SLOT_s} : 64 align 8\n%p = addr ${SLOT_s}\n%q = ptr.add %p, i64 ${k}\nstore %a, %q, align 1\n%v = load ${ty}, %q, align 1\nret %v")))
+
+        out.push((s"store and load ${ty} at a scaled index", tpl(s"%a: ${ty}, %i: i64", ty,
+            s"slot ${SLOT_s} : 64 align 8\n%p = addr ${SLOT_s}\n%o = shl.mod %i, i64 ${if size == 1 then 0 else if size == 2 then 1 else if size == 4 then 2 else 3}\n" +
+            s"%q = ptr.add %p, %o\nstore %a, %q, align ${size}\n%v = load ${ty}, %q, align ${size}\nret %v")))
+        out.push((s"store and load ${ty} at an index", tpl(s"%a: ${ty}, %i: i64", ty,
+            s"slot ${SLOT_s} : 64 align 8\n%p = addr ${SLOT_s}\n%q = ptr.add %p, %i\nstore %a, %q, align 1\n%v = load ${ty}, %q, align 1\nret %v")))
+        out.push((s"store and load ${ty} through a register", tpl(s"%a: ${ty}", ty,
+            s"slot ${SLOT_s} : 64 align 8\n%p = addr ${SLOT_s}\n%i = ptr.addr %p\n%q = ptr.with_addr %p, %i\nstore %a, %q, align ${size}\n%v = load ${ty}, %p, align ${size}\nret %v")))
+
+    for ty in ["i8", "i16"]
+        for s in ["s", "u"]
+            for to in ["i32", "i64"]
+                out.push((s"load ${ty} then ext.${s} ${to}", tpl(s"%a: ${ty}", to,
+                    s"slot ${SLOT_s} : 8 align 8\n%p = addr ${SLOT_s}\nstore %a, %p, align 1\n%v = load ${ty}, %p, align 1\n%r = ext.${s} ${to}, %v\nret %r")))
+
+    out.push(("store and load ptr", tpl("%a: i64", "i64",
+        "slot $s : 16 align 8\nslot $t : 8 align 8\n%p = addr $s\n%t = addr $t\nstore %a, %t, align 8\nstore %t, %p, align 8\n%q = load ptr, %p, align 8\n%v = load i64, %q, align 8\nret %v")))
+    out.push(("ptr.expose and ptr.from_exposed", tpl("%a: i64", "i64",
+        "slot $s : 8 align 8\n%p = addr $s\n%e = ptr.expose %p\n%q = ptr.from_exposed ptr, %e\nstore %a, %q, align 8\n%v = load i64, %p, align 8\nret %v")))
+    out.push(("an addr used twice", tpl("%a: i64, %b: i64", "i64",
+        "slot $s : 16 align 8\n%p = addr $s\nstore %a, %p, align 8\n%q = ptr.add %p, i64 8\nstore %b, %q, align 8\n%v = load i64, %p, align 8\n%w = load i64, %q, align 8\n%r = sub.wrap %v, %w\nret %r")))
+
+    for n in ["1", "7", "16", "33", "64"]
+        out.push((s"copy ${n}", tpl("%a: i64, %b: i64", "i64",
+            s"slot ${SLOT_s} : 64 align 8\nslot ${SLOT_d} : 64 align 8\n%p = addr ${SLOT_s}\nstore %a, %p, align 8\n%q = ptr.add %p, i64 56\nstore %b, %q, align 8\n%d = addr ${SLOT_d}\nfill %d, i8 0, i64 64, align 8\n" +
+            s"copy %d, %p, i64 ${n}, align 1\n%e = ptr.add %d, i64 56\n%x = load i64, %d, align 8\n%y = load i64, %e, align 8\n%r = xor %x, %y\nret %r")))
+        out.push((s"fill ${n}", tpl("%a: i8", "i64",
+            s"slot ${SLOT_s} : 64 align 8\n%p = addr ${SLOT_s}\nfill %p, i8 3, i64 64, align 8\nfill %p, %a, i64 ${n}, align 1\n%q = ptr.add %p, i64 ${n}\n%x = load i64, %p, align 1\n" +
+            "%r = ptr.add %q, i64 -1\n%y = load i8, %r, align 1\n%z = ext.u i64, %y\n%w = xor %x, %z\nret %w")))
+
+    for o in ["relaxed", "acquire", "seq_cst"]
+        for ty in ["i8", "i16", "i32", "i64"]
+            out.push((s"load.atomic ${o} ${ty}", tpl(s"%a: ${ty}", ty, s"slot ${SLOT_s} : 8 align 8\n%p = addr ${SLOT_s}\nstore %a, %p, align 8\n%v = load.atomic ${o} ${ty}, %p, align 8\nret %v")))
+
+    for o in ["relaxed", "release", "seq_cst"]
+        out.push((s"store.atomic ${o}", tpl("%a: i64", "i64", s"slot ${SLOT_s} : 8 align 8\n%p = addr ${SLOT_s}\nstore.atomic ${o} %a, %p, align 8\n%v = load i64, %p, align 8\nret %v")))
+
+    for k in ["add", "sub", "and", "or", "xor", "xchg", "min.s", "max.s", "min.u", "max.u"]
+        for ty in ["i32", "i64"]
+            out.push((s"rmw.${k} ${ty}", tpl(s"%a: ${ty}, %b: ${ty}", s"(${ty}, ${ty})",
+                s"slot ${SLOT_s} : 8 align 8\n%p = addr ${SLOT_s}\nstore %a, %p, align 8\n%o = rmw.${k} seq_cst %p, %b, align 8\n%n = load ${ty}, %p, align 8\nret %o, %n")))
+
+    for ty in ["i8", "i32", "i64"]
+        out.push((s"cmpxchg ${ty}", tpl(s"%a: ${ty}, %e: ${ty}, %b: ${ty}", s"(${ty}, i1, ${ty})",
+            s"slot ${SLOT_s} : 8 align 8\n%p = addr ${SLOT_s}\nstore %a, %p, align 8\n%o, %ok = cmpxchg seq_cst seq_cst %p, %e, %b, align 8\n%n = load ${ty}, %p, align 8\nret %o, %ok, %n")))
+
+    out.push(("load.atomic.pair i64", tpl("%a: i64, %b: i64", "(i64, i64)",
+        "slot $s : 16 align 16\n%p = addr $s\nstore %a, %p, align 8\n%q = ptr.add %p, i64 8\nstore %b, %q, align 8\n%x, %y = load.atomic.pair seq_cst i64, %p, align 16\nret %x, %y")))
+    out.push(("store.atomic.pair i64", tpl("%a: i64, %b: i64", "(i64, i64)",
+        "slot $s : 16 align 16\n%p = addr $s\nstore.atomic.pair seq_cst %a, %b, %p, align 16\n%x = load i64, %p, align 8\n%q = ptr.add %p, i64 8\n%y = load i64, %q, align 8\nret %x, %y")))
+    out.push(("cmpxchg.pair i64", tpl("%a: i64, %e: i64, %b: i64", "(i64, i64, i1)",
+        "slot $s : 16 align 16\n%p = addr $s\nstore %a, %p, align 8\n%q = ptr.add %p, i64 8\nstore %a, %q, align 8\n" +
+        "%x, %y, %ok = cmpxchg.pair seq_cst seq_cst %p, %e, %a, %b, %b, align 16\nret %x, %y, %ok")))
+
+    for o in ["acquire", "release", "seq_cst"]
+        out.push((s"fence ${o}", tpl("%a: i64", "i64", s"fence ${o}\nret %a")))
+        out.push((s"fence.signal ${o}", tpl("%a: i64", "i64", s"fence.signal ${o}\nret %a")))
+end memory_templates
+
+// A template over two registers read as `ty`: `%x`, whose halves are the inputs `%a` and `%b`, and `%y`, whose
+// halves are `%b` and `%a`; `lines` give what `tail` returns as `result`. The frame object `$s` is of 16 bytes.
+private over_two(ty: string, lines: string, result: string, tail: string) -> string =
+    tpl("%a: i64, %b: i64", result, (if lines.contains(SLOT_s) then s"slot ${SLOT_s} : 16 align 16\n" else "") +
+        "%x0 = vec.splat <2 x i64>, %a\n%x1 = vec.insert %x0, %b, i32 1\n%y0 = vec.splat <2 x i64>, %b\n%y1 = vec.insert %y0, %a, i32 1\n" +
+        s"%x = bitcast ${ty}, %x1\n%y = bitcast ${ty}, %y1\n${lines}\n${tail}")
+
+// `text` of each number below `n`, a list.
+private numbered(n: int, text: &Fn(int) -> string) -> string
+    var parts: Buf[string] = buf()
+
+    for k in 0..<n
+        parts.push(text(k))
+
+    parts.join(", ")
+
+// The same giving the register `%r` as its two halves.
+private halves_of(ty: string, lines: string) -> string =
+    over_two(ty, lines, "(i64, i64)", "%s = bitcast <2 x i64>, %r\n%s0 = vec.extract %s, i32 0\n%s1 = vec.extract %s, i32 1\nret %s0, %s1")
+
+// The same giving the first and the last of `%r`'s `n` lanes of the float `e`, so that a NaN is seen to be one.
+private ends_of(n: int, e: string, lines: string) -> string =
+    over_two(s"<${n} x ${e}>", lines, s"(${e}, ${e})", s"%s0 = vec.extract %r, i32 0\n%s1 = vec.extract %r, i32 ${n - 1}\nret %s0, %s1")
+
+// What legalisation leaves of vectors (`docs/mir.md § Vectors`): registers of 128 bits, masks, and the
+// carriers of 64 and 32 bits.
+private vector_templates(out: Buf[(string, string)])
+    for (n, e) in [(16, "i8"), (8, "i16"), (4, "i32"), (2, "i64")]
+        val ty = s"<${n} x ${e}>"
+        val mask = s"<${n} x i1>"
+
+        for op in ["add.wrap", "sub.wrap", "and", "or", "xor"]
+            out.push((s"${op} ${ty}", halves_of(ty, s"%r = ${op} %x, %y")))
+
+        if e != "i64" then out.push((s"mul.wrap ${ty}", halves_of(ty, "%r = mul.wrap %x, %y")))
+
+        for op in ["neg.wrap", "not", "freeze"]
+            out.push((s"${op} ${ty}", halves_of(ty, s"%r = ${op} %x")))
+
+        for sh in ["shl", "shr.s", "shr.u"]
+            out.push((s"${sh}.poison ${ty}", halves_of(ty, s"%r = ${sh}.poison %x, %y")))
+
+            for k in [0, 1, 7]
+                val by = numbered(n, _ -> s"${k}")
+
+                out.push((s"${sh}.poison ${ty} by ${k}", halves_of(ty, s"%r = ${sh}.poison %x, ${ty} [${by}]")))
+
+        for cc in CCS
+            out.push((s"cmp.${cc} ${ty}", halves_of(ty, s"%m = cmp.${cc} %x, %y\n%r = ext.s ${ty}, %m")))
+
+        out.push((s"select ${ty}", halves_of(ty, "%m = cmp.slt %x, %y\n%r = select %m, %y, %x")))
+
+        for op in ["and", "or", "xor"]
+            out.push((s"${op} ${mask}", halves_of(ty, s"%m = cmp.slt %x, %y\n%k = cmp.ult %x, %y\n%j = ${op} %m, %k\n%r = ext.s ${ty}, %j")))
+
+        for op in ["not", "freeze"]
+            out.push((s"${op} ${mask}", halves_of(ty, s"%m = cmp.slt %x, %y\n%j = ${op} %m\n%r = ext.s ${ty}, %j")))
+
+        out.push((s"select ${mask}", halves_of(ty, s"%m = cmp.slt %x, %y\n%k = cmp.ult %x, %y\n%h = cmp.eq %x, %y\n%j = select %m, %k, %h\n%r = ext.s ${ty}, %j")))
+
+        for k in [0, n - 1]
+            out.push((s"insert ${ty} at ${k}", halves_of(ty, s"%e = vec.extract %y, i32 ${k}\n%r = vec.insert %x, %e, i32 ${k}")))
+            out.push((s"splat ${ty} of lane ${k}", halves_of(ty, s"%e = vec.extract %x, i32 ${k}\n%r = vec.splat ${ty}, %e")))
+
+            if n > 4 then out.push((s"ext.s of ${ty}'s lane ${k}", over_two(ty, s"%e = vec.extract %x, i32 ${k}\n%r = ext.s i32, %e", "i32", "ret %r")))
+
+        out.push((s"store and load ${ty}", halves_of(ty, s"%p = addr ${SLOT_s}\nstore %x, %p, align 16\n%r = load ${ty}, %p, align 16")))
+
+    out.push(("br <2 x i64>", halves_of("<2 x i64>", "br ^b(%x)\n^b(%r: <2 x i64>):")))
+
+    // A constant by each of its forms: bytes alike, lanes alike, a low half alone, two halves.
+    for k in ["16843009, 16843009, 16843009, 16843009", "7, 7, 7, 7", "1, 2, 0, 0", "1, 2, 3, 4"]
+        out.push((s"add.wrap <4 x i32> [${k}]", halves_of("<4 x i32>", s"%r = add.wrap %x, <4 x i32> [${k}]")))
+
+    // And by each of the one-instruction forms: a byte at each place of a lane and its complement, bytes of ones
+    // and zeros, and a float (D2644).
+    for (n, e, v) in [(4, "i32", "7"), (4, "i32", "1792"), (4, "i32", "458752"), (4, "i32", "117440512"), (4, "i32", "-8"), (4, "i32", "-117440513"),
+            (4, "i32", "2047"), (4, "i32", "524287"), (4, "i32", "-2048"), (4, "i32", "-524288"), (4, "i32", "16776960"),(4, "i32", "1065353216"), (8, "i16", "7"), (8, "i16", "1792"), (8, "i16", "-8"), (8, "i16", "-1793"),
+            (2, "i64", "4607182418800017408"), (2, "i64", "71776119061282815")]
+        val ty = s"<${n} x ${e}>"
+
+        out.push((s"xor ${ty} splat ${v}", halves_of(ty, s"%r = xor %x, ${ty} [${numbered(n, _ -> v)}]")))
+
+    // Comparisons with zero on each side, a choice whose mask or arm is wanted again, and one written with
+    // `and`, `or` and `not` (D2645, D2647).
+    for (n, e) in [(16, "i8"), (8, "i16"), (4, "i32"), (2, "i64")]
+        val ty = s"<${n} x ${e}>"
+        val none = s"${ty} [${numbered(n, _ -> "0")}]"
+
+        for cc in CCS
+            out.push((s"cmp.${cc} ${ty} with zero", halves_of(ty, s"%m = cmp.${cc} %x, ${none}\n%r = ext.s ${ty}, %m")))
+            out.push((s"cmp.${cc} zero with ${ty}", halves_of(ty, s"%m = cmp.${cc} ${none}, %x\n%r = ext.s ${ty}, %m")))
+
+        out.push((s"select ${ty}, the mask read again",
+            halves_of(ty, s"%m = cmp.slt %x, %y\n%n = neg.wrap %y\n%q = select %m, %x, %n\n%e = ext.s ${ty}, %m\n%r = xor %q, %e")))
+        out.push((s"select ${ty}, the mask and the last arm read again",
+            halves_of(ty, s"%m = cmp.slt %x, %y\n%n = neg.wrap %y\n%q = select %m, %n, %x\n%e = ext.s ${ty}, %m\n%r = xor %q, %e")))
+        out.push((s"or of ands ${ty}", halves_of(ty, "%g = add.wrap %x, %y\n%h = not %g\n%p = and %g, %x\n%q = and %y, %h\n%r = or %p, %q")))
+
+    for k in 0..<4
+        out.push((s"mul.wrap <4 x i32> by lane ${k}", halves_of("<4 x i32>", s"%e = vec.extract %y, i32 ${k}\n%t = vec.splat <4 x i32>, %e\n%r = mul.wrap %x, %t")))
+
+        for op in ["add.wrap", "sub.wrap"]
+            out.push((s"${op} <4 x i32> of a product by lane ${k}",
+                halves_of("<4 x i32>", s"%n = not %x\n%e = vec.extract %y, i32 ${k}\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %x, %t\n%r = ${op} %n, %p")))
+
+    out.push(("mul.wrap <4 x i32> by a lane, twice",
+        halves_of("<4 x i32>", "%e = vec.extract %y, i32 1\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %x, %t\n%r = mul.wrap %p, %t")))
+
+    // A product added to and taken from a vector that dies there (D2733).
+    for (n, e) in [(16, "i8"), (8, "i16"), (4, "i32")]
+        val ty = s"<${n} x ${e}>"
+
+        for last in ["add.wrap %n, %p", "add.wrap %p, %n", "sub.wrap %n, %p"]
+            out.push((s"${last} ${ty}", halves_of(ty, s"%n = not %x\n%p = mul.wrap %x, %y\n%r = ${last}")))
+
+    for (n, e, i) in [(4, "f32", "i32"), (2, "f64", "i64")]
+        val ty = s"<${n} x ${e}>"
+
+        for k in 0..<n
+            out.push((s"fmul ${ty} by lane ${k}", ends_of(n, e, s"%e = vec.extract %y, i32 ${k}\n%t = vec.splat ${ty}, %e\n%r = fmul %x, %t")))
+
+        for p in ["oeq", "olt", "ole", "ogt", "oge"]
+            for zero in ["0.0", "-0.0"]
+                val none = s"${ty} [${numbered(n, _ -> zero)}]"
+
+                out.push((s"fcmp.${p} ${ty} with ${zero}", halves_of(ty, s"%m = fcmp.${p} %x, ${none}\n%r = ext.s <${n} x ${i}>, %m")))
+                out.push((s"fcmp.${p} ${zero} with ${ty}", halves_of(ty, s"%m = fcmp.${p} ${none}, %x\n%r = ext.s <${n} x ${i}>, %m")))
+
+        for op in ["fadd", "fsub", "fmul", "fdiv"]
+            out.push((s"${op} ${ty}", ends_of(n, e, s"%r = ${op} %x, %y")))
+
+        for op in ["fneg", "fabs", "fsqrt", "freeze"]
+            out.push((s"${op} ${ty}", ends_of(n, e, s"%r = ${op} %x")))
+
+        for p in ["oeq", "olt", "ole", "ogt", "oge"]
+            out.push((s"fcmp.${p} ${ty}", halves_of(ty, s"%m = fcmp.${p} %x, %y\n%r = ext.s <${n} x ${i}>, %m")))
+
+        out.push((s"select ${ty}", ends_of(n, e, "%m = fcmp.olt %x, %y\n%r = select %m, %y, %x")))
+
+        for k in [0, n - 1]
+            out.push((s"insert ${ty} at ${k}", ends_of(n, e, s"%e = vec.extract %y, i32 ${k}\n%r = vec.insert %x, %e, i32 ${k}")))
+            out.push((s"splat ${ty} of lane ${k}", ends_of(n, e, s"%e = vec.extract %x, i32 ${k}\n%r = vec.splat ${ty}, %e")))
+
+    // The carriers: a register's low bits cut out, stored, loaded and widened back.
+    for (n, small, bits) in [(4, 2, 64), (16, 4, 32)]
+        val e = if n == 4 then "i32" else "i8"
+        val ty = s"<${small} x ${e}>"
+        val cut = numbered(small, k -> s"${k}")
+        val fill = numbered(n, k -> if k < small then s"${k}" else "_")
+
+        out.push((s"a register as ${ty} and back, through memory", over_two(s"<${n} x ${e}>",
+            s"%c = vec.shuffle %x, %x, [${cut}]\n%p = addr ${SLOT_s}\nstore %c, %p, align 8\n%d = load ${ty}, %p, align 8\n%w = vec.shuffle %d, %d, [${fill}]\n" +
+                s"%v = bitcast <${128 / bits} x i${bits}>, %w\n%r = vec.extract %v, i32 0", s"i${bits}", "ret %r")))
+end vector_templates
+
+// Comparisons with 0 (`zero.sysl`): `tst`, `cbz` and `tbz`, and their opposites.
+private zero_templates(out: Buf[(string, string)], ty: string)
+    val top = if ty == "i64" then "-9223372036854775808" else "-2147483648"
+    val br = "\nbr.if %c, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2"
+    val both = s"%x: ${ty}, %y: ${ty}"
+
+    for cc in ["eq", "ne"]
+        out.push((s"br.if on cmp.${cc} of and ${ty}", tpl(both, "i32", s"%m = and %x, %y\n%c = cmp.${cc} %m, ${ty} 0" + br)))
+
+        // One bit, the sign, several bits as an immediate, and several no immediate holds.
+        for k in ["1", top, "255", "5"]
+            out.push((s"br.if on cmp.${cc} of and ${ty} ${k}", tpl(s"%x: ${ty}", "i32", s"%m = and %x, ${ty} ${k}\n%c = cmp.${cc} %m, ${ty} 0" + br)))
+
+    for cc in ["slt", "sge", "ugt", "ule"]
+        out.push((s"br.if on cmp.${cc} ${ty} with 0", tpl(s"%x: ${ty}", "i32", s"%c = cmp.${cc} %x, ${ty} 0" + br)))
+
+    out.push((s"br.if on a shifted bit of ${ty}", tpl(s"%x: ${ty}", "i32", s"%s = shr.u.poison %x, ${ty} 3\n%m = and %s, ${ty} 1\n%c = cmp.ne %m, ${ty} 0" + br)))
+    out.push((s"br.if on trunc of ${ty}", tpl(s"%x: ${ty}", "i32", s"%c = trunc.wrap i1, %x" + br)))
+
+    // `tst` clears V, so each signed order reads N and Z as `cmp` with 0 has them.
+    for cc in ["eq", "slt", "sgt"]
+        out.push((s"select on cmp.${cc} of and ${ty}", tpl(both, ty, s"%m = and %x, %y\n%c = cmp.${cc} %m, ${ty} 0\n%r = select %c, %x, %y\nret %r")))
+
+    if ty == "i64"
+        out.push(("br.if on cmp.eq of ext.u", tpl("%x: i32", "i32", "%e = ext.u i64, %x\n%c = cmp.eq %e, i64 0" + br)))
+        out.push(("br.if on cmp.slt of ext.s", tpl("%x: i32", "i32", "%e = ext.s i64, %x\n%c = cmp.slt %e, i64 0" + br)))
+end zero_templates
+
+private control_templates(out: Buf[(string, string)])
+    out.push(("br", tpl("%a: i64", "i64", "br ^b(%a)\n^b(%x: i64):\nret %x")))
+    out.push(("br.if", tpl("%c: i1, %a: i64, %b: i64", "i64", "br.if %c, ^t(%a), ^f(%b)\n^t(%x: i64):\nret %x\n^f(%y: i64):\nret %y")))
+
+    for ty in ["i32", "i64"]
+        for cc in CCS
+            out.push((s"br.if on cmp.${cc} ${ty}", tpl(s"%x: ${ty}, %y: ${ty}", "i32", s"%c = cmp.${cc} %x, %y\nbr.if %c, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2")))
+
+        out.push((s"br.if on cmp.eq ${ty} with 0", tpl(s"%x: ${ty}", "i32", s"%c = cmp.eq %x, ${ty} 0\nbr.if %c, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2")))
+        out.push((s"br.if on cmp.ult ${ty} with 4096", tpl(s"%x: ${ty}", "i32", s"%c = cmp.ult %x, ${ty} 4096\nbr.if %c, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2")))
+        zero_templates(out, ty)
+
+    for ty in ["f32", "f64"]
+        for p in PREDS
+            out.push((s"br.if on fcmp.${p} ${ty}", tpl(s"%x: ${ty}, %y: ${ty}", "i32", s"%c = fcmp.${p} %x, %y\nbr.if %c, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2")))
+
+    out.push(("ret of nothing", tpl("", "", "ret")))
+    out.push(("ret of three", tpl("%a: i64, %b: i32, %c: f64", "(i32, f64, i64)", "ret %b, %c, %a")))
+    out.push(("trap", tpl("", "", "trap")))
+    out.push(("unreachable", tpl("", "", "unreachable")))
+    out.push(("tail call", "emit 1\ndecl @g(i64) -> i64\nfunc @main(%a: i64) -> i64 {\n    tail call @g(%a)\n}\n"))
+end control_templates

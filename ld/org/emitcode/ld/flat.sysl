@@ -1,0 +1,733 @@
+module org.emitcode.ld
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.slices.{sort_by, align_up}
+import sysl.text.str_builder
+import org.emitcode.obj.{EmitFile, Object, TargetDesc, RelocAt, Archive, SmallFormat, BdLocal, BdWeak, DfSection, DfUndefined,
+                         DfCommon, DfAbs, read_small, apply_how, small_section_name, small_kind_section, sec_is_zero}
+
+// The flat-image linker (`docs/toolchain.md § Flat images`, D1004, D1134–D1137): objects and archive
+// members of a small machine resolved, placed by a memory map, relocated by their target's table, and laid
+// out as the bytes a loader puts at an address, with the map and symbol files beside them. What differs
+// between machines — the linker's symbols, how archives are searched, what the image spans, what the
+// symbol file leaves out — is a `FlatRules` value, so no machine has code of its own here.
+//
+// 1. Every object named is loaded, in the order named, wherever it sits among the archives.
+// 2. Each archive gives up every member that defines a symbol some unit imports and nothing defines yet,
+//    until none of its members does; with `rescan` the sweep over every archive repeats until one adds
+//    nothing, and without it each archive is swept once, in order.
+// 3. An import still undefined, a global defined twice, and a global an object defines that the linker or
+//    the map also does are errors.
+// 4. Each input section goes to the placement naming it, or else to its kind's (`.text`, `.rodata`,
+//    `.data`, `.bss`), in input order, the entry's section first in its placement. A placement starts at
+//    its region's next free byte aligned to its largest input alignment, each input at its own.
+// 5. The linker's symbols are defined, the image built and every relocation applied in it.
+//
+// Every error a step finds is reported; a step that found one ends the link.
+
+// How a linker symbol is computed from the placement of its section.
+enum SymWhat
+    // Where the placement runs.
+    SwStart
+    // Where it ends.
+    SwEnd
+    // Its size.
+    SwSize
+    // Where it is stored, as the program addresses it.
+    SwLoad
+
+// A symbol the linker defines when the map places `section`, and whether the symbol file lists it.
+struct LinkerSym derives Eq
+    name: string
+    what: SymWhat
+    section: string
+    listed: bool
+
+// What a machine's linker does that another's does not, as data (D1135).
+struct FlatRules derives Eq
+    // The target these rules link, as `TargetDesc.name` gives it.
+    target: string
+    // Whether every placement `.S` gives `__S_start` and `__S_end`, listed.
+    bounds: bool
+    // The symbols defined when their section is placed.
+    syms: Buf[LinkerSym]
+    // Names given the end of `.bss` when the map places it, else of the last placement, always defined and
+    // listed.
+    heap: Buf[string]
+    // Whether the archive sweep repeats over every archive until one adds nothing.
+    rescan: bool
+    // The image without a span option: from 0 for `whole` bytes, or the stored bytes when it is 0.
+    whole: u64
+    // Symbols the symbol file leaves out: those whose names begin so (none when ""), and each object's
+    // section symbols (local, at 0 and named as their section, among the first symbols).
+    skip_prefix: string
+    skip_section_symbols: bool
+    // The top of physical memory: no byte is stored at or above it.
+    phys_top: u64
+    // The map a link without one uses.
+    default_map: string
+
+// Bitty8's linker, `b8ld` (`bitty8/docs/object-format.md § Linking`).
+bitty8_rules() -> FlatRules
+    var s: Buf[LinkerSym] = buf()
+
+    s.push(LinkerSym("__bss_start", SwStart, ".bss", true))
+    s.push(LinkerSym("__bss_end", SwEnd, ".bss", true))
+    s.push(LinkerSym("__heap_start", SwEnd, ".bss", true))
+    s.push(LinkerSym("__data_start", SwStart, ".data", true))
+    s.push(LinkerSym("__data_size", SwSize, ".data", false))
+    s.push(LinkerSym("__data_load", SwLoad, ".data", true))
+
+    val m = "region ram    0x0000 0xFF00\nregion io     0xFF00 0x00F8\nplace  .text   ram\nplace  .rodata ram\n" +
+        "place  .data   ram\nplace  .bss    ram\nplace  .vectors at 0xFFF8\nsymbol __stack_top = 0xFF00\n"
+
+    FlatRules("bitty8-none", false, s, buf(), false, 0x10000, "", false, 0x10000, m)
+end bitty8_rules
+
+// The 48K's hosted map with its program memory from `base` to the top of physical memory.
+k48_hosted_map(base: u64) -> string =
+    f"region ram    0x${base}%08X 0x${0x1000000 - base}%08X\n" + "place  .text   ram\nplace  .rodata ram\nplace  .data   ram\n" +
+        "place  .bss    ram\nsymbol __stack_top = 0x01000000\n"
+
+// The 48K's bare map: a kernel in the supervisor's window, stored from physical 0.
+val K48_BARE_MAP = "region kernel 0x80000000 0x00FF0000 phys 0x00000000\nplace  .vectors kernel\nplace  .text    kernel\n" +
+    "place  .rodata  kernel\nplace  .data    kernel\nplace  .bss     kernel\nsymbol __stack_top = 0x80FF0000\n"
+
+// The 48K's linker, `k48ld` (`isa79/docs/object-format.md § Linking`).
+k48_rules() -> FlatRules
+    var s: Buf[LinkerSym] = buf()
+    var h: Buf[string] = buf()
+
+    s.push(LinkerSym("__data_load", SwLoad, ".data", true))
+    h.push("_end")
+    h.push("__heap_start")
+    FlatRules("k48-none", true, s, h, true, 0, ".L", true, 0x1000000, k48_hosted_map(0x1000))
+end k48_rules
+
+// The rules for target `name`, if a flat link knows it.
+flat_rules_for(name: string) -> Option[FlatRules]
+    for r in [bitty8_rules(), k48_rules()]
+        if r.target == name then return Some(r)
+
+    None
+end flat_rules_for
+
+// One input: an object, or an archive whose members of format `fmt` are read when pulled.
+enum FlatInput
+    FiObject(name: string, file: EmitFile)
+    FiArchive(name: string, fmt: SmallFormat, archive: Archive)
+
+// What the image spans: the rules' default, the stored bytes, or the stored bytes from physical `base`.
+enum Span derives Eq
+    SpDefault
+    SpStored
+    SpFrom(base: u64)
+
+// What a link is told beside its inputs and map: the span, and the symbol the image must begin with ("" for
+// none), whose section goes first in its placement.
+struct FlatOptions
+    span: Span = SpDefault
+    entry: string = ""
+
+// An object taking part: its name (`lib(member)` for a member) and what it holds.
+struct Unit
+    name: string
+    obj: Object
+
+// A member pulled: `member` for `symbol`, which `by` imports.
+struct Pull derives Eq
+    member: string
+    symbol: string
+    by: string
+
+// One input section placed: section `sec` of unit `unit`, running at `run` and stored at physical `phys`.
+struct Laid derives Eq
+    unit: u32
+    sec: u32
+    run: u64
+    phys: u64
+    size: u64
+
+// What one placement gathered: output section `name` running from `run` in `region` ("" for a fixed
+// placement), stored from `load` in `load_region`, physical `phys`; `size` bytes, of which the first
+// `stored` are in the image.
+struct Group
+    name: string
+    region: string
+    load_region: string
+    run: u64
+    load: u64
+    phys: u64
+    size: u64
+    stored: u64
+    members: Buf[Laid]
+
+// How much of a region the placements used.
+struct RegionUse derives Eq
+    name: string
+    start: u64
+    size: u64
+    used: u64
+
+// A line of the symbol file.
+struct SymLine derives Eq
+    addr: u64
+    name: string
+
+// A finished link: the image, starting at physical `base`, and what the map and symbol files say.
+struct FlatImage
+    image: Buf[u8]
+    base: u64
+    // The address width's hex digits.
+    digits: u32
+    entry: Option[SymLine]
+    units: Buf[Unit]
+    pulls: Buf[Pull]
+    groups: Buf[Group]
+    regions: Buf[RegionUse]
+    symbols: Buf[SymLine]
+
+// Where a global is defined: symbol `sym` of unit `unit`, and whether the definition is weak (soft).
+private struct GDef
+    unit: u32
+    sym: u32
+    soft: bool
+
+// Steps 1 to 3.
+private struct Resolver
+    units: Buf[Unit]
+    defs: Map[string, GDef]
+    provided: Map[string, bool]
+    wanted_by: Map[string, string]
+    pulled: Map[string, bool]
+    pulls: Buf[Pull]
+    errors: Buf[string]
+
+    undefined(self, name: string) -> bool = !self.defs.has(name) && !self.provided.has(name)
+
+    add(*self, name: string, o: Object)
+        val u = u32(self.units.len())
+
+        self.units.push(Unit(name, o))
+
+        for i in 0..<o.symbols.len()
+            val y = o.symbols[i]
+
+            if y.bind == BdLocal then continue
+
+            y.def match
+                DfUndefined ->
+                    // A weak import asks for nothing: it is whatever the link defines anyway, else 0.
+                    if y.bind != BdWeak && !self.wanted_by.has(y.name) then self.wanted_by.put(y.name, name)
+                DfCommon(_, _) -> self.errors.push(s"${name}: '${y.name}' is common, which a flat image does not place")
+                _ ->
+                    val soft = y.bind == BdWeak
+
+                    if self.provided.has(y.name)
+                        self.errors.push(s"${name}: '${y.name}' is defined here and by the linker or the map")
+                    else
+                        self.defs.get(y.name) match
+                            Some(d) ->
+                                if !d.soft && !soft
+                                    self.errors.push(s"'${y.name}' is defined as global twice: in ${self.units[usize(d.unit)].name} and in ${name}")
+                                elif d.soft && !soft
+                                    self.defs.put(y.name, GDef(u, u32(i), false))
+                            None -> self.defs.put(y.name, GDef(u, u32(i), soft))
+    end add
+
+    // One sweep of archive `a`, named `name`: members are given up until none of the rest defines a
+    // symbol still wanted. Answers whether any was.
+    pull(*self, name: string, fmt: SmallFormat, a: Archive) -> bool
+        var any = false
+
+        loop
+            var added = false
+
+            for m in 0..<a.members.len()
+                val label = s"${name}(${a.members[m].name})"
+
+                if self.pulled.has(label) then continue
+
+                var why = ""
+
+                for e in a.index
+                    if usize(e.member) == m && self.wanted_by.has(e.name) && self.undefined(e.name)
+                        why = e.name
+                        break
+
+                if why == "" then continue
+
+                self.pulled.put(label, true)
+                added = true
+
+                read_small(fmt, a.members[m].bytes.view()) match
+                    Ok(f) ->
+                        self.pulls.push(Pull(label, why, self.wanted_by.get(why).unwrap()))
+                        self.add(label, f.obj)
+                    Err(e) -> self.errors.push(s"${label}: ${e.text()}")
+
+            if !added then return any
+
+            any = true
+    end pull
+end Resolver
+
+// The name of placement `.S`'s start or end symbol: `__S_start`, `__S_end`.
+bound_symbol(section: string, which: string) -> string = s"__${if section.starts_with(".") then section[1..] else section}_${which}"
+
+// Every name the linker defines under map `m` by rules `r`.
+private linker_names(m: MemMap, r: FlatRules) -> Buf[string]
+    var names: Buf[string] = buf()
+
+    for p in m.places
+        if r.bounds
+            names.push(bound_symbol(p.section, "start"))
+            names.push(bound_symbol(p.section, "end"))
+
+        for s in r.syms
+            if s.section == p.section then names.push(s.name)
+
+    names.extend(r.heap.view())
+    names
+end linker_names
+
+private hex_at(v: u64, digits: u32) -> string = if digits == 4 then f"0x${v}%04X" else f"0x${v}%08X"
+
+// The physical address of run address `a` placed in no region: through the region holding it, or itself.
+private phys_at(m: MemMap, a: u64) -> u64
+    for g in m.regions
+        if a >= g.start && a < g.start + g.size then return g.phys + (a - g.start)
+
+    a
+end phys_at
+
+// `inputs` linked by map `m` for target `t` under rules `r` (steps 1 to 5), or every error found.
+link_flat(inputs: Buf[FlatInput], t: TargetDesc, r: FlatRules, m: MemMap, opts: FlatOptions) -> Result[FlatImage, Buf[string]]
+    var rs = Resolver(buf(), map(), map(), map(), map(), buf(), buf())
+
+    for n in linker_names(m, r)
+        rs.provided.put(n, true)
+
+    for s in m.symbols
+        if rs.provided.has(s.name) then rs.errors.push(s"the map defines '${s.name}', which the linker defines")
+
+        rs.provided.put(s.name, true)
+
+    // Step 1.
+    for x in inputs
+        x match
+            FiObject(name, f) ->
+                if f.target != t then rs.errors.push(s"${name}: an object for ${f.target.name}, and the link is for ${t.name}")
+
+                rs.add(name, f.obj)
+            FiArchive(_, _, _) -> ()
+
+    // Step 2.
+    loop
+        var added = false
+
+        for x in inputs
+            x match
+                FiArchive(name, fmt, a) -> if rs.pull(name, fmt, a) then added = true
+                FiObject(_, _) -> ()
+
+        if !added || !r.rescan then break
+
+    // Step 3: every import still undefined, at every place it is used.
+    for unit in rs.units
+        val o = unit.obj
+
+        for i in 0..<o.symbols.len()
+            val y = o.symbols[i]
+
+            if y.def != DfUndefined || y.bind == BdWeak || !rs.undefined(y.name) then continue
+
+            var used = false
+
+            for x in o.sections
+                for rel in x.relocs
+                    if usize(rel.sym) == i
+                        used = true
+                        rs.errors.push(s"${unit.name}: ${small_section_name(x)}+${hex_at(rel.at, u32(2) << u32(t.ptr_log2))}: undefined symbol '${y.name}' (${rel.rel.name})")
+
+            if !used then rs.errors.push(s"${unit.name}: undefined symbol '${y.name}'")
+
+    // The entry's section, which goes first in its placement.
+    var entry_unit = rs.units.len()
+    var entry_sec: usize = 0
+
+    if opts.entry != ""
+        rs.defs.get(opts.entry) match
+            Some(d) ->
+                rs.units[usize(d.unit)].obj.symbols[usize(d.sym)].def match
+                    DfSection(sec, _, _) ->
+                        entry_unit = usize(d.unit)
+                        entry_sec = usize(sec)
+                    _ -> rs.errors.push(s"entry symbol '${opts.entry}' is a number in ${rs.units[usize(d.unit)].name}, not a place")
+            None -> rs.errors.push(s"entry symbol '${opts.entry}' is not defined as global by any input")
+
+    if rs.errors.len() > 0 then return Err(rs.errors)
+
+    place_flat(rs.units, rs.defs, rs.pulls, t, r, m, opts, entry_unit, entry_sec)
+end link_flat
+
+// Steps 4 and 5, over resolved units.
+private place_flat(units: Buf[Unit], defs: Map[string, GDef], pulls: Buf[Pull], t: TargetDesc, r: FlatRules, m: MemMap, opts: FlatOptions,
+        entry_unit: usize, entry_sec: usize) -> Result[FlatImage, Buf[string]]
+    var errors: Buf[string] = buf()
+    val space = u64(1) << (u64(8) << u64(t.ptr_log2))
+    val digits = u32(2) << u32(t.ptr_log2)
+    var lists: Buf[Buf[Laid]] = buf()
+
+    for _ in 0..<m.places.len()
+        lists.push(buf())
+
+    for u in 0..<units.len()
+        val o = units[u].obj
+
+        for s in 0..<o.sections.len()
+            val x = o.sections[s]
+            val own = small_section_name(x)
+            var target = m.places.position((p) -> p.section == own)
+
+            if target.is_none() then target = m.places.position((p) -> p.section == small_kind_section(x.kind))
+
+            target match
+                Some(p) ->
+                    val item = Laid(u32(u), u32(s), 0, 0, x.size)
+
+                    if u == entry_unit && s == entry_sec then lists[p].insert(0, item) else lists[p].push(item)
+                None -> errors.push(s"${units[u].name}: section '${own}' has no placement in the map, and neither has '${small_kind_section(x.kind)}'")
+
+    if errors.len() > 0 then return Err(errors)
+
+    // Step 4: each placement laid out in its regions.
+    var cursor: Buf[u64] = buf()
+
+    for g in m.regions
+        cursor.push(g.start)
+
+    var groups: Buf[Group] = buf()
+
+    for p in 0..<m.places.len()
+        val place = m.places[p]
+        val members = lists[p]
+        var align: u64 = 1
+
+        for k in members
+            val a = units[usize(k.unit)].obj.sections[usize(k.sec)].align
+
+            if a > align then align = a
+
+        val start = place.at match
+            PlFixed(a) -> a
+            PlRegion(run, _) -> align_up(cursor[usize(run)], align)
+        var at = start
+        var stored_end = start
+        var laid: Buf[Laid] = buf()
+
+        for k in members
+            val x = units[usize(k.unit)].obj.sections[usize(k.sec)]
+
+            at = align_up(at, x.align)
+            laid.push(Laid(k.unit, k.sec, at, 0, x.size))
+            at += x.size
+
+            if !sec_is_zero(x.kind) then stored_end = at
+
+        val size = at - start
+        val stored = stored_end - start
+
+        if at > space
+            errors.push(s"section '${place.section}' runs to ${hex_at(at, digits)}, past the address space")
+            continue
+
+        var region = ""
+        var load_region = ""
+        var load = start
+        var phys: u64 = 0
+
+        place.at match
+            PlFixed(_) -> phys = phys_at(m, start)
+            PlRegion(run, ld) ->
+                val rg = m.regions[usize(run)]
+
+                region = rg.name
+
+                if at > rg.start + rg.size then errors.push(s"region '${rg.name}' overflows by ${at - rg.start - rg.size} bytes placing '${place.section}'")
+
+                cursor[usize(run)] = at
+
+                if ld != run
+                    val lr = m.regions[usize(ld)]
+
+                    load_region = lr.name
+                    load = align_up(cursor[usize(ld)], align)
+
+                    if load + stored > lr.start + lr.size then errors.push(s"region '${lr.name}' overflows by ${load + stored - lr.start - lr.size} bytes storing '${place.section}'")
+
+                    cursor[usize(ld)] = load + stored
+                    phys = lr.phys + (load - lr.start)
+                else
+                    load_region = rg.name
+                    phys = rg.phys + (start - rg.start)
+
+        for k in 0..<laid.len()
+            laid[k].phys = phys + (laid[k].run - start)
+
+        if stored > 0 && phys + stored > r.phys_top then errors.push(s"section '${place.section}' is stored up to ${hex_at(phys + stored, digits)}, past physical memory")
+
+        groups.push(Group(place.section, region, load_region, start, load, phys, size, stored, laid))
+
+    // Two placements share neither run addresses nor stored bytes.
+    for a in 0..<groups.len()
+        for b in a + 1..<groups.len()
+            val x = groups[a]
+            val y = groups[b]
+
+            if x.size > 0 && y.size > 0 && x.run < y.run + y.size && y.run < x.run + x.size
+                errors.push(s"sections '${x.name}' and '${y.name}' overlap: ${hex_at(x.run, digits)}+${hex_at(x.size, digits)} and ${hex_at(y.run, digits)}+${hex_at(y.size, digits)}")
+            elif x.stored > 0 && y.stored > 0 && x.phys < y.phys + y.stored && y.phys < x.phys + x.stored
+                errors.push(s"sections '${x.name}' and '${y.name}' are stored over each other at physical ${hex_at(x.phys, digits)} and ${hex_at(y.phys, digits)}")
+
+    if errors.len() > 0 then return Err(errors)
+
+    // Where each input section runs and is stored.
+    var run_of: Buf[Buf[u64]] = buf()
+    var phys_of: Buf[Buf[u64]] = buf()
+
+    for u in units
+        var a: Buf[u64] = buf()
+        var b: Buf[u64] = buf()
+
+        for _ in 0..<u.obj.sections.len()
+            a.push(0)
+            b.push(0)
+
+        run_of.push(a)
+        phys_of.push(b)
+
+    for g in groups
+        for k in g.members
+            run_of[usize(k.unit)][usize(k.sec)] = k.run
+            phys_of[usize(k.unit)][usize(k.sec)] = k.phys
+
+    // Step 5: the linker's symbols and the map's.
+    var values: Map[string, u64] = map()
+    var lines: Buf[SymLine] = buf()
+    var end_at: u64 = 0
+    var has_bss = false
+
+    for g in groups
+        // An end at the top of the address space wraps to 0, as `k48ld` reads it (D1132).
+        val g_end = (g.run + g.size) % space
+
+        if r.bounds
+            values.put(bound_symbol(g.name, "start"), g.run)
+            values.put(bound_symbol(g.name, "end"), g_end)
+            lines.push(SymLine(g.run, bound_symbol(g.name, "start")))
+            lines.push(SymLine(g_end, bound_symbol(g.name, "end")))
+
+        for s in r.syms
+            if s.section != g.name then continue
+
+            val v = s.what match
+                SwStart -> g.run
+                SwEnd -> g_end
+                SwSize -> g.size
+                SwLoad -> g.load
+
+            values.put(s.name, v)
+
+            if s.listed then lines.push(SymLine(v, s.name))
+
+        if g.name == ".bss"
+            has_bss = true
+            end_at = g_end
+        elif !has_bss
+            end_at = g_end
+
+    for n in r.heap
+        values.put(n, end_at)
+        lines.push(SymLine(end_at, n))
+
+    for s in m.symbols
+        values.put(s.name, s.value)
+        lines.push(SymLine(s.value, s.name))
+
+    // The image.
+    var low = r.phys_top
+    var high: u64 = 0
+
+    for g in groups
+        if g.stored == 0 then continue
+
+        if g.phys < low then low = g.phys
+
+        if g.phys + g.stored > high then high = g.phys + g.stored
+
+    if high == 0 then low = 0
+
+    var base = low
+    var top = high
+
+    opts.span match
+        SpDefault ->
+            if r.whole > 0
+                base = 0
+                top = r.whole
+        SpStored -> ()
+        SpFrom(b) ->
+            if high > 0 && b > low then return Err(one_flat(s"the image cannot begin at ${hex_at(b, digits)}: bytes are stored from ${hex_at(low, digits)}"))
+
+            base = b
+
+            if top < base then top = base
+
+    var image: Buf[u8] = buf()
+
+    image.resize(usize(top - base), 0)
+
+    for g in groups
+        for k in g.members
+            val x = units[usize(k.unit)].obj.sections[usize(k.sec)]
+
+            if sec_is_zero(x.kind) then continue
+
+            val at = usize(k.phys - base)
+
+            for j in 0..<x.bytes.len()
+                image[at + j] = x.bytes[j]
+
+    // The relocations, applied in the image.
+    val mask = space - 1
+
+    for u in 0..<units.len()
+        val o = units[u].obj
+
+        for s in 0..<o.sections.len()
+            val x = o.sections[s]
+
+            for rel in x.relocs
+                val y = o.symbols[usize(rel.sym)]
+                val addr = y.def match
+                    DfAbs(v) -> v
+                    DfSection(sec, off, _) -> (run_of[u][usize(sec)] + off) & mask
+                    _ ->
+                        defs.get(y.name) match
+                            Some(d) ->
+                                rs_addr(units, run_of, d, mask)
+                            None -> values.get(y.name).unwrap_or(0)
+                val p = (run_of[u][s] + rel.at) & mask
+                val at = usize(phys_of[u][s] + rel.at - base)
+
+                apply_how(t.hows[usize(rel.rel.kind)], t.page_log2, t.ptr_log2, RelocAt(addr, rel.addend, p, 0), image, at) match
+                    Ok(_) -> ()
+                    Err(why) -> errors.push(s"${units[u].name}: ${small_section_name(x)}+${hex_at(rel.at, digits)}: '${y.name}': ${why}")
+
+    // The symbol file's lines from the objects.
+    for u in 0..<units.len()
+        val o = units[u].obj
+
+        for i in 0..<o.symbols.len()
+            val y = o.symbols[i]
+
+            y.def match
+                DfSection(sec, off, _) ->
+                    if r.skip_prefix != "" && y.name.starts_with(r.skip_prefix) then continue
+
+                    if r.skip_section_symbols && i < o.sections.len() && y.bind == BdLocal && off == 0 && y.name == small_section_name(o.sections[usize(sec)]) then continue
+
+                    lines.push(SymLine((run_of[u][usize(sec)] + off) & mask, y.name))
+                _ -> ()
+
+    sort_by(lines.view_mut(), (a, b) -> a.addr < b.addr || a.addr == b.addr && a.name < b.name)
+
+    // The entry must be the image's first byte, where the program starts.
+    var entry: Option[SymLine] = None
+
+    if opts.entry != ""
+        val d = defs.get(opts.entry).unwrap()
+
+        units[usize(d.unit)].obj.symbols[usize(d.sym)].def match
+            DfSection(sec, off, _) ->
+                val stored = phys_of[usize(d.unit)][usize(sec)] + off
+
+                entry = Some(SymLine(run_of[usize(d.unit)][usize(sec)] + off, opts.entry))
+
+                if stored != base then errors.push(s"entry symbol '${opts.entry}' is stored at ${hex_at(stored, digits)}, but the program starts at the image's first byte, ${hex_at(base, digits)}")
+            _ -> ()
+
+    if errors.len() > 0 then return Err(errors)
+
+    var uses: Buf[RegionUse] = buf()
+
+    for g in 0..<m.regions.len()
+        val rg = m.regions[g]
+
+        uses.push(RegionUse(rg.name, rg.start, rg.size, cursor[g] - rg.start))
+
+    Ok(FlatImage(image, base, digits, entry, units, pulls, groups, uses, lines))
+end place_flat
+
+// The address of global definition `d`.
+private rs_addr(units: Buf[Unit], run_of: Buf[Buf[u64]], d: GDef, mask: u64) -> u64 = units[usize(d.unit)].obj.symbols[usize(d.sym)].def match
+    DfAbs(v) -> v
+    DfSection(sec, off, _) -> (run_of[usize(d.unit)][usize(sec)] + off) & mask
+    _ -> 0
+
+private one_flat(e: string) -> Buf[string]
+    var b: Buf[string] = buf()
+
+    b.push(e)
+    b
+
+// The symbol file: `ADDRESS name` per line, by address and then name, as wide as an address.
+flat_sym_text(l: FlatImage) -> string
+    var s = str_builder()
+
+    for y in l.symbols
+        s.push(if l.digits == 4 then f"${y.addr}%04X ${y.name}\n" else f"${y.addr}%08X ${y.name}\n")
+
+    s.finish()
+end flat_sym_text
+
+// The map file (D1137): the image's base and size, the entry, each region's use, each output section with
+// its input sections, and each member pulled and why, every address and size `0x` and as wide as an
+// address. It is `k48ld`'s map, at Bitty8's width for Bitty8.
+flat_map_text(l: FlatImage) -> string
+    val d = l.digits
+    var s = str_builder()
+
+    s.push(s"image ${hex_at(l.base, d)} size ${hex_at(u64(l.image.len()), d)}\n")
+
+    l.entry match
+        Some(e) -> s.push(s"entry ${hex_at(e.addr, d)} ${e.name}\n")
+        None -> ()
+
+    for g in l.regions
+        s.push(s"region ${g.name} ${hex_at(g.start, d)} size ${hex_at(g.size, d)} used ${hex_at(g.used, d)}\n")
+
+    for g in l.groups
+        s.push(s"section ${g.name} ${hex_at(g.run, d)} size ${hex_at(g.size, d)}")
+        s.push(if g.region == "" then " at" else s" in ${g.region}")
+
+        if g.load_region != g.region then s.push(s" load ${g.load_region} ${hex_at(g.load, d)}")
+
+        if g.stored > 0 then s.push(s" stored ${hex_at(g.phys, d)}")
+
+        if g.stored > 0 && g.stored != g.size then s.push(s" size ${hex_at(g.stored, d)}")
+
+        s.push("\n")
+
+        for k in g.members
+            val u = l.units[usize(k.unit)]
+
+            s.push(s"  ${hex_at(k.run, d)} size ${hex_at(k.size, d)} ${u.name}(${small_section_name(u.obj.sections[usize(k.sec)])})\n")
+
+    for p in l.pulls
+        s.push(s"pulled ${p.member} for ${p.symbol}, used by ${p.by}\n")
+
+    s.finish()
+end flat_map_text

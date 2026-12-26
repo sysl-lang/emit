@@ -1,0 +1,537 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{replace_all, split}
+import org.emitcode.ir.*
+
+// Memory in the session (`docs/optimizer.md § Memory and effects`, `§ (g) Alias analysis`; D460–D466):
+// partitions, versions where paths meet, the alias rules a load's walk takes, loads written before
+// their loop, and the checks that make a wrong "does not alias" visible.
+
+// `@main` of `text` after a session, audited and sampled, its lines joined by `; `.
+private mem(text: string) -> string
+    val parts = split(rewritten(text), "func @main")
+
+    replace_all(replace_all(parts[parts.len - 1], "\n", "; "), "  ", "")
+
+private val HEAD = "emit 1\n\ndecl @ext(i8) -> i8\n\n"
+
+// A function over two pointers, a byte and an `i32`, with two slots, `$a` and `$b`, of 16 bytes.
+private fn(body: string) -> string = HEAD + "func @main(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {\nslot $a : 16 align 8\nslot $b : 16 align 8\n%sa = addr $a\n%sb = addr $b\n" + body + "}\n"
+
+// The session of `text`'s last function.
+private sess(text: string) -> &Session = session_of(parsed(text))
+
+// The partition of the address called `name`.
+private part(s: &Session, m: &Module, name: string) -> u32 = part_of_value(s.mem, m, subject(m), named(m, name))
+
+private val SUM = "%z = add.wrap %x, %y\nret %z\n"
+
+// -- partitions ---------------------------------------------------------------------------------------
+
+@test
+memory_each_slot_that_never_escapes_is_a_partition_of_its_own()
+    val m = parsed(fn("%x = load i8, %sa, align 1\n%y = load i8, %sb, align 1\n%u = load i8, %p, align 1\n" + SUM))
+    val s = session_of(m)
+
+    assert_eq(s.mem.parts, 3)
+    assert_eq(part(s, m, "sa"), 1)
+    assert_eq(part(s, m, "sb"), 2)
+    assert_eq(part(s, m, "p"), 0)
+
+@test
+memory_an_address_derived_by_ptr_add_is_in_its_base_partition()
+    val m = parsed(fn("%t = ptr.add %sb, i64 4\n%t2 = ptr.add.inbounds %t, i64 1\n%x = load i8, %t2, align 1\n%y = load i8, %sa, align 1\n" + SUM))
+    val s = session_of(m)
+
+    // `$b` is named first, so it is partition 1.
+    assert_eq(part(s, m, "t2"), 1)
+    assert_eq(part(s, m, "sa"), 2)
+
+@test
+memory_every_way_an_address_escapes()
+    val cases = ["store %sa, %p, align 8\n", "%r = call @ext(%a)\n%e = ptr.addr %sa\n%w = call @take(%sa)\n", "%e = ptr.expose %sa\n", "%w = ptr.with_addr %sa, i64 0\n",
+        "%c = cmp.eq %a, i8 0\n%w = select %c, %sa, %p\n", "%t = ptr.add %sa, i64 1\nstore %t, %p, align 8\n"]
+
+    for c in cases
+        val m = parsed(HEAD + "decl @take(ptr) -> i8\n\nfunc @main(%p: ptr, %a: i8) -> i8 {\nslot $a : 16 align 8\n%sa = addr $a\n" + c + "%x = load i8, %sa, align 1\nret %x\n}\n")
+        val s = session_of(m)
+
+        assert_eq(s.mem.escaped[0], true)
+        assert_eq(part(s, m, "sa"), 0)
+
+@test
+memory_an_address_carried_to_a_block_or_returned_escapes()
+    val m = parsed("emit 1\n\nfunc @main(%a: i8) -> ptr {\nslot $a : 16 align 8\n%sa = addr $a\nbr ^n(%sa)\n^n(%r: ptr):\nret %r\n}\n")
+
+    assert_eq(session_of(m).mem.escaped[0], true)
+
+    val r = parsed("emit 1\n\nfunc @main(%a: i8) -> ptr {\nslot $a : 16 align 8\n%sa = addr $a\nret %sa\n}\n")
+
+    assert_eq(session_of(r).mem.escaped[0], true)
+
+@test
+memory_the_uses_that_keep_an_address_in()
+    val m = parsed(fn("%t = ptr.add %sa, i64 1\n%x = load i8, %t, align 1\nstore %a, %sa, align 1\ncopy %sa, %sb, i64 4, align 1\nfill %sa, i8 0, i64 2, align 1\n%e = ptr.addr %sa\n%c = cmp.eq %sa, %sb\n%y = load i8, %sa, align 1\n" + SUM))
+    val s = session_of(m)
+
+    assert_eq(s.mem.escaped[0], false)
+    assert_eq(s.mem.escaped[1], false)
+    assert_eq(s.mem.parts, 3)
+
+@test
+memory_a_global_is_a_partition_only_when_internal_and_never_escaping()
+    val text = "emit 1\n\nglobal @i : i32 = i32 0, align 4\nglobal @e : i32 = i32 0, align 4, export\nglobal @h : i32 = i32 0, align 4\nglobal @t : ptr = @h, align 8\nglobal @k : i32 = i32 0, align 4\nglobal @x : i32, align 4, extern\n\nfunc @other() -> ptr {\nret @k\n}\n\nfunc @main() -> i32 {\n%a = load i32, @i, align 4\n%b = load i32, @e, align 4\n%c = load i32, @h, align 4\n%d = load i32, @k, align 4\n%f = load i32, @x, align 4\n%s = add.wrap %a, %b\nret %s\n}\n"
+    val m = parsed(text)
+    val g = escaped_globals(m)
+
+    assert_eq(g[0], false)
+    // Exported, held by another global's initialiser, escaping in another function, defined elsewhere.
+    assert_eq(g[1], true)
+    assert_eq(g[2], true)
+    assert_eq(g[3], false)
+    assert_eq(g[4], true)
+    assert_eq(g[5], true)
+    assert_eq(session_of(m).mem.parts, 2)
+    assert_eq(session_of(m).mem.globals, 2)
+
+@test
+memory_past_the_cap_partitions_merge_into_everything_else()
+    val text = fn("%x = load i8, %sa, align 1\n%y = load i8, %sb, align 1\n" + SUM)
+    val two = session_with(parsed(text), Budget(4, 3, 4, 2))
+
+    assert_eq(two.mem.parts, 2)
+    assert_eq(two.mem.part_of[0], 1)
+    assert_eq(two.mem.part_of[1], 0)
+    // Merged, `$b` has still not escaped.
+    assert_eq(two.mem.escaped[1], false)
+    assert_eq(session_with(parsed(text), Budget(4, 3, 4, 1)).mem.parts, 1)
+    assert_eq(session_with(parsed(text), Budget(4, 3, 4, 0)).mem.parts, 1)
+    assert_eq(session_with(parsed(text), Budget(4, 3, 4, 3)).mem.parts, 3)
+    assert_eq(budget_of(O1).partitions, 16)
+    assert_eq(budget_of(O2).partitions, 32)
+
+// -- what each operation writes -----------------------------------------------------------------------
+
+@test
+memory_a_call_writes_everything_else_and_the_globals_but_no_slot()
+    // The load of `$a` after the call is the one before it; the load of `%p` is not.
+    assert_eq(mem(fn("%x = load i8, %sa, align 1\n%r = call @ext(%a)\n%y = load i8, %sa, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %sa = addr $a; %x = load i8, %sa, align 1; %r = call @ext(%a); %z = add.wrap %x, %x; ret %z; }; ")
+    assert_eq(mem(HEAD + "global @g : i8 = i8 0, align 1\n\nfunc @main(%a: i8) -> i8 {\n%x = load i8, @g, align 1\n%r = call @ext(%a)\n%y = load i8, @g, align 1\n" + SUM + "}\n"), "(%a: i8) -> i8 {; %x = load i8, @g, align 1; %r = call @ext(%a); %y = load i8, @g, align 1; %z = add.wrap %x, %y; ret %z; }; ")
+
+// The end of a slot's life (D2554) writes that slot and nothing else.
+@test
+memory_the_end_of_a_slot_writes_it_alone()
+    assert_eq(mem(fn("%x = load i8, %sa, align 1\nslot.end $b\n%y = load i8, %sa, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %sa = addr $a; %x = load i8, %sa, align 1; slot.end $b; %z = add.wrap %x, %x; ret %z; }; ")
+    assert_eq(mem(fn("%x = load i8, %sa, align 1\nslot.end $a\n%y = load i8, %sa, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %sa = addr $a; %x = load i8, %sa, align 1; slot.end $a; %y = load i8, %sa, align 1; %z = add.wrap %x, %y; ret %z; }; ")
+
+@test
+memory_a_store_writes_its_own_partition_only()
+    assert_eq(mem(fn("%x = load i8, %sa, align 1\nstore %a, %p, align 1\nstore %a, %sb, align 1\n%y = load i8, %sa, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %sa = addr $a; %x = load i8, %sa, align 1; store %a, %p, align 1; %sb = addr $b; store %a, %sb, align 1; %z = add.wrap %x, %x; ret %z; }; ")
+    assert_eq(mem(fn("%x = load i8, %p, align 1\nstore %a, %sa, align 1\nfill %sb, i8 0, %n, align 1\ncopy %sb, %sa, %n, align 1\n%y = load i8, %p, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %x = load i8, %p, align 1; %sa = addr $a; store %a, %sa, align 1; %sb = addr $b; fill %sb, i8 0, %n, align 1; copy %sb, %sa, %n, align 1; %z = add.wrap %x, %x; ret %z; }; ")
+
+@test
+memory_a_volatile_store_or_an_exposure_writes_everything_else_and_the_globals()
+    assert_eq(mem(fn("%x = load i8, %sa, align 1\nstore.volatile %a, %p, align 1\n%e = ptr.expose %q\n%y = load i8, %sa, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %sa = addr $a; %x = load i8, %sa, align 1; store.volatile %a, %p, align 1; %e = ptr.expose %q; %z = add.wrap %x, %x; ret %z; }; ")
+    assert_eq(mem(fn("%x = load i8, %p, align 1\nstore.volatile %a, %sa, align 1\n%y = load i8, %p, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %x = load i8, %p, align 1; %sa = addr $a; store.volatile %a, %sa, align 1; %y = load i8, %p, align 1; %z = add.wrap %x, %y; ret %z; }; ")
+
+// -- versions where paths meet ------------------------------------------------------------------------
+
+@test
+memory_paths_that_write_another_partition_leave_a_load_redundant()
+    assert_eq(mem(fn("%x = load i8, %p, align 1\n%c = cmp.eq %x, %a\nbr.if %c, ^l, ^j\n^l:\nstore %a, %sa, align 1\nbr ^j\n^j:\n%y = load i8, %p, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %x = load i8, %p, align 1; %c = cmp.eq %a, %x; br.if %c, ^l, ^j; ^l:; %sa = addr $a; store %a, %sa, align 1; br ^j; ^j:; %z = add.wrap %x, %x; ret %z; }; ")
+    // One path writes the partition: the load stays.
+    assert_eq(mem(fn("%x = load i8, %sa, align 1\n%c = cmp.eq %x, %a\nbr.if %c, ^l, ^j\n^l:\nstore %a, %sa, align 1\nbr ^j\n^j:\n%y = load i8, %sa, align 1\n" + SUM)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %sa = addr $a; %x = load i8, %sa, align 1; %c = cmp.eq %a, %x; br.if %c, ^l, ^j; ^l:; store %a, %sa, align 1; br ^j; ^j:; %y = load i8, %sa, align 1; %z = add.wrap %x, %y; ret %z; }; ")
+
+@test
+memory_a_loop_that_writes_another_partition_reads_the_version_from_before_it()
+    assert_eq(mem(fn("%x = load i8, %p, align 1\n%r = loop 'l (%i = i8 0) -> i8 {\n%y = load i8, %p, align 1\n%c = cmp.uge %i, %y\nif %c {\nbreak 'l %i\n}\nstore %i, %sa, align 1\n%j = add.wrap %i, i8 1\ncontinue 'l %j\n}\n%z = add.wrap %x, %r\nret %z\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %x = load i8, %p, align 1; %sa = addr $a; %r = loop 'l (%i = i8 0) -> i8 {; %c = cmp.uge %i, %x; if %c {; break 'l %i; }; store %i, %sa, align 1; %j = add.wrap %i, i8 1; continue 'l %j; }; %z = add.wrap %x, %r; ret %z; }; ")
+
+// -- the alias rules ----------------------------------------------------------------------------------
+
+@test
+memory_rule_3_offsets_into_one_global()
+    // The samples put the two accesses as far apart as the offsets say.
+    assert_eq(mem(HEAD + "global @g : i64 = i64 0, align 8, export\n\nfunc @main(%a: i32) -> i32 {\n%h = ptr.add @g, i64 4\nstore %a, @g, align 4\nstore i32 1, %h, align 4\n%x = load i32, @g, align 4\nret %x\n}\n"), "(%a: i32) -> i32 {; store %a, @g, align 4; %h = ptr.add @g, i64 4; store i32 1, %h, align 4; ret %a; }; ")
+    // The same, the second address a constant.
+    assert_eq(mem(HEAD + "global @g : i64 = i64 0, align 8, export\n\nfunc @main(%a: i32) -> i32 {\nstore %a, @g, align 4\nstore i32 1, ptr.add(@g, i64 4), align 4\n%x = load i32, @g, align 4\nret %x\n}\n"), "(%a: i32) -> i32 {; store %a, @g, align 4; store i32 1, ptr.add(@g, i64 4), align 4; ret %a; }; ")
+    // An address is read through at most eight `ptr.add`s.
+    var chain = ""
+    var last = "%p"
+
+    for k in 0..<9
+        chain = chain + s"%c${k} = ptr.add ${last}, i64 1\n"
+        last = s"%c${k}"
+
+    assert_eq(sess(fn(replace_all(chain, "%c8 = ptr.add %c7, i64 1\n", "") + "store %a, %p, align 1\nstore i8 1, %c7, align 1\n%x = load i8, %p, align 1\nret %x\n")).merged, 1)
+    assert_eq(sess(fn(chain + "store %a, %p, align 1\nstore i8 1, %c8, align 1\n%x = load i8, %p, align 1\nret %x\n")).merged, 0)
+
+@test
+memory_rule_1_different_allocations()
+    val g = HEAD + "global @g : i32 = i32 0, align 4, export\nglobal @h : i32 = i32 0, align 4, export\n\n"
+
+    assert_eq(mem(g + "func @main(%a: i32) -> i32 {\nstore %a, @g, align 4\nstore i32 1, @h, align 4\n%x = load i32, @g, align 4\nret %x\n}\n"), "(%a: i32) -> i32 {; store %a, @g, align 4; store i32 1, @h, align 4; ret %a; }; ")
+    // An escaped slot and a global; through `ptr.with_addr`, which keeps the provenance.
+    assert_eq(mem(g + "func @main(%a: i32, %p: ptr) -> i32 {\nslot $s : 8 align 4\n%s = addr $s\nstore %s, %p, align 8\nstore %a, %s, align 4\n%w = ptr.with_addr @h, i64 64\nstore i32 1, %w, align 4\n%x = load i32, %s, align 4\nret %x\n}\n"), "(%a: i32, %p: ptr) -> i32 {; slot $s : 8 align 4; ; %s = addr $s; store %s, %p, align 8; store %a, %s, align 4; %w = ptr.with_addr @h, i64 64; store i32 1, %w, align 4; ret %a; }; ")
+
+@test
+memory_rule_2_a_pointer_from_outside_cannot_reach_what_never_escaped()
+    // One partition only, so the slot shares "everything else" with `%p`.
+    val text = fn("store %a, %sa, align 1\nstore i8 9, %p, align 1\n%x = load i8, %sa, align 1\nret %x\n")
+    val m = parsed(text)
+    val s = session_with(m, Budget(4, 3, 4, 1))
+
+    assert_eq(s.merged, 1)
+    assert_eq(s.mem.judged.len(), 1)
+    assert_eq(s.mem.judged[0].rule, R_UNREACHABLE)
+    // Escaped, it may be what `%p` points to.
+    assert_eq(session_with(parsed(fn("store %sa, %q, align 8\nstore %a, %sa, align 1\nstore i8 9, %p, align 1\n%x = load i8, %sa, align 1\nret %x\n")), Budget(4, 3, 4, 1)).merged, 0)
+
+@test
+memory_rule_3_constant_offsets_from_one_base()
+    assert_eq(mem(fn("%t = ptr.add %p, i64 4\nstore %a, %p, align 1\nstore i8 1, %t, align 1\n%x = load i8, %p, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; store %a, %p, align 1; %t = ptr.add %p, i64 4; store i8 1, %t, align 1; ret %a; }; ")
+    // Overlapping bytes: a store of 4 at `p - 3` reaches the byte at `p`.
+    assert_eq(mem(fn("%t = ptr.add %p, i64 -3\nstore %a, %p, align 1\nstore i32 1, %t, align 1\n%x = load i8, %p, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; store %a, %p, align 1; %t = ptr.add %p, i64 -3; store i32 1, %t, align 1; %x = load i8, %p, align 1; ret %x; }; ")
+    // Just clear: a store of 4 at `p - 4`, and a store of 1 at `p + 1`.
+    assert_eq(mem(fn("%t = ptr.add %p, i64 -4\n%u = ptr.add %p, i64 1\nstore %a, %p, align 1\nstore i32 1, %t, align 1\nstore i8 2, %u, align 1\n%x = load i8, %p, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; store %a, %p, align 1; %t = ptr.add %p, i64 -4; store i32 1, %t, align 1; %u = ptr.add %p, i64 1; store i8 2, %u, align 1; ret %a; }; ")
+
+@test
+memory_rule_3_an_index_and_the_next_one()
+    // `i + 1` that cannot wrap: the extension distributes.
+    val idx = "%e = ext.s i64, %n\n%m = add.poison.s %n, i32 1\n%f = ext.s i64, %m\n%o = shl.mod %e, i64 2\n%o2 = shl.mod %f, i64 2\n%t = ptr.add %p, %o\n%u = ptr.add %p, %o2\nstore i32 7, %t, align 4\nstore i32 8, %u, align 4\n%w = load i32, %t, align 4\n%x = trunc.wrap i8, %w\nret %x\n"
+
+    assert_eq(mem(fn(idx)), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %e = ext.s i64, %n; %o = shl.mod %e, i64 2; %t = ptr.add %p, %o; store i32 7, %t, align 4; %m = add.poison.s %n, i32 1; %f = ext.s i64, %m; %o2 = shl.mod %f, i64 2; %u = ptr.add %p, %o2; store i32 8, %u, align 4; ret i8 7; }; ")
+    // `i + 1` that may wrap: `ext.s` of it may be anywhere.
+    assert_eq(mem(fn(replace_all(idx, "add.poison.s", "add.wrap"))), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %e = ext.s i64, %n; %o = shl.mod %e, i64 2; %t = ptr.add %p, %o; store i32 7, %t, align 4; %m = add.wrap %n, i32 1; %f = ext.s i64, %m; %o2 = shl.mod %f, i64 2; %u = ptr.add %p, %o2; store i32 8, %u, align 4; %w = load i32, %t, align 4; %x = trunc.wrap i8, %w; ret %x; }; ")
+    // At the pointer's width wrapping changes nothing.
+    assert_eq(mem(fn("%e = ext.s i64, %n\n%f = add.wrap %e, i64 1\n%t = ptr.add %p, %e\n%u = ptr.add %p, %f\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %e = ext.s i64, %n; %t = ptr.add %p, %e; store %a, %t, align 1; %f = add.wrap %e, i64 1; %u = ptr.add %p, %f; store i8 8, %u, align 1; ret %a; }; ")
+
+@test
+memory_rule_3_offsets_by_their_ranges()
+    // An offset below 256 and one at 256 never meet; one at 255 may.
+    val r = "%k = ext.u i64, %a\n%t = ptr.add %p, %k\n%u = ptr.add %p, i64 OFF\nstore i8 1, %t, align 1\nstore i8 2, %u, align 1\n%x = load i8, %t, align 1\nret %x\n"
+
+    assert_eq(mem(fn(replace_all(r, "OFF", "256"))), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %k = ext.u i64, %a; %t = ptr.add %p, %k; store i8 1, %t, align 1; %u = ptr.add %p, i64 256; store i8 2, %u, align 1; ret i8 1; }; ")
+    assert_eq(mem(fn(replace_all(r, "OFF", "255"))), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %k = ext.u i64, %a; %t = ptr.add %p, %k; store i8 1, %t, align 1; %u = ptr.add %p, i64 255; store i8 2, %u, align 1; %x = load i8, %t, align 1; ret %x; }; ")
+
+@test
+memory_the_walk_steps_past_at_most_sixteen_writes()
+    var many = "store %a, %p, align 1\n"
+
+    for k in 1..<17
+        many = many + s"%t${k} = ptr.add %p, i64 ${k}\nstore i8 0, %t${k}, align 1\n"
+
+    val s16 = sess(fn(many + "%x = load i8, %p, align 1\nret %x\n"))
+
+    assert_eq(s16.merged, 1)
+    assert_eq(s16.mem.judged.len(), 16)
+
+    val s17 = sess(fn(many + "%t17 = ptr.add %p, i64 17\nstore i8 0, %t17, align 1\n%x = load i8, %p, align 1\nret %x\n"))
+
+    assert_eq(s17.merged, 0)
+
+@test
+memory_a_fill_or_copy_of_a_known_length_is_stepped_past()
+    assert_eq(mem(fn("%t = ptr.add %p, i64 1\nstore %a, %p, align 1\nfill %t, i8 0, i64 8, align 1\ncopy %t, %q, i64 8, align 1\n%x = load i8, %p, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; store %a, %p, align 1; %t = ptr.add %p, i64 1; fill %t, i8 0, i64 8, align 1; copy %t, %q, i64 8, align 1; ret %a; }; ")
+    // A length that is no constant, or that reaches the byte, stops the walk.
+    assert_eq(mem(fn("%t = ptr.add %p, i64 1\nstore %a, %p, align 1\n%k = ext.u i64, %a\nfill %t, i8 0, %k, align 1\n%x = load i8, %p, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; store %a, %p, align 1; %t = ptr.add %p, i64 1; %k = ext.u i64, %a; fill %t, i8 0, %k, align 1; %x = load i8, %p, align 1; ret %x; }; ")
+    assert_eq(mem(fn("%t = ptr.add %p, i64 -1\nstore %a, %p, align 1\nfill %t, i8 0, i64 2, align 1\n%x = load i8, %p, align 1\nret %x\n")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; store %a, %p, align 1; %t = ptr.add %p, i64 -1; fill %t, i8 0, i64 2, align 1; %x = load i8, %p, align 1; ret %x; }; ")
+
+// -- loads written before their loop ------------------------------------------------------------------
+
+// A loop summing what `%p` points to `%n` times, after rotation.
+private val SUMLOOP = "%r = loop 'l (%i = i32 0, %s = i32 0) -> i32 {\n%c = cmp.sge %i, %n\nif %c {\nbreak 'l %s\n}\nLOAD%s2 = add.wrap %s, %v\n%j = add.wrap %i, i32 1\ncontinue 'l %j, %s2\n}\n%t = trunc.wrap i8, %r\nret %t\n"
+
+private lp(load: string) -> string = mem_looped(fn(replace_all(SUMLOOP, "LOAD", load)))
+
+private mem_looped(text: string) -> string
+    val parts = split(looped(text), "func @main")
+
+    replace_all(replace_all(parts[parts.len - 1], "\n", "; "), "  ", "")
+
+// `fn` of `body` with its loops rotated, as text.
+private looped_module(body: string) -> string
+    val m = parsed(fn(body))
+
+    rotate(m)
+    print_module(m)
+
+@test
+memory_a_load_the_loop_does_not_change_is_written_before_it()
+    assert_eq(lp("%v = load i32, %p, align 4\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %v = load i32, %p, align 4; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+    // A store to another partition in the loop changes nothing.
+    assert_eq(lp("%v = load i32, %p, align 4\nstore %i, %sa, align 4\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %sa = addr $a; %v = load i32, %p, align 4; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; store %i, %sa, align 4; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+
+@test
+memory_a_load_after_an_operation_that_may_trap_stays()
+    assert_eq(lp("%d = div.s.trap i32 7, %i\n%v = load i32, %p, align 4\n%v9 = add.wrap %v, %d\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %d = div.s.trap i32 7, %i; %v = load i32, %p, align 4; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+
+@test
+memory_a_load_the_loop_may_change_stays()
+    assert_eq(lp("%v = load i32, %p, align 4\nstore %i, %q, align 4\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %v = load i32, %p, align 4; store %i, %q, align 4; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+    assert_eq(lp("%v = load i32, %p, align 4\n%r9 = call @ext(%a)\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %v = load i32, %p, align 4; %r9 = call @ext(%a); %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+
+@test
+memory_a_load_of_an_address_computed_in_the_loop_stays()
+    assert_eq(lp("%e = ext.s i64, %i\n%pa = ptr.add %p, %e\n%v = load i32, %pa, align 4\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %1 = sub.wrap %n, i32 1; %2 = ext.u i64, %1; %3 = ptr.add %p, %2; %4 = loop 'l (%s = i32 0, %5 = %p) -> i32 {; %v = load i32, %5, align 4; %s2 = add.wrap %s, %v; %6 = cmp.eq %5, %3; if %6 {; break 'l %s2; }; %7 = ptr.add %5, i64 1; continue 'l %s2, %7; }; yield %4; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+
+@test
+memory_a_load_in_a_branch_moves_only_when_its_bytes_are_known_to_be_there()
+    val br = "%c2 = cmp.eq %i, i32 3\n%v = if %c2 -> i32 {\n%w = load i32, ADDR, align 4\nyield %w\n} else {\nyield i32 0\n}\n"
+
+    assert_eq(lp(replace_all(br, "ADDR", "%p")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %c2 = cmp.eq %i, i32 3; %v = if %c2 -> i32 {; %w = load i32, %p, align 4; yield %w; } else {; yield i32 0; }; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+    assert_eq(lp(replace_all(br, "ADDR", "%sa")), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %sa = addr $a; %w = load i32, %sa, align 4; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %c2 = cmp.eq %i, i32 3; %v = if %c2 -> i32 {; yield %w; } else {; yield i32 0; }; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+    // Past the end of the slot it is not known to be there.
+    assert_eq(lp("%c2 = cmp.eq %i, i32 3\n%o = ptr.add %sa, i64 13\n%v = if %c2 -> i32 {\n%w = load i32, %o, align 4\nyield %w\n} else {\nyield i32 0\n}\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %sa = addr $a; %o = ptr.add %sa, i64 13; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %c2 = cmp.eq %i, i32 3; %v = if %c2 -> i32 {; %w = load i32, %o, align 4; yield %w; } else {; yield i32 0; }; %s2 = add.wrap %s, %v; %j = add.wrap %i, i32 1; %2 = cmp.sge %j, %n; if %2 {; break 'l %s2; }; continue 'l %j, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+    // The last four bytes of the slot, and before its start.
+    assert_eq(sess(looped_module(replace_all(SUMLOOP, "LOAD", "%c2 = cmp.eq %i, i32 3\n%o = ptr.add %sa, i64 12\n%v = if %c2 -> i32 {\n%w = load i32, %o, align 4\nyield %w\n} else {\nyield i32 0\n}\n"))).mem.hoists.len(), 1)
+    assert_eq(sess(looped_module(replace_all(SUMLOOP, "LOAD", "%c2 = cmp.eq %i, i32 3\n%o = ptr.add %sa, i64 -1\n%v = if %c2 -> i32 {\n%w = load i32, %o, align 4\nyield %w\n} else {\nyield i32 0\n}\n"))).mem.hoists.len(), 0)
+
+// The bytes are there whatever index the masked offset is, but where the index may be poison the address
+// may be, and the program may never reach the load; a frozen index's address is not. An `inbounds` step
+// makes no poison where it stays in the slot, and may where it leaves it on the way to a place inside.
+@test
+memory_a_load_in_a_branch_stays_where_its_address_may_be_poison()
+    val hoists = (addr: string) -> int.wrap(sess(looped_module(replace_all(SUMLOOP, "LOAD", addr +
+        "%c2 = cmp.eq %i, i32 3\n%v = if %c2 -> i32 {\n%w = load i32, %o, align 4\nyield %w\n} else {\nyield i32 0\n}\n"))).mem.hoists.len())
+
+    assert_eq(hoists("%o = ptr.add.inbounds %sa, i64 12\n"), 1)
+    assert_eq(hoists("%o1 = ptr.add.inbounds %sa, i64 20\n%o = ptr.add %o1, i64 -16\n"), 0)
+
+    for op in ["ptr.add", "ptr.add.inbounds"]
+        assert_eq(never_reached("%f = freeze %a", op), 1)
+        assert_eq(never_reached("%f = add.wrap %a, i32 1", op), 0)
+
+// How many loads are hoisted of the program the fuzzer found, whose load is never reached: `index` makes
+// `%f` of the argument `%a`, and `op` adds four times `%f & 3` to a slot of 16 bytes.
+private never_reached(index: string, op: string) -> int
+    val text = s"emit 1\n\nfunc @main(%a: i32) -> i32 {\nslot $$s : 16 align 8\n${index}\n%p = addr $$s\nstore i64 0, %p, align 8\n" + "%r = loop 'l (%i = i32 0) -> i32 {\n%c = cmp.uge %i, i32 1\nif %c {\nbreak 'l i32 7\n}\n" +
+        s"if %c {\n%e = ext.u i64, %f\n%m = and %e, i64 3\n%k = shl.mod %m, i64 2\n%o = ${op} %p, %k\n%w = load i32, %o, align 4\nyield\n}\n" + "%j = add.wrap %i, i32 1\ncontinue 'l %j\n}\nret %r\n}\n"
+    val m = parsed(text)
+
+    rotate(m)
+    int.wrap(session_of(m).mem.hoists.len())
+
+@test
+memory_a_load_that_exposes_is_written_even_when_nothing_reads_it()
+    assert_eq(lp("%u = load i32, %p, align 4\n%v = add.wrap %i, i32 1\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %u = load i32, %p, align 4; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %v = add.wrap %i, i32 1; %s2 = add.wrap %s, %v; %2 = cmp.sge %v, %n; if %2 {; break 'l %s2; }; continue 'l %v, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+    // A load of a pointer exposes nothing, and nothing reading it, it is gone.
+    assert_eq(lp("%u = load ptr, %p, align 8\n%v = add.wrap %i, i32 1\n"), "(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {; slot $a : 16 align 8; slot $b : 16 align 8; ; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %1 = loop 'l (%i = i32 0, %s = i32 0) -> i32 {; %v = add.wrap %i, i32 1; %s2 = add.wrap %s, %v; %2 = cmp.sge %v, %n; if %2 {; break 'l %s2; }; continue 'l %v, %s2; }; yield %1; }; %t = trunc.wrap i8, %r; ret %t; }; ")
+
+@test
+memory_a_load_known_to_be_there_leaves_every_loop_that_does_not_change_it()
+    val text = HEAD + "global @g : i32 = i32 5, align 4\n\nfunc @main(%n: i32) -> i32 {\n%r = loop 'o (%i = i32 0, %s = i32 0) -> i32 {\n%c = cmp.sge %i, %n\nif %c {\nbreak 'o %s\n}\n%t = loop 'l (%k = i32 0, %u = %s) -> i32 {\n%d = cmp.sge %k, %n\nif %d {\nbreak 'l %u\n}\n%v = load i32, @g, align 4\n%u2 = add.wrap %u, %v\n%k2 = add.wrap %k, i32 1\ncontinue 'l %k2, %u2\n}\n%j = add.wrap %i, i32 1\ncontinue 'o %j, %t\n}\nret %r\n}\n"
+
+    // The inner loop's guard is the outer one's, which is 0 in the outer `else` (D697), so the guard
+    // is settled and its live arm written in its place (D750).
+    assert_eq(mem_looped(text), "(%n: i32) -> i32 {; %0 = cmp.sge i32 0, %n; %r = if %0 -> i32 {; yield i32 0; } else {; %v = load i32, @g, align 4; %1 = loop 'o (%i = i32 0, %s = i32 0) -> i32 {; %2 = loop 'l (%k = i32 0, %u = %s) -> i32 {; %u2 = add.wrap %u, %v; %k2 = add.wrap %k, i32 1; %3 = cmp.sge %k2, %n; if %3 {; break 'l %u2; }; continue 'l %k2, %u2; }; %j = add.wrap %i, i32 1; %4 = cmp.sge %j, %n; if %4 {; break 'o %2; }; continue 'o %j, %2; }; yield %1; }; ret %r; }; ")
+
+@test
+memory_only_a_global_defined_here_for_good_is_known_to_be_there()
+    val br = "%c2 = cmp.eq %i, i32 3\n%v = if %c2 -> i32 {\n%w = load i32, @g, align 4\nyield %w\n} else {\nyield i32 0\n}\n"
+    val defs = ["global @g : i32 = i32 5, align 4", "global @g : i32 = i32 5, align 4, export", "global @g : i32, align 4, extern", "global @g : i32 = i32 5, align 4, weak",
+        "layout %two = struct { i32 @0, i32 @4 } size 8 align 4\nglobal @g : %two = {}, align 4"]
+    var got = ""
+
+    for d in defs
+        val m = parsed(HEAD + d + "\n\nfunc @main(%p: ptr, %q: ptr, %a: i8, %n: i32) -> i8 {\n" + replace_all(SUMLOOP, "LOAD", br) + "}\n")
+
+        rotate(m)
+        got = got + s"${session_of(m).mem.hoists.len()}"
+
+    assert_eq(got, "11001")
+
+// In range is not enough: an address that may be poison is poison whatever its range, and a load through
+// it where the program does not reach it is undefined behaviour (D2308). A frozen offset is a number,
+// and so is a step in bounds from the start by one; a step in bounds from the middle may be from poison.
+@test
+memory_a_load_in_a_branch_through_an_address_that_may_be_poison_stays()
+    val br = "%c2 = cmp.eq %i, i32 3\n%z = ext.u i64, %a\nOFFSET%v = if %c2 -> i32 {\n%w = load i32, %o, align 1\nyield %w\n} else {\nyield i32 0\n}\n"
+    val hoists = (offset: string) -> sess(looped_module(replace_all(SUMLOOP, "LOAD", replace_all(br, "OFFSET", offset)))).mem.hoists.len()
+
+    assert_eq(hoists("%m = and %z, i64 7\n%o = ptr.add %sa, %m\n"), 0)
+    assert_eq(hoists("%y = freeze %z\n%m = and %y, i64 7\n%o = ptr.add %sa, %m\n"), 0)
+    assert_eq(hoists("%o = ptr.add.inbounds %sa, i64 12\n"), 1)
+    assert_eq(hoists("%m = and %z, i64 7\n%o = ptr.add.inbounds %sa, %m\n"), 0)
+    assert_eq(hoists("%o1 = ptr.add.inbounds %sa, i64 20\n%o = ptr.add.inbounds %o1, i64 -10\n"), 0)
+    assert_eq(hoists("%o1 = ptr.add %sa, i64 20\n%o = ptr.add %o1, i64 -10\n"), 1)
+
+    // An offset frozen before the loop, and a global's address the same ways.
+    val out = (address: string) -> sess(rotated_text("emit 1\n\nglobal @g : i64 = i64 5, align 8\n\nfunc @main(%z: i64, %n: i32) -> i32 {\nslot $a : 8 align 8\n%y = freeze %z\n%m = and %y, i64 3\n%k = and %z, i64 3\n%sa = addr $a\n%o = " + address + "\n%r = loop 'l (%i = i32 0, %s = i32 0) -> i32 {\n%c = cmp.sge %i, %n\nif %c {\nbreak 'l %s\n}\n%c2 = cmp.eq %i, i32 3\n%v = if %c2 -> i32 {\n%w = load i32, %o, align 1\nyield %w\n} else {\nyield i32 0\n}\n%s2 = add.wrap %s, %v\n%j = add.wrap %i, i32 1\ncontinue 'l %j, %s2\n}\nret %r\n}\n")).mem.hoists.len()
+
+    for base in ["%sa", "@g"]
+        assert_eq(out(s"ptr.add ${base}, %m"), 1)
+        assert_eq(out(s"ptr.add.inbounds ${base}, %m"), 1)
+        assert_eq(out(s"ptr.add ${base}, %k"), 0)
+        assert_eq(out(s"ptr.add.inbounds ${base}, %k"), 0)
+
+@test
+memory_a_load_from_outside_leaves_one_loop_but_not_the_guard_around_it()
+    // The inner loop counts to `%m`, so its guard is not the outer one's, which would settle it (D750).
+    val text = "emit 1\n\nfunc @main(%p: ptr, %n: i32, %m: i32) -> i32 {\n%r = loop 'o (%i = i32 0, %s = i32 0) -> i32 {\n%c = cmp.sge %i, %n\nif %c {\nbreak 'o %s\n}\n%t = loop 'l (%k = i32 0, %u = %s) -> i32 {\n%d = cmp.sge %k, %m\nif %d {\nbreak 'l %u\n}\n%v = load i32, %p, align 4\n%u2 = add.wrap %u, %v\n%k2 = add.wrap %k, i32 1\ncontinue 'l %k2, %u2\n}\n%j = add.wrap %i, i32 1\ncontinue 'o %j, %t\n}\nret %r\n}\n"
+    val m = parsed(text)
+
+    rotate(m)
+
+    val s = session_of(m)
+
+    assert_eq(s.mem.hoists.len(), 1)
+    assert_eq(s.forest.depth_of(s.mem.hoists[0].to), 1)
+    assert_eq(s.mem.hoists[0].deref, false)
+
+@test
+memory_rule_2_either_way_round()
+    // The load through `%p` after a store to the slot, which never escaped.
+    val s = session_with(parsed(fn("store %a, %p, align 1\nstore i8 9, %sa, align 1\n%x = load i8, %p, align 1\nret %x\n")), Budget(4, 3, 4, 1))
+
+    assert_eq(s.merged, 1)
+    assert_eq(s.mem.judged[0].rule, R_UNREACHABLE)
+    // Escaped, the slot may be what `%p` points to, whichever access is the write.
+    assert_eq(session_with(parsed(fn("store %sa, %q, align 8\nstore %a, %p, align 1\nstore i8 9, %sa, align 1\n%x = load i8, %p, align 1\nret %x\n")), Budget(4, 3, 4, 1)).merged, 0)
+    // Two slots share partition 0 by the cap: different allocations.
+    val t = session_with(parsed(fn("store %a, %sb, align 1\nstore i8 9, %sa, align 1\n%x = load i8, %sb, align 1\nret %x\n")), Budget(4, 3, 4, 1))
+
+    assert_eq(t.merged, 1)
+    assert_eq(t.mem.judged[0].rule, R_ALLOCATIONS)
+
+@test
+memory_rule_3_through_scaling_subtraction_and_zero_extension()
+    // `p + 4·(n - 1)` and `p + 4·n`: apart.
+    assert_eq(sess(fn("%e = ext.s i64, %n\n%m = sub.wrap %e, i64 1\n%o = mul.wrap %m, i64 4\n%o2 = mul.wrap %e, i64 4\n%t = ptr.add %p, %o\n%u = ptr.add %p, %o2\nstore i32 7, %t, align 4\nstore i32 8, %u, align 4\n%w = load i32, %t, align 4\n%x = trunc.wrap i8, %w\nret %x\n")).merged, 1)
+    // A product of two values is a term of its own.
+    assert_eq(sess(fn("%e = ext.s i64, %n\n%o = mul.wrap %e, %e\n%t = ptr.add %p, %o\n%u = ptr.add %t, i64 1\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, 1)
+    // `ext.u (ext.u a)` is `ext.u a`: an offset of it and one of 1 more never meet.
+    assert_eq(sess(fn("%h = ext.u i16, %a\n%k = ext.u i64, %h\n%k2 = ext.u i64, %a\n%t = ptr.add %p, %k\n%u = ptr.add %p, %k2\n%u2 = ptr.add %u, i64 1\nstore %a, %t, align 1\nstore i8 8, %u2, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, 1)
+    // `ext.s n` as an offset and `n + 1` as an `i32` offset, which `ptr.add` sign-extends: one term.
+    assert_eq(sess(fn("%e = ext.s i64, %n\n%m = add.poison.s %n, i32 1\n%t = ptr.add %p, %e\n%u = ptr.add %p, %m\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, 1)
+    // A negative coefficient: `p - k` with `k` below 256 is never at `p + 1`.
+    assert_eq(sess(fn("%k = ext.u i64, %a\n%m = mul.wrap %k, i64 -1\n%t = ptr.add %p, %m\n%u = ptr.add %p, i64 1\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, 1)
+    // Written as a negation, in either spelling; and `p - k` may be at `p`.
+    for neg in ["neg.wrap %k", "sub.wrap i64 0, %k"]
+        for (at, n) in [("1", u32(1)), ("0", 0), ("-255", 0), ("-256", 1)]
+            assert_eq(sess(fn(s"%k = ext.u i64, %a\n%m = ${neg}\n%t = ptr.add %p, %m\n%u = ptr.add %p, i64 ${at}\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, n)
+
+    // `ext.s (-n)` is `-(ext.s n)` only where the negation cannot wrap: an `i32` of -2³¹ is its own.
+    for (mode, n) in [("poison.s", u32(1)), ("wrap", 0)]
+        assert_eq(sess(fn(s"%m = neg.${mode} %n\n%e = ext.s i64, %n\n%o = neg.wrap %e\n%o1 = add.wrap %o, i64 1\n%t = ptr.add %p, %m\n%u = ptr.add %p, %o1\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, n)
+
+    // An `i32` offset is sign-extended by `ptr.add`: `p + n` and `p + (n + 1)` apart only where the
+    // addition cannot wrap.
+    assert_eq(sess(fn("%m = add.poison.s %n, i32 1\n%t = ptr.add %p, %n\n%u = ptr.add %p, %m\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, 1)
+    assert_eq(sess(fn("%m = add.wrap %n, i32 1\n%t = ptr.add %p, %n\n%u = ptr.add %p, %m\nstore %a, %t, align 1\nstore i8 8, %u, align 1\n%x = load i8, %t, align 1\nret %x\n")).merged, 0)
+
+@test
+memory_two_bases_are_never_apart_by_their_offsets()
+    assert_eq(sess(fn("%t = ptr.add %q, i64 8\nstore %a, %p, align 1\nstore i8 8, %t, align 1\n%x = load i8, %p, align 1\nret %x\n")).merged, 0)
+
+@test
+memory_a_join_far_from_its_dominator_counts_every_partition_as_written()
+    // The joins test `%d`, which nothing settles: `%c` is 0 after its own `break` (D697), and a
+    // branch on it would be dropped (D750).
+    val near = "%x = load i8, %p, align 1\n%r = loop 'l (%i = i8 0) -> i8 {\n%y = load i8, %p, align 1\n%c = cmp.uge %i, %y\nif %c {\nbreak 'l %i\n}\n%d = cmp.eq %i, i8 7\nIFS%j = add.wrap %i, i8 1\ncontinue 'l %j\n}\n%z = add.wrap %x, %r\nret %z\n"
+    var few = ""
+    var many = ""
+
+    for _ in 0..<1000
+        few = few + "if %d {\nyield\n}\n"
+
+    many = few
+
+    for _ in 0..<1100
+        many = many + "if %d {\nyield\n}\n"
+
+    assert_eq(sess(fn(replace_all(near, "IFS", few))).merged, 1)
+    assert_eq(sess(fn(replace_all(near, "IFS", many))).merged, 0)
+
+// -- checks -------------------------------------------------------------------------------------------
+
+@test
+memory_the_audit_refuses_a_step_the_rules_do_not_take()
+    val m = parsed(fn("store %a, %p, align 1\nstore i8 1, %q, align 1\n%x = load i8, %p, align 1\nret %x\n"))
+    val s = session_of(m)
+    val p = s.gval(named(m, "p"))
+    val q = s.gval(named(m, "q"))
+
+    assert_eq(s.audit(), "")
+    s.mem.judged.push(Judgment(R_OFFSETS, q, 1, p, 1))
+    assert_eq(s.audit(), "g5 and g3 are not apart by 'disjoint offsets'")
+
+@test
+memory_the_samples_catch_two_accesses_that_meet()
+    val m = parsed(fn("%t = ptr.add %p, i64 1\n%x = load i8, %t, align 1\nret %x\n"))
+    val s = session_of(m)
+    val p = s.gval(named(m, "p"))
+    val t = s.gval(named(m, "t"))
+
+    assert_eq(s.consistent(24), "")
+    // Two bytes at `p` reach `p + 1`.
+    s.mem.judged.push(Judgment(R_OFFSETS, p, 2, t, 1))
+    assert_eq(s.consistent(24), "g2 (2 bytes) and g4 (1 bytes) meet on sample 0, though 'disjoint offsets' says they do not")
+
+@test
+memory_the_audit_refuses_a_load_written_where_its_version_is_not()
+    val m = parsed(HEAD + "global @g : i32 = i32 5, align 4\n\nfunc @main(%n: i32) -> i32 {\n" + replace_all(replace_all(SUMLOOP, "LOAD", "%v = load i32, @g, align 4\n"), "%t = trunc.wrap i8, %r\nret %t\n", "ret %r\n") + "}\n")
+
+    rotate(m)
+
+    val s = session_of(m)
+
+    assert_eq(s.mem.hoists.len(), 1)
+    assert_eq(s.audit(), "")
+
+    val h = s.mem.hoists[0]
+
+    s.mem.hoists[0] = Hoist(h.node, h.to, h.inst, h.index, h.part, h.version + 1, h.deref)
+    assert_eq(s.audit(), "load g6: its partition is not at the version it reads where it is written")
+
+@test
+memory_the_audit_refuses_a_load_written_where_the_program_did_not_reach_it()
+    val m = parsed(looped_module(replace_all(SUMLOOP, "LOAD", "%c2 = cmp.eq %i, i32 3\n%v = if %c2 -> i32 {\n%w = load i32, %sa, align 4\nyield %w\n} else {\nyield i32 0\n}\n")))
+    val s = session_of(m)
+
+    assert_eq(s.audit(), "")
+
+    val h = s.mem.hoists[0]
+
+    assert_eq(h.deref, true)
+    // Not known to be there, it is in a branch the place does not reach.
+    s.mem.hoists[0] = Hoist(h.node, h.to, h.inst, h.index, h.part, h.version, false)
+    assert_eq(s.audit(), "load g9 is written where the program did not reach it")
+
+// A load in a loop of plain blocks whose value only the exit reads is still written where the loop is
+// entered, where its version is.
+@test
+memory_a_moved_load_read_only_after_its_loop_is_written_at_the_loop_entry()
+    val text = "emit 1\n\nfunc @main(%p: ptr, %n: i32) -> i32 {\nbr ^h(i32 0)\n^h(%i: i32):\n%v = load i32, %p, align 4\n%c = cmp.sge %i, %n\nbr.if %c, ^x, ^b\n^b:\n%j = add.wrap %i, i32 1\nbr ^h(%j)\n^x:\nret %v\n}\n"
+    val s = session_of(parsed(text))
+
+    assert_eq(s.mem.hoists.len(), 1)
+    assert_eq(s.audit(), "")
+    assert_eq(mem(text), "(%p: ptr, %n: i32) -> i32 {; %v = load i32, %p, align 4; br ^h(i32 0); ^h(%i: i32):; %c = cmp.sge %i, %n; br.if %c, ^x, ^b; ^x:; ret %v; ^b:; %j = add.wrap %i, i32 1; br ^h(%j); }; ")
+    // A load of a pointer has no use of its own at the entry: only the floor puts it there.
+    val ptrs = replace_all(replace_all(text, "-> i32 {", "-> ptr {"), "load i32", "load ptr")
+
+    assert_eq(session_of(parsed(ptrs)).audit(), "")
+    assert_eq(mem(ptrs), "(%p: ptr, %n: i32) -> ptr {; %v = load ptr, %p, align 4; br ^h(i32 0); ^h(%i: i32):; %c = cmp.sge %i, %n; br.if %c, ^x, ^b; ^x:; ret %v; ^b:; %j = add.wrap %i, i32 1; br ^h(%j); }; ")
+
+@test
+memory_meets_is_exact_at_the_edges()
+    assert_eq(meets(100, 4, 104, 4, 64), false)
+    assert_eq(meets(100, 4, 103, 4, 64), true)
+    assert_eq(meets(100, 4, 96, 4, 64), false)
+    assert_eq(meets(100, 4, 97, 4, 64), true)
+    assert_eq(meets(100, 0, 100, 4, 64), false)
+    // Around the top of the address space.
+    assert_eq(meets(0xfffffffffffffffe, 4, 1, 1, 64), true)
+    assert_eq(meets(0xfffffffffffffffe, 2, 0, 1, 64), false)
+    assert_eq(meets(0xfffffffe, 4, 1, 1, 32), true)
+
+// -- the optimised program --------------------------------------------------------------------------
+
+@test
+memory_the_optimised_program_gives_what_the_written_one_does()
+    // Stores through `%q` that do and do not reach what is loaded, in a loop that also writes a slot.
+    val text = "emit 1\n\nglobal @g : i32 = i32 3, align 4\n\nfunc @main(%n: i32) -> i32 {\nslot $s : 16 align 4\nslot $t : 16 align 4\n%p = addr $s\n%q = ptr.add %p, i64 4\n%u = addr $t\nstore i32 1, %p, align 4\nstore %n, %q, align 4\n%r = loop 'l (%i = i32 0, %acc = i32 0) -> i32 {\n%c = cmp.sge %i, %n\nif %c {\nbreak 'l %acc\n}\n%v = load i32, %p, align 4\n%w = load i32, %q, align 4\n%h = load i32, @g, align 4\nstore %i, %u, align 4\n%e = ext.s i64, %i\n%o = and %e, i64 1\n%o4 = shl.mod %o, i64 2\n%x = ptr.add %p, %o4\nstore %v, %x, align 4\n%y = load i32, %p, align 4\n%s1 = add.wrap %acc, %v\n%s2 = add.wrap %s1, %w\n%s3 = add.wrap %s2, %h\n%s4 = add.wrap %s3, %y\n%j = add.wrap %i, i32 1\ncontinue 'l %j, %s4\n}\nret %r\n}\n"
+
+    assert_eq(agree(text, [[0], [1], [2], [5], [-3]]), "ret i32 0\nret i32 6\nret i32 14\nret i32 38\nret i32 0")

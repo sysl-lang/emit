@@ -1,0 +1,358 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.{run_text as interp_text, default_options, enumerate, included, outcome_refines, CHOICE_BUDGET, Behaviours, InProved, InUnknown, InRefuted}
+
+// Slot sharing (`docs/optimizer.md § Slot sharing`, D2556): which slots share a place, and what the
+// function is then.
+
+private val HEAD = "emit 1\n\ndecl @use(ptr)\ndecl @opaque()\nglobal @kept : ptr = ptr null, align 8\nglobal @sink : i128 = i128 0, align 16\n\n"
+
+// The places of the last function of `text`: `a b+c` where `$b` and `$c` share one and `$a` has its own.
+private places(text: string) -> string
+    val f = subject(parsed(HEAD + text))
+    val to = share_plan(f, flow_of(f))
+    var out = ""
+
+    for s in 0..<to.len()
+        if to[s] == u32(s)
+            if out != "" then out = out + " "
+
+            out = out + f.slots[s].name
+
+            for t in 0..<to.len()
+                if t != s && to[t] == u32(s) then out = out + "+" + f.slots[t].name
+
+    out
+
+// A function of slots `$a`, `$b` and `$c`, 16, 16 and 8 bytes, whose body is `body`, a line an operation.
+private of(body: string) -> string =
+    places(s"func @f(%c: i1, %n: i64) {\n    slot $$a : 16 align 8\n    slot $$b : 16 align 8\n    slot $$c : 8 align 8\n" +
+        s"    %a = addr $$a\n    %b = addr $$b\n    %d = addr $$c\n${body}}\n")
+
+// Each slot read, by the function itself.
+private val A = "    copy @sink, %a, i64 16, align 8\n"
+private val B = "    copy @sink, %b, i64 16, align 8\n"
+private val C = "    copy @sink, %d, i64 8, align 8\n"
+private val GIVE_A = "    call @use(%a)\n"
+private val GIVE_B = "    call @use(%b)\n"
+private val GIVE_C = "    call @use(%d)\n"
+private val END_A = "    slot.end $a\n"
+private val END_B = "    slot.end $b\n"
+private val RET = "    ret\n"
+
+// Slots given to calls share once an end stands between them, and not without one.
+@test
+share_slots_with_an_end_between()
+    assert_eq(of(GIVE_A + END_A + GIVE_B + END_B + GIVE_C + RET), "a+b+c")
+    assert_eq(of(GIVE_A + GIVE_B + END_A + END_B + GIVE_C + RET), "a+c b")
+    assert_eq(of(GIVE_A + GIVE_B + GIVE_C + RET), "a b c")
+    // The end of one is not the end of another.
+    assert_eq(of(GIVE_A + END_B + GIVE_B + GIVE_C + RET), "a b c")
+
+// A slot kept to the function's own accesses needs no end: it is live from its first to its last.
+@test
+share_slots_never_given_away_without_an_end()
+    assert_eq(of(A + B + C + RET), "a+b+c")
+    assert_eq(of(A + B + "    %x = load.volatile i64, %a, align 8\n" + C + RET), "a+c b")
+
+// What a slot held before an end is not wanted after it, so no path between them keeps it live.
+@test
+share_an_end_parts_two_lives_of_a_slot()
+    val again = "    %x = load.volatile i64, %a, align 8\n"
+
+    assert_eq(of(A + END_A + B + A + again + RET), "a+b c")
+    assert_eq(of(A + B + again + RET), "a b c")
+    // Nothing wants what it held where the other is used, though the end is written only after that, in the
+    // same block or in a later one.
+    assert_eq(of(A + B + END_A + A + again + RET), "a+b c")
+    assert_eq(of(A + B + "    br ^n\n^n:\n" + END_A + A + again + RET), "a+b c")
+    // A pointer given away before the end and used by the function itself after: in use again.
+    assert_eq(of(GIVE_A + END_A + A + GIVE_B + RET), "a b c")
+
+// The shape a `goto` out of a block makes (D2653): the block is left two ways, and its slot ends on each.
+// Without the end on the way of the `goto`, what the slot holds may be wanted where that goes, and only there.
+@test
+share_slots_of_blocks_left_two_ways()
+    val text = (early: string) -> of("    br ^one\n^one:\n" + GIVE_A + "    br.if %c, ^early, ^rest\n^early:\n" + early + "    br ^out\n^rest:\n" + END_A + "    br ^two\n^two:\n" +
+        GIVE_B + END_B + "    br ^out\n^out:\n" + GIVE_C + RET)
+
+    assert_eq(text(END_A), "a+b+c")
+    assert_eq(text(""), "a+b c")
+
+// The shape of a `goto *`: blocks a `br.label` picks from, round and round.
+@test
+share_slots_of_blocks_a_br_label_reaches()
+    val text = (ended: string) -> of("    br ^top\n^top:\n    br.label label(@f, 0) [0: ^x, 1: ^y, 2: ^z]\n^x:\n" + GIVE_A + ended + "    br ^top\n^y:\n" + GIVE_B + END_B +
+        "    br ^top\n^z:\n" + GIVE_C + RET)
+
+    assert_eq(text(END_A), "a+b+c")
+    assert_eq(text(""), "a b+c")
+
+// One operation touching two slots needs both.
+@test
+share_two_slots_of_one_operation_are_apart()
+    assert_eq(of(A + "    copy %a, %b, i64 16, align 8\n" + RET), "a b c")
+    assert_eq(of("    %x = cmp.eq %a, %b\n    br ^o(%x)\n^o(%y: i1):\n" + RET), "a b c")
+
+// A slot no operation touches, one of no bytes, and one whose address is a number keep their own places.
+@test
+share_what_never_shares()
+    assert_eq(of(A + B + RET), "a+b c")
+    assert_eq(of("    %x = ptr.addr %a\n" + A + B + C + RET), "a b+c")
+    assert_eq(of("    %x = ptr.addr %a\n" + A + END_A + B + C + RET), "a b+c")
+    assert_eq(of("    %x = ptr.expose %a\n" + END_A + B + C + RET), "a b+c")
+    assert_eq(places("func @f() {\n    slot $a : 0 align 1\n    slot $b : 0 align 1\n    %a = addr $a\n    %b = addr $b\n    call @use(%a)\n    slot.end $a\n    call @use(%b)\n    ret\n}\n"), "a b")
+    // It may hold a call that returns twice.
+    assert_eq(places("func @f() inline.never {\n    slot $a : 8 align 8\n    slot $b : 8 align 8\n    %a = addr $a\n    %b = addr $b\n    call @use(%a)\n    slot.end $a\n    call @use(%b)\n    ret\n}\n"), "a b")
+    assert_eq(places("func @f() {\n    slot $a : 8 align 8\n    slot $b : 8 align 8\n    %a = addr $a\n    %b = addr $b\n    call @use(%a)\n    slot.end $a\n    call @use(%b)\n    ret\n}\n"), "a+b")
+
+// A slot that is only written is touched like any other.
+@test
+share_a_slot_only_written()
+    for write in ["store i64 1, %a, align 8", "store.volatile i64 1, %a, align 8", "fill %a, i8 1, i64 16, align 8", "copy %a, @sink, i64 16, align 8"]
+        assert_eq(of(s"    ${write}\n" + B + C + RET), "a+b+c")
+
+// What the function alone reaches and what others know lie in different places.
+@test
+share_a_slot_given_away_only_with_another()
+    assert_eq(of(A + GIVE_B + END_B + C + RET), "a+c b")
+    assert_eq(of(GIVE_A + END_A + B + GIVE_C + RET), "a+c b")
+    assert_eq(of(GIVE_A + END_A + B + RET), "a b c")
+
+// Why they do: a session after it still knows that no call can change what the function alone reaches.
+@test
+share_leaves_a_private_slot_private()
+    val m = parsed("emit 1\n\ndecl @use(ptr)\ndecl @opaque()\n\nfunc @main(%x: i64) -> i64 {\n    slot $a : 16 align 8\n    slot $b : 16 align 8\n    %b = addr $b\n    call @use(%b)\n    slot.end $b\n" +
+        "    %a = addr $a\n    store %x, %a, align 8\n    call @opaque()\n    %y = load i64, %a, align 8\n    ret %y\n}\n")
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "share"), "")
+    assert(print_module(m).contains("load"))
+    assert_eq(run_pass(pm, "egraph"), "")
+    assert(!print_module(m).contains("load"))
+
+// Each way out of an operation's hands: once given away a slot is live to its end, whatever it was given to.
+@test
+share_each_way_to_give_a_slot_away()
+    for give in ["store %a, @kept, align 8", "store.atomic relaxed %a, @kept, align 8", "%o = rmw.xchg relaxed @kept, %a, align 8",
+            "%o, %k = cmpxchg relaxed relaxed @kept, %a, ptr null, align 8", "%o, %k = cmpxchg relaxed relaxed @kept, ptr null, %a, align 8"]
+        assert_eq(of(s"    ${give}\n" + GIVE_B + RET), "a b c")
+        assert_eq(of(s"    ${give}\n" + END_A + GIVE_B + RET), "a+b c")
+
+    // An access through the address gives nothing away.
+    for use in ["%o = rmw.add relaxed %a, i64 1, align 8", "%o, %k = cmpxchg relaxed relaxed %a, i64 1, i64 2, align 8", "store.atomic relaxed i64 1, %a, align 8",
+            "%o = load.atomic relaxed i64, %a, align 8"]
+        assert_eq(of(s"    ${use}\n" + B + RET), "a+b c")
+
+// A pointer is followed through what moves it, chooses it, freezes it and carries it.
+@test
+share_follows_each_pointer()
+    val read = "    %x = load.volatile i64, %q, align 8\n"
+
+    for how in ["ptr.add %a, i64 8", "ptr.with_addr %a, %n", "select %c, %a, ptr null", "select %c, ptr null, %a", "freeze %a"]
+        assert_eq(of(s"    %q = ${how}\n" + B + read + RET), "a+b c")
+        assert_eq(of(s"    %q = ${how}\n" + A + B + read + RET), "a b c")
+
+    // To a block's parameter.
+    assert_eq(of(A + "    br ^n(%a)\n^n(%q: ptr):\n" + B + read + RET), "a b c")
+    // Out of an `if`, a `block`, and into and round a `loop`.
+    assert_eq(of(A + "    %q = if %c -> ptr {\n        yield %a\n    } else {\n        yield ptr null\n    }\n" + B + read + RET), "a b c")
+    assert_eq(of(A + "    %q = block 'o -> ptr {\n        break 'o %a\n    }\n" + B + read + RET), "a b c")
+    assert_eq(of(A + "    loop 'l (%q = %a) {\n" + B + read + "        br.if %c, ^g, ^h\n    ^g:\n        continue 'l %q\n    ^h:\n        break 'l\n    }\n" + RET), "a b c")
+    assert_eq(of(A + "    loop 'l (%q = ptr null) {\n" + B + read + "        br.if %c, ^g, ^h\n    ^g:\n        continue 'l %a\n    ^h:\n        break 'l\n    }\n" + RET), "a b c")
+
+// Two arms never both run; what the arms leave is live after them.
+@test
+share_across_branches()
+    val arms = (x: string, y: string, after: string) -> "    if %c {\n" + x + "        yield\n    } else {\n" + y + "        yield\n    }\n" + after + RET
+
+    // Where the arms meet either may have run, and each slot given away is still live there.
+    assert_eq(of(arms(GIVE_A, GIVE_B, "")), "a b c")
+    assert_eq(of(arms(A, B, C)), "a+b+c")
+    assert_eq(of(arms(GIVE_A + END_A, GIVE_B + END_B, GIVE_C)), "a+b+c")
+    // One arm alone ends it.
+    assert_eq(of(GIVE_A + arms(END_A, "", GIVE_B)), "a b c")
+
+// Round a loop: what one pass leaves the next may read, unless the pass ends it.
+@test
+share_round_a_loop()
+    val round = (body: string) -> "    br ^l\n^l:\n" + body + "    br.if %c, ^l, ^o\n^o:\n" + RET
+    val read = "    %x = load.volatile i64, %a, align 8\n"
+
+    assert_eq(of(round(GIVE_A + GIVE_B)), "a b c")
+    assert_eq(of(round(GIVE_A + END_A + GIVE_B)), "a b c")
+    assert_eq(of(round(GIVE_A + END_A + GIVE_B + END_B)), "a+b c")
+    assert_eq(of(round(read + A + B)), "a b c")
+    assert_eq(of(round(A + read + B)), "a b c")
+    assert_eq(of(round(A + read + END_A + B)), "a b c")
+    assert_eq(of(round(A + read + END_A + B + END_B)), "a+b c")
+
+// The largest takes its place first, and a place is as aligned as what it holds asks.
+@test
+share_places_by_size_and_aligns_for_all()
+    val m = parsed(HEAD + "func @f() {\n    slot $s : 4 align 16\n    slot $t : 64 align 1\n    %s = addr $s\n    call @use(%s)\n    slot.end $s\n" +
+        "    %t = addr $t\n    call @use(%t)\n    ret\n}\n")
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "share"), "")
+    assert_eq(verify_text(m), "")
+    assert(print_module(m).ends_with("func @f() {\n    slot $t : 64 align 16\n\n    %s = addr $t\n    call @use(%s)\n    %t = addr $t\n    slot.end $t\n    call @use(%t)\n    ret\n}\n"))
+
+// -- what a life finds in its place (D2655) ---------------------------------------------------------------
+
+// `text`, whose last function is `@f`, after the passes `names`.
+private after(text: string, names: []const string) -> string
+    val m = parsed(text)
+    val pm = manager(m)
+
+    for name in names
+        assert_eq(run_pass(pm, name), "")
+
+    assert_eq(verify_text(m), "")
+    print_module(m)
+
+// Whether what `@f` of `after` may do is among what `@f` of `before` may.
+private refines(before: string, after: string) -> string =
+    included(runs_of(before), runs_of(after), outcome_refines) match
+        InProved -> "proved"
+        InRefuted(_, _) -> "refuted"
+        InUnknown(why) -> why
+
+private runs_of(text: string) -> Behaviours = enumerate(parsed(text), "f", buf(), default_options(), CHOICE_BUDGET)
+
+// Poison stored in one slot, and a read of another that nobody wrote and that has its place. The read gives some
+// value, not what the first slot held; nor does a slot's own last life reach the next.
+@test
+share_a_read_of_nothing_written_is_not_what_another_slot_held()
+    val two = (ld: string, ended: string) -> "emit 1\n\nfunc @f() -> i8 {\n    slot $a : 1 align 1\n    slot $b : 1 align 1\n    %a = addr $a\n    %b = addr $b\n    store.volatile poison i8, %a, align 1\n" + ended +
+        s"    %x = ${ld} i8, %b, align 1\n    ret %x\n}\n"
+    val own = "emit 1\n\nfunc @f() -> i8 {\n    slot $a : 1 align 1\n    %a = addr $a\n    store.volatile poison i8, %a, align 1\n    slot.end $a\n    %x = load.indet i8, %a, align 1\n    ret %x\n}\n"
+
+    for text in [two("load.indet", ""), two("load.indet", "    slot.end $a\n"), own]
+        val shared = after(text, ["share"])
+
+        assert_eq(shared.split("    slot $").len, 2)
+        assert(shared.contains("    slot.end $a\n    %x = load.indet i8, %"), shared)
+        assert_eq(refines(text, shared), "proved")
+        assert_eq(refines(text, shared.replace_all("    slot.end $a\n", "")), "refuted")
+
+// The same through the session that follows: a value that may be poison is not what the read becomes.
+@test
+share_no_store_reaches_another_life_s_load()
+    val text = "emit 1\n\nfunc @f(%x: i32, %y: i32) -> i32 {\n    slot $a : 4 align 4\n    slot $b : 4 align 4\n    %a = addr $a\n    %b = addr $b\n    %s = add.poison.s %x, %y\n    store %s, %a, align 4\n" +
+        "    %u = load.indet i32, %b, align 4\n    ret %u\n}\n"
+
+    assert(after(text, ["share", "egraph"]).contains("load.indet"))
+    // What a slot's own life stored still reaches its load.
+    assert(!after(text.replace_all("i32, %b, align", "i32, %a, align"), ["share", "egraph"]).contains("load"))
+
+// One end where the life begins, and none before its later operations or in a place nothing was left in.
+@test
+share_one_end_begins_a_life()
+    val f = (body: string) -> after(HEAD + "func @f(%c: i1) {\n    slot $a : 16 align 8\n    slot $b : 16 align 8\n    %a = addr $a\n    %b = addr $b\n" + body + "}\n", ["share"])
+    val ends = (t: string) -> t.split("slot.end $a").len - 1
+
+    assert_eq(ends(f(A + A + B + B + RET)), 1)
+    assert_eq(ends(f(GIVE_A + END_A + GIVE_B + END_B + GIVE_A + RET)), 2)
+    // Two arms, neither with anything before it, and a life after both.
+    assert_eq(ends(f("    if %c {\n" + A + "        yield\n    } else {\n" + B + "        yield\n    }\n" + RET)), 0)
+    // A life goes on into the block after the one it begins in, whose start finds nothing of another's.
+    val on = f(GIVE_A + END_A + "    br ^m\n^m:\n" + GIVE_B + "    br ^n\n^n:\n" + GIVE_B + RET)
+
+    assert_eq(ends(on), 1)
+    assert_eq(on.split("    slot $").len, 2)
+    // Each pass of the loop begins both again, and finds what the last pass left.
+    assert_eq(ends(f("    br ^l\n^l:\n" + GIVE_A + END_A + GIVE_B + END_B + "    br.if %c, ^l, ^o\n^o:\n" + RET)), 2)
+
+// An end written late, where the other slot of the place is in use, does not end that one.
+@test
+share_a_late_end_spares_the_slot_in_use()
+    val text = "emit 1\n\nfunc @f() -> i8 {\n    slot $a : 1 align 1\n    slot $b : 1 align 1\n    %a = addr $a\n    %b = addr $b\n    store.volatile i8 1, %a, align 1\n    store.volatile i8 7, %b, align 1\n" +
+        "    slot.end $a\n    %x = load i8, %b, align 1\n    ret %x\n}\n"
+    val shared = after(text, ["share"])
+
+    assert_eq(shared.split("slot.end").len, 2)
+    assert_eq(refines(text, shared), "proved")
+
+// In use on one path and not begun on the other, where its place holds what the first slot left: no one end parts
+// the two, so the slot has its own place.
+@test
+share_a_slot_torn_between_two_paths_keeps_its_own()
+    val arms = (x: string, y: string, after: string) -> "    if %c {\n" + x + "        yield\n    } else {\n" + y + "        yield\n    }\n" + after + RET
+
+    assert_eq(of(arms(A, B, B)), "a b c")
+    assert_eq(of(arms(A, B, A)), "a b c")
+    // The third still shares with the first.
+    assert_eq(of(arms(A, B, B + C)), "a+c b")
+
+    // A slot torn from its own last life keeps the end that parts them.
+    val own = after(HEAD + "func @f(%c: i1) {\n    slot $a : 16 align 8\n    %a = addr $a\n" + A + arms(END_A, "", A) + "}\n", ["share"])
+
+    assert(own.contains("slot.end $a"))
+
+    // And does where other slots of the function share.
+    val beside = after(HEAD + "func @f(%c: i1) {\n    slot $a : 16 align 8\n    slot $b : 16 align 8\n    slot $c : 8 align 8\n    %a = addr $a\n    %b = addr $b\n    %d = addr $c\n" + B + C + A + arms(END_A, "", A) + "}\n", ["share"])
+
+    assert_eq(beside.split("    slot $").len, 3)
+    assert_eq(beside.split("slot.end $a").len, 2)
+
+// A function that may hold a call that returns twice keeps every end.
+@test
+share_an_inline_never_function_keeps_its_ends()
+    val m = parsed(HEAD + "func @f() inline.never {\n    slot $a : 8 align 8\n    %a = addr $a\n    call @use(%a)\n    slot.end $a\n    ret\n}\n")
+
+    assert(share_func(manager(m), 2).is_none())
+
+// Ends go even where nothing shares, and a function with neither is left as it is.
+@test
+share_leaves_no_end()
+    val text = (end: string) -> HEAD + s"func @f() {\n    slot $$s : 4 align 4\n\n    %s = addr $$s\n    call @use(%s)\n${end}    ret\n}\n"
+    val m = parsed(text("    slot.end $s\n"))
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "share"), "")
+    assert_eq(print_module(m), print_module(parsed(text(""))))
+    assert(share_func(manager(parsed(text(""))), 2).is_none())
+
+// More slots than one word of a set holds: the first and the last still meet, and all others share.
+@test
+share_more_slots_than_a_word()
+    var slots = ""
+    var body = ""
+
+    for k in 0..<70
+        slots = slots + s"    slot $$s${k} : 8 align 8\n"
+        body = body + s"    %s${k} = addr $$s${k}\n    call @use(%s${k})\n" + (if k == 0 then "" else s"    slot.end $$s${k}\n")
+
+    val f = subject(parsed(HEAD + "func @f() {\n" + slots + body + "    ret\n}\n"))
+    val to = share_plan(f, flow_of(f))
+
+    assert_eq(to[0], 0)
+
+    for k in 1..<70
+        assert_eq(to[k], 1)
+
+// The passes before it leave each `slot.end` where it was among the accesses of its slot, and move others
+// past it: what is read back is what was written, at every level.
+@test
+share_programs_run_the_same()
+    val text = "emit 1\nglobal @kept : ptr = ptr null, align 8\nfunc @sum(%p: ptr) -> i32 inline.never {\n    store %p, @kept, align 8\n    %x = load i32, %p, align 4\n" +
+        "    %q = ptr.add.inbounds %p, i64 4\n    %y = load i32, %q, align 4\n    %z = add.wrap %x, %y\n    ret %z\n}\n" +
+        "func @one(%v: i32) -> i32 inline.always {\n    slot $t : 8 align 4\n    %t = addr $t\n    store %v, %t, align 4\n    %u = ptr.add.inbounds %t, i64 4\n    store i32 1, %u, align 4\n" +
+        "    %r = call @sum(%t)\n    ret %r\n}\n" +
+        "func @main() -> i32 export {\n    %a = call @one(i32 10)\n    %b = call @one(i32 20)\n    %c = mul.wrap %a, i32 100\n    %d = add.wrap %c, %b\n    ret %d\n}\n"
+    val m = parsed(text)
+
+    assert_eq(module_phase(m, O1).inlined, 2)
+    assert_eq(optimise(m, O1, (name: string) -> verify_text(m)), "")
+
+    val main = m.funcs[m.funcs.len() - 1]
+
+    // Each body inlined brought a slot, and an end after it.
+    assert_eq(main.slots.len(), 2)
+    assert_eq(share_plan(main, flow_of(main)).join(","), "0,0")
+    assert_eq(run_pass(manager(m), "share"), "")
+    assert_eq(interp_text(print_module(m), default_options()).text(), "ret i32 1121")

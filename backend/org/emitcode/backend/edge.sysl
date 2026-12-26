@@ -1,0 +1,623 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.{Func, Level, BlockId, InstId}
+
+// The edges of the skeleton, where some of what a branch passes is in memory (D2483, D2485, D2486). An edge
+// is one parallel copy: each argument, from its register or its spill slot, to its parameter's register or
+// spill slot, all as if at once. The spiller plans the half that touches memory here, before registers are
+// given; what is left, register to register, is `parallelCopy`'s.
+//
+// - **Slots are shared first.** An argument and the parameter it feeds whose lives do not meet get one slot,
+//   so an argument already spilled is already where its parameter wants it, and the edge does nothing.
+// - **Register to slot** is a store. **Slot to register** is a reload into a value of its own, which the
+//   branch passes on. **Slot to slot** goes through a register for two instructions.
+// - A slot is written only once everything that reads it on this edge has. Where slots wait for each other in
+//   a ring, one's content is put in a further slot first.
+// - No register is assumed free. The registers in use are counted at every step. Where a slot-to-slot move
+//   finds none, the block the edge enters is made to start with one fewer value in registers, or one more of
+//   its parameters is kept in memory, and the function is planned again.
+
+// Where each value is defined and read: the block and position of its definition (-1 for a parameter, and
+// block -1 for a value no reachable block defines), and each read's block and position.
+struct Sites
+    block: Buf[i64]
+    at: Buf[i64]
+    reads: Buf[Buf[(u32, u32)]]
+
+sites_of[L: Level](f: &Func[L], cfg: Cfg) -> Sites
+    var block: Buf[i64] = buf_filled(f.values.len(), -1)
+    var at: Buf[i64] = buf_filled(f.values.len(), -1)
+    var reads: Buf[Buf[(u32, u32)]] = buf()
+
+    for _ in 0..<f.values.len()
+        reads.push(buf())
+
+    for b in cfg.rpo
+        val blk = f.block_at(BlockId(u32(b)))
+
+        for k in 0..<blk.nparams
+            block[blk.param(k).ix()] = i64(b)
+
+        for j in 0..<blk.insts.len()
+            val n = f.inst_at(blk.insts[j])
+
+            for u in usesOf(f, blk.insts[j])
+                reads[u].push((u32(b), u32(j)))
+
+            for r in 0..<n.nresults
+                block[n.result(r).ix()] = i64(b)
+                at[n.result(r).ix()] = i64(j)
+
+    Sites(block, at, reads)
+
+// How often code at loop depth `d` runs, as costs weigh it: ten times for each loop round it.
+weight(d: u32) -> u64
+    var w: u64 = 1
+
+    for _ in 0..<(if d > 6 then 6 else d)
+        w *= 10
+
+    w
+
+// The loop depth of the edge from block `b` to block `to`.
+edge_depth(cfg: Cfg, b: usize, to: usize) -> u32 = if cfg.depth[b] < cfg.depth[to] then cfg.depth[b] else cfg.depth[to]
+
+// Whether what an edge does needs a block of its own: its branch has other targets, or reads something the
+// moves could overwrite.
+splits(succ_len: u32, args_len: u32) -> bool = succ_len > 1 || args_len > 0
+
+// What parameter `k` of block `b` is given: each reachable predecessor and the argument it passes.
+arguments[L: Level](f: &Func[L], cfg: Cfg, b: usize, k: u32) -> Buf[(usize, usize)]
+    var out: Buf[(usize, usize)] = buf()
+    var seen: Buf[usize] = buf()
+
+    for q in cfg.preds[b]
+        // A predecessor is listed once for each of its targets that is `b`.
+        if seen.contains(q) then continue
+
+        seen.push(q)
+
+        f.last(BlockId(u32(q))) match
+            Some(i) ->
+                for s in 0..<f.inst_at(i).succ_len
+                    val t = f.succ(i, s)
+
+                    if t.block.ix() == b then out.push((q, f.succ_args(t)[usize(k)].ix()))
+            None -> ()
+
+    out
+
+// -- slots ----------------------------------------------------------------------------------------------
+
+// Whether value `v` is live just after position `j` of block `b`, -1 being its top.
+private live_past(c: *Spill, v: usize, b: usize, j: i64) -> bool
+    val inside = c.sites.block[v] == i64(b)
+
+    if inside && c.sites.at[v] > j then return false
+
+    if !inside && !c.live.live_in[b][v] then return false
+
+    if c.live.live_out[b][v] then return true
+
+    for (rb, rj) in c.sites.reads[v]
+        if usize(rb) == b && i64(rj) > j then return true
+
+    false
+
+// Whether values `u` and `v` hold different things at one time: one is live where the other is defined.
+private meet(c: *Spill, u: usize, v: usize) -> bool
+    val s = c.sites
+
+    // Two parameters of one block are written at once.
+    if s.block[u] == s.block[v] && s.at[u] < 0 && s.at[v] < 0 then return true
+
+    live_past(c, v, usize(s.block[u]), s.at[u]) || live_past(c, u, usize(s.block[v]), s.at[v])
+
+// Puts value `a` in the slot of parameter `p`, with all that shares either's, unless two of them would be in
+// it at once. Whether they share one now. All in a slot are of one type.
+private share(c: *Spill, group: Buf[Buf[usize]], a: usize, p: usize) -> bool
+    val x = c.home[a]
+    val y = c.home[p]
+
+    if x == y then return true
+
+    for u in group[x]
+        for v in group[y]
+            if meet(c, u, v) then return false
+
+    for u in group[x]
+        c.home[u] = y
+        group[y].push(u)
+
+    group[x].clear()
+    true
+
+// Says which spilled values share a slot (D2485): an argument and the parameter it feeds, the most often
+// taken edges first. Then an argument that is in a register where its branch would need a block on the edge
+// just to store it is stored where it is defined instead, if that is no more often and it can share the
+// parameter's slot. Then any two slots of one type whose values are never there at once become one (D2558),
+// each in the first it fits, unless a parameter is in either: an edge writes a parameter's slot, and with a
+// value there that is read up to that edge, what is passed would wait in another slot and be moved. This saves
+// room, and room is not worth a move.
+shareSlots[L: Level](f: &Func[L], c: *Spill)
+    var group: Buf[Buf[usize]] = buf()
+
+    for v in 0..<f.values.len()
+        var one: Buf[usize] = buf()
+
+        one.push(v)
+        group.push(one)
+        c.home[v] = v
+
+        if c.mem[v] && !c.sites.reads[v].is_empty() then c.spilled[v] = true
+
+    // Each argument for a parameter with a slot: the depth of its edge, itself, the parameter, and whether
+    // the edge would be split.
+    var pairs: Buf[(u32, usize, usize, bool)] = buf()
+
+    for b in c.cfg.rpo
+        f.last(BlockId(u32(b))) match
+            Some(i) ->
+                val n = f.inst_at(i)
+
+                for k in 0..<n.succ_len
+                    val s = f.succ(i, k)
+                    val sb = f.block_at(s.block)
+
+                    for j in 0..<sb.nparams
+                        val p = sb.param(j).ix()
+
+                        if c.spilled[p] then pairs.push((edge_depth(c.cfg, b, s.block.ix()), f.succ_args(s)[usize(j)].ix(), p, splits(n.succ_len, n.args_len)))
+            None -> ()
+
+    pairs.sort_stable_by((x, y) -> x.0 > y.0)
+
+    for (_, a, p, _) in pairs
+        if c.spilled[a] then share(c, group, a, p)
+
+    for (d, a, p, split) in pairs
+        if c.spilled[a] || !c.mem[p] || !split || c.cfg.depth[usize(c.sites.block[a])] > d then continue
+
+        if share(c, group, a, p) then c.spilled[a] = true
+
+    var made: Buf[usize] = buf()
+
+    for v in 0..<f.values.len()
+        if !c.spilled[v] || c.home[v] != v then continue
+
+        var carried = false
+
+        for u in group[v]
+            if c.sites.at[u] < 0 then carried = true
+
+        if carried then continue
+
+        var fits = false
+
+        for h in made
+            if f.values[h].ty == f.values[v].ty && share(c, group, v, h)
+                fits = true
+                break
+
+        if !fits then made.push(v)
+end shareSlots
+
+// Whether every argument of parameter `k` of block `b` is already in the parameter's slot, so a parameter
+// that arrives in a register and is spilled has nothing to store.
+slotFilled[L: Level](f: &Func[L], c: *Spill, b: usize, k: u32) -> bool
+    val p = f.block_at(BlockId(u32(b))).param(k).ix()
+
+    for (_, a) in arguments(f, c.cfg, b, k)
+        if !c.spilled[a] || c.home[a] != c.home[p] then return false
+
+    true
+
+// -- the plan of one edge ---------------------------------------------------------------------------------
+
+// One step of what an edge does in memory. A slot is named by the value whose home it is, or, from the count
+// of the function's values up, is one of the edge's own; a temporary is numbered from 0 in its edge.
+enum EdgeStep derives Eq
+    // Value `v`, in its register, into slot `to`.
+    EsStore(v: usize, to: usize)
+    // Slot `from` into temporary `t`.
+    EsFetch(t: usize, from: usize)
+    // Temporary `t` into slot `to`.
+    EsKeep(t: usize, to: usize)
+
+// What a parameter in a register is passed: a value in a register, or a temporary fetched from a slot.
+enum EdgeArg derives Eq
+    EaValue(v: usize)
+    EaTemp(t: usize)
+
+struct EdgePlan
+    // Target `k` of branch `inst`, which ends block `block`.
+    block: usize
+    inst: InstId
+    k: u32
+    steps: Buf[EdgeStep]
+    // What each parameter that arrives in a register is passed, in order.
+    args: Buf[EdgeArg]
+    // By temporary, the value whose type it has, and whether it is of the part of the file a call keeps.
+    temps: Buf[usize]
+    kept: Buf[bool]
+    // By slot of the edge's own, the value whose type it holds.
+    swaps: Buf[usize]
+
+// No slot: where a move into a register goes.
+private val NO_SLOT: usize = 0xffffffff
+
+// One move the edge owes: from the register of value `reg`, or from slot `from` where `reg` is -1, into slot
+// `to`, or into a temporary for parameter `param`.
+private struct EdgeMove
+    reg: i64
+    from: usize
+    to: usize
+    param: usize
+    done: bool
+
+// The plan of an edge while it is made: what is still to move, how many moves still read each slot, and how
+// many registers of each part are in use.
+private struct Making
+    plan: EdgePlan
+    moves: Buf[EdgeMove]
+    readers: Buf[u32]
+    cnt: Buf[u32]
+    // The values in registers beyond the edge: live into the block, or passed in a register.
+    stays: Buf[bool]
+    // The values in registers read back before the branch, of the first part of their bank.
+    early: Buf[usize]
+    nv: usize
+
+private key_of(c: *Spill, m: *Making, v: usize) -> usize = if m.early.contains(v) then usize(c.cls.bank[v]) * 2 else c.cls.key(v)
+
+// The value whose type slot `s` holds.
+private holder(m: *Making, s: usize) -> usize = if s < m.nv then s else m.plan.swaps[s - m.nv]
+
+private finish(m: *Making, k: usize)
+    var x = m.moves[k]
+
+    x.done = true
+    m.moves[k] = x
+
+    if x.reg < 0 then m.readers[x.from] -= 1
+
+// Frees the register of `v` once nothing on the edge or beyond it wants it.
+private let_go(c: *Spill, m: *Making, v: usize)
+    if m.stays[v] then return
+
+    for x in m.moves
+        if !x.done && x.reg == i64(v) then return
+
+    m.cnt[key_of(c, m, v)] -= 1
+
+// A new slot of the edge's own, for what value `like` is.
+private own_slot(m: *Making, like: usize) -> usize
+    m.plan.swaps.push(like)
+    m.readers.push(0)
+    m.nv + m.plan.swaps.len() - 1
+
+private temp(m: *Making, like: usize, kept: bool) -> usize
+    m.plan.temps.push(like)
+    m.plan.kept.push(kept)
+    m.plan.temps.len() - 1
+
+// Plans every edge (D2486). False where one had no register for a move: what it lacked is given up — see
+// `relieve` — and the function wants planning again.
+planEdges[L: Level](f: &Func[L], c: *Spill) -> bool
+    var ok = true
+    // One thing is given up for a block at a time: it may be enough for its other edges.
+    var given: Buf[bool] = buf_filled(f.blocks.len(), false)
+
+    c.edges = buf()
+
+    for b in c.cfg.rpo
+        val i = f.last(BlockId(u32(b))) match
+            Some(x) -> x
+            None -> continue
+
+        for k in 0..<f.inst_at(i).succ_len
+            val to = f.succ(i, k).block.ix()
+
+            if given[to] || f.block_at(BlockId(u32(to))).nparams == 0 then continue
+
+            if !planEdge(f, c, b, i, k)
+                given[to] = true
+                ok = false
+
+    ok
+
+private planEdge[L: Level](f: &Func[L], c: *Spill, b: usize, i: InstId, k: u32) -> bool
+    val s = f.succ(i, k)
+    val sb = f.block_at(s.block)
+    val to = s.block.ix()
+    val nv = f.values.len()
+    val given = f.succ_args(s)
+    val cnt: Buf[u32] = buf_filled(c.cls.parts.len(), 0)
+    var early: Buf[usize] = buf()
+
+    for u in c.reloads[i.ix()]
+        early.push(u)
+
+    var m = Making(EdgePlan(b, i, k, buf(), buf(), buf(), buf(), buf()), buf(), buf(), cnt, buf(), early, nv)
+    var busy = false
+
+    for j in 0..<sb.nparams
+        val p = sb.param(j).ix()
+        val a = given[usize(j)].ix()
+        val here = c.w_out[b][a] || early.contains(a)
+
+        if !c.mem[p]
+            if here
+                m.plan.args.push(EaValue(a))
+            else
+                m.moves.push(EdgeMove(-1, c.home[a], NO_SLOT, p, false))
+                m.plan.args.push(EaTemp(0))
+                busy = true
+        elif !c.sites.reads[p].is_empty() && !(c.spilled[a] && c.home[a] == c.home[p])
+            m.moves.push(EdgeMove(if here then i64(a) else -1, c.home[a], c.home[p], p, false))
+            busy = true
+
+    if !busy
+        c.edges.push(m.plan)
+        return true
+
+    // What is in registers where the edge starts: what lives on, and what is moved from one.
+    m.readers = buf_filled(nv, 0)
+    m.stays = buf_filled(nv, false)
+
+    for v in 0..<nv
+        if c.w_in[to][v] then m.stays[v] = true
+
+    for x in m.plan.args
+        x match
+            EaValue(v) -> m.stays[v] = true
+            EaTemp(_) -> ()
+
+    var held: Buf[usize] = buf()
+
+    for v in 0..<nv
+        if m.stays[v] then held.push(v)
+
+    for x in m.moves
+        if x.reg < 0
+            m.readers[x.from] += 1
+        elif !m.stays[usize(x.reg)] && !held.contains(usize(x.reg))
+            held.push(usize(x.reg))
+
+    for v in held
+        m.cnt[key_of(c, &m, v)] += 1
+
+    loop
+        if stores(c, &m) || copies(c, &m) then continue
+
+        if !waiting(&m) then break
+
+        if untangle(c, &m) then continue
+
+        relieve(f, c, &m, to)
+        return false
+
+    // Everything left is fetched for a parameter in a register.
+    var t = 0
+
+    for j in 0..<sb.nparams
+        val p = sb.param(j).ix()
+
+        if c.mem[p] then continue
+
+        m.plan.args[t] match
+            EaTemp(_) ->
+                val got = fetched(c, &m, p)
+
+                if got < 0
+                    c.mem[p] = true
+                    return false
+
+                m.plan.args[t] = EaTemp(usize(got))
+            EaValue(_) -> ()
+
+        t += 1
+
+    c.edges.push(m.plan)
+    true
+end planEdge
+
+// Whether a move into a slot is still to be made.
+private waiting(m: *Making) -> bool
+    for x in m.moves
+        if !x.done && x.to != NO_SLOT then return true
+
+    false
+
+// Every store into a slot nothing still reads. Whether there was one.
+private stores(c: *Spill, m: *Making) -> bool
+    var any = false
+
+    for k in 0..<m.moves.len()
+        val x = m.moves[k]
+
+        if x.done || x.to == NO_SLOT || x.reg < 0 || m.readers[x.to] > 0 then continue
+
+        m.plan.steps.push(EsStore(usize(x.reg), x.to))
+        finish(m, k)
+        let_go(c, m, usize(x.reg))
+        any = true
+
+    any
+
+// Every move from slot to slot whose target nothing still reads, while a register is free: one fetch serves
+// all that go from one slot. Whether there was one.
+private copies(c: *Spill, m: *Making) -> bool
+    var any = false
+
+    for k in 0..<m.moves.len()
+        val x = m.moves[k]
+
+        if x.done || x.to == NO_SLOT || x.reg >= 0 || m.readers[x.to] > 0 then continue
+
+        val key = usize(c.cls.bank[holder(m, x.from)]) * 2
+
+        if m.cnt[key] >= c.cls.cap(key) then continue
+
+        val t = temp(m, holder(m, x.from), false)
+
+        m.plan.steps.push(EsFetch(t, x.from))
+
+        for o in k..<m.moves.len()
+            val y = m.moves[o]
+
+            if y.done || y.to == NO_SLOT || y.reg >= 0 || y.from != x.from || m.readers[y.to] > 0 then continue
+
+            m.plan.steps.push(EsKeep(t, y.to))
+            finish(m, o)
+
+        any = true
+
+    any
+
+// The temporary parameter `p`'s argument is in, fetched from its slot now unless it was for another; -1 where
+// no register of its part is free.
+private fetched(c: *Spill, m: *Making, p: usize) -> i64
+    var from = NO_SLOT
+
+    for x in m.moves
+        if x.to == NO_SLOT && x.param == p then from = x.from
+
+    for st in m.plan.steps
+        st match
+            EsFetch(t, s) -> if s == from && m.plan.kept[t] == c.cls.across[p] && stays_in(m, t) then return i64(t)
+            _ -> ()
+
+    val key = c.cls.key(p)
+
+    if m.cnt[key] >= c.cls.cap(key) then return -1
+
+    val t = temp(m, holder(m, from), c.cls.across[p])
+
+    m.plan.steps.push(EsFetch(t, from))
+    m.cnt[key] += 1
+
+    for k in 0..<m.moves.len()
+        val x = m.moves[k]
+
+        if !x.done && x.to == NO_SLOT && x.from == from && c.cls.across[x.param] == c.cls.across[p] then finish(m, k)
+
+    i64(t)
+
+// Whether temporary `t` was fetched for a parameter in a register, not to go on into a slot.
+private stays_in(m: *Making, t: usize) -> bool
+    for st in m.plan.steps
+        st match
+            EsKeep(u, _) -> if u == t then return false
+            _ -> ()
+
+    true
+
+// Nothing can go: slots wait for each other, or a move from slot to slot for a register. Makes way: fetches
+// what a parameter in a register wants from a slot that is waited for, else puts such a slot's content in a
+// slot of the edge's own, else puts a value waiting in a register there and frees it. False where none can be
+// done.
+private untangle(c: *Spill, m: *Making) -> bool
+    for k in 0..<m.moves.len()
+        val x = m.moves[k]
+
+        if x.done || x.to == NO_SLOT || m.readers[x.to] == 0 then continue
+
+        val first = usize(c.cls.bank[holder(m, x.to)]) * 2
+
+        for o in 0..<m.moves.len()
+            val y = m.moves[o]
+
+            if y.done || y.to != NO_SLOT || y.from != x.to then continue
+
+            val key = c.cls.key(y.param)
+            // A register of the first part stays free for the moves from slot to slot that are left.
+            val spare: u32 = if key == first then 1 else 0
+
+            if m.cnt[key] + spare < c.cls.cap(key)
+                fetched(c, m, y.param)
+                return true
+
+        if m.cnt[first] >= c.cls.cap(first) then continue
+
+        val at = own_slot(m, holder(m, x.to))
+        val t = temp(m, holder(m, x.to), false)
+
+        m.plan.steps.push(EsFetch(t, x.to))
+        m.plan.steps.push(EsKeep(t, at))
+        redirect(m, x.to, at)
+        return true
+
+    // No register is free: a value that only waits to be stored gives one up.
+    for x in m.moves
+        if x.done || x.to == NO_SLOT || x.reg < 0 || m.stays[usize(x.reg)] then continue
+
+        val v = usize(x.reg)
+
+        // One of a part no move from slot to slot goes through frees nothing they want.
+        if key_of(c, m, v) % 2 != 0 then continue
+
+        val at = own_slot(m, v)
+
+        m.plan.steps.push(EsStore(v, at))
+
+        for k in 0..<m.moves.len()
+            var y = m.moves[k]
+
+            if y.done || y.reg != i64(v) then continue
+
+            y.reg = -1
+            y.from = at
+            m.moves[k] = y
+            m.readers[at] += 1
+
+        let_go(c, m, v)
+        return true
+
+    false
+end untangle
+
+// Makes every move still to be made from slot `from` one from slot `at`.
+private redirect(m: *Making, from: usize, at: usize)
+    for k in 0..<m.moves.len()
+        var y = m.moves[k]
+
+        if y.done || y.reg >= 0 || y.from != from then continue
+
+        y.from = at
+        m.moves[k] = y
+        m.readers[at] += 1
+        m.readers[from] -= 1
+
+// Gives block `to` one more free register for a move from slot to slot on an edge into it: it starts with one
+// fewer value in the registers a call destroys, or, where it already does and what is passed fills them
+// still, a parameter that is passed one of them is kept in memory.
+private relieve[L: Level](f: &Func[L], c: *Spill, m: *Making, to: usize)
+    val sb = f.block_at(BlockId(u32(to)))
+
+    for x in m.moves
+        if x.done || x.to == NO_SLOT then continue
+
+        val bank = usize(c.cls.bank[holder(m, x.to)])
+
+        if !c.tight[to][bank]
+            c.tight[to][bank] = true
+            return
+
+        var t = 0
+
+        for j in 0..<sb.nparams
+            val p = sb.param(j).ix()
+
+            if c.mem[p] then continue
+
+            val passed = m.plan.args[t]
+
+            t += 1
+            passed match
+                EaValue(v) ->
+                    if key_of(c, m, v) == bank * 2
+                        c.mem[p] = true
+                        return
+                EaTemp(_) -> ()

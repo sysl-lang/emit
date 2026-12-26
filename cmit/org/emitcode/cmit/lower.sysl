@@ -1,0 +1,894 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fenv.{RoundingMode, NearestEven, Upward, Downward, TowardZero}
+import sysl.slices.sort_stable_by_key
+import sh.sysl.parsing.{Report, Span, error, report}
+import sysl.text.str_builder
+import org.emitcode.ir as ir
+
+// Lowering: a checked translation unit becomes an EMIT IR module (`docs/cmit.md`).
+//
+// **Lowering reads what the checker decided and states the C abstract machine directly.** Every
+// local lives in a stack slot and every use of it is a load or a store; C's undefined behaviour is
+// the IR's poison, or a trap at the C location under `-fcheck`; C's structure stays structure
+// (`if`, `loop` and `block` regions), except in a function holding a `goto`, whose statements are
+// plain blocks. Every layout states its offsets, size and alignment, taken from the checker's
+// tables. What cmit cannot lower yet is refused by name, at its place, with
+// `cmit cannot lower <what> yet`.
+
+// What changes how a program is lowered.
+struct LowerOptions
+    // `-fcheck`: every arithmetic undefined behaviour traps at its C location.
+    check: bool = false
+    // `-fwrapv`: signed `+ - *` and negation wrap.
+    wrapv: bool = false
+end LowerOptions
+
+// The module lowering made, and every diagnostic: the parser's, the checker's and lowering's own. A
+// module is only made from a unit that checked cleanly, and it is only good when `ok`.
+struct Lowered
+    m: &ir.Module
+    report: Report
+    checked: Checked
+
+    ok(self) -> bool = !self.report.has_errors()
+
+    rendered(self) -> string = shown_text(self.report.render_in(self.checked.parsed.sources.set))
+
+    // Each diagnostic as `file:line:col: message`, one a line.
+    diagnostics(self) -> string
+        var b = str_builder()
+
+        for i in 0..<self.report.len()
+            if i > 0 then b.push("\n")
+
+            b.push(s"${self.checked.parsed.sources.where(self.report.at(i).span.start)}: ${self.report.at(i).message}")
+
+        shown_text(b.finish())
+    end diagnostics
+end Lowered
+
+// `c` lowered with `opts`. A unit with an error before lowering gets no functions.
+lower(c: Checked, opts: LowerOptions = LowerOptions()) -> Lowered
+    val t = c.checker.tables.target
+    val m = ir.new_module(u32(t.ptr_size * 8))
+    var r = c.report()
+
+    if r.has_errors() then return Lowered(m, r, c)
+
+    var l = new_lowerer(c, m, opts)
+
+    l.unit()
+    r.absorb(l.report)
+    Lowered(m, r, c)
+end lower
+
+// `text`, read as the file `name`, checked and lowered.
+lower_text(name: string, text: string, opts: LowerOptions = LowerOptions(), target: Target = default_target()) -> Lowered =
+    lower(check_text(name, text, target), opts)
+
+// -- the lowerer ----------------------------------------------------------------------------------
+
+// A value as an expression gives it: the IR value and its C type, after lvalue conversion (arrays
+// and functions are pointers by then; a bit-field read has its promoted type). A struct or union is
+// the address of its bytes. `void` has no value (`NO_VALUE`). A complex number is two values, its
+// real part `v` and its imaginary part `im`, each of the corresponding real type's IR type (D441); an
+// imaginary one is its one value.
+struct V
+    v: ir.ValueId
+    ty: CType
+    im: ir.ValueId = NO_VALUE
+
+val NO_VALUE = ir.ValueId(0xffffffff)
+
+// An lvalue: where its object is, its type, and for a bit-field the bytes holding it.
+struct LV
+    addr: ir.ValueId
+    ty: CType
+    // A bit-field: `addr` is the first byte holding a bit of it; `bytes` of them are accessed, the field
+    // `shift` bits up from the first, `width` bits wide. A volatile one's are its access unit's (`bit_lv`).
+    bf: Option[BitField] = None
+    // The alignment the object is at, where a packed record puts it below its type's; 0 for its type's.
+    align: u64 = 0
+    // Whether reading the object before it is written is undefined, so a load of it may give poison: it is
+    // a named automatic object whose address is never taken (§6.3.2.1p2). Any other object may hold
+    // bytes C calls unspecified, and a load of it is a `load.indet` (D2353).
+    certain: bool = false
+    // A lane of a vector: the type of the vector at `addr`, and the lane's index. Reading it reads the vector,
+    // and writing it writes the vector with that lane replaced.
+    lane: Option[(CType, ir.ValueId)] = None
+end LV
+
+struct BitField
+    bytes: u64
+    shift: u64
+    width: u64
+    // What one volatile access of it moves (`Tables.volatile_unit`, D2310): `unit` bytes, starting
+    // `before` bytes ahead of the first byte holding a bit of it. `unit` is 0 where it takes several.
+    unit: u64 = 0
+    before: u64 = 0
+
+// Where a C `break` and `continue` go: the region each leaves, or, from a loop or a `switch` of plain
+// blocks, the block each branches to. Of the two for either, one at most is there.
+struct Jumps
+    brk: Option[ir.RegionId]
+    cont: Option[ir.RegionId]
+    brk_block: Option[ir.BlockId]
+    cont_block: Option[ir.BlockId]
+    // How many variable-length arrays are in scope where each lands (`Lowerer.vlas`): a jump gives
+    // back the storage of every one declared past that.
+    brk_vlas: usize = 0
+    cont_vlas: usize = 0
+    // How many expression regions (`Lowerer.expr_regions`) each lands inside.
+    brk_regions: int = 0
+    cont_regions: int = 0
+    // How many slots that end with their block are held (`Lowerer.held`) where each lands: a jump ends
+    // every one made since.
+    brk_slots: usize = 0
+    cont_slots: usize = 0
+
+// The `switch` being lowered: the block for each case label and for `default`, by the label's
+// statement.
+struct SwitchBlocks
+    cases: Map[&StmtKind, ir.BlockId]
+
+struct Lowerer
+    c: Checked
+    m: &ir.Module
+    opts: LowerOptions
+    report: Report
+    tables: TypeTables
+    t: Target
+    // The IR function of each name, and the IR global of each file-scope object's name.
+    funcs: Map[string, ir.FuncId]
+    globals: Map[string, ir.GlobalId]
+    // Each block-scope static object's global, by symbol.
+    statics: Map[usize, ir.GlobalId]
+    // The global each distinct string literal is, by its bytes.
+    strings: Map[string, ir.GlobalId]
+    // The global each compound literal with static storage is, by its node's identity: a macro gives the
+    // literals it expands to one span, and each is an object of its own (§6.5.2.5p6).
+    literals: Map[&ExprKind, ir.GlobalId]
+    // The layout of each record, by its index, and of each array, by its name.
+    record_layouts: Map[usize, ir.LayoutId]
+    array_layouts: Map[string, ir.LayoutId]
+    // The function being lowered: its builder, its C return type, each local's slot by symbol and each
+    // struct parameter's address, its `sret` destination, whether the statement being lowered is plain
+    // blocks (all of a function holding a `goto`, and what a `case` label is jumped into), its labels'
+    // blocks.
+    b: ir.Builder
+    fname: string
+    ret: CType
+    slots: Map[usize, ir.SlotId]
+    locals: Map[usize, ir.ValueId]
+    sret: ir.ValueId
+    flat: bool
+    labels: Map[string, ir.BlockId]
+    // Whether the current block can still take operations: false after a terminator.
+    open: bool
+    jumps: Jumps
+    switch_blocks: Option[SwitchBlocks]
+    // Variable-length arrays (`lower_vla.sysl`): the slot holding each evaluated size, by its index
+    // in `TypeTables.dims`; the mark taken before each array in scope here, outermost first; and how
+    // many are in scope at each label of a function of plain blocks.
+    dim_slots: Map[usize, ir.SlotId]
+    vlas: Buf[ir.ValueId]
+    label_vlas: Map[string, usize]
+    // The functions of the complex runtime the unit calls (`complex_rt.sysl`), each defined once the
+    // unit's own are.
+    runtime: Buf[string]
+    // Whether `FENV_ACCESS` is on (D550): at file scope, where the pragma last left it, and where the
+    // operation being lowered stands. On, every floating operation is `dyn observe`, a relational
+    // comparison signals, and a constant is folded only where folding raises nothing.
+    file_strict: bool = false
+    strict: bool = false
+    // The constant rounding mode `FENV_ROUND` establishes (C23 §7.6.2), at the same two places; `None`
+    // where an operation rounds in the mode in force as the program runs. A floating operation carries it,
+    // and a call of a function it bears on runs with it in force (`affected_call`).
+    file_round: Option[RoundingMode] = None
+    round: Option[RoundingMode] = None
+    // How many `if` regions of `&&`, `||` and `?:` the operation being lowered is inside: a statement
+    // expression's jump may leave such a region only where it ends in a region of its own (D832).
+    expr_regions: int = 0
+    // While an initializer is flattened (`leaves`): every array around the subobject now being
+    // initialized, outermost first, as how many of its elements a designator range takes (1 for none),
+    // how long one is, and where the highest of those begins. The ranges of the first `range_fixed` hold
+    // for every item of the lists inside them.
+    range_path: Buf[(u64, u64, u64)] = buf()
+    range_fixed: usize = 0
+    // Whether the function holds a `goto`: its labels are then blocks of their own, which any of its
+    // statements may be reached through.
+    gotos: bool = false
+    // The function being lowered; its labels whose addresses are taken, each one's number its place; the
+    // block every `goto *` goes to, which ends in the function's `br.label`, once one is lowered; and, where
+    // those labels are not all in the scope of as many variable-length arrays, the slot a `goto *` leaves
+    // the stack's place for the labels in the scope of `n` in (D2460).
+    fid: ir.FuncId = ir.FuncId(0)
+    taken: Buf[string] = buf()
+    dispatch: Option[ir.BlockId] = None
+    star_marks: Map[usize, ir.SlotId] = map()
+    // The slots that end with a block being lowered, outermost block first (`lower_life.sysl`).
+    held: Buf[ir.SlotId] = buf()
+    // In a function with a `goto`: the number of each block, `for` and statement expression's block; the
+    // numbers of those each label is in, outermost first; and those being lowered, outermost first, each
+    // with how many slots were held where it began.
+    scope_ids: Map[&StmtKind, usize] = map()
+    scope_count: usize = 0
+    label_scopes: Map[string, Buf[usize]] = map()
+    scopes: Buf[(usize, usize)] = buf()
+    // Whether the unit's code touches bytes C does not say it accesses, beside a bit-field, which leaves its
+    // `restrict` parameters unpromised (`lower_restrict.sysl`).
+    touches_more: bool = false
+    // The layout of an argument nothing is passed of (`nothing_layout`), once one is.
+    nothing: Option[ir.LayoutId] = None
+    // Where the expression statement being lowered is a call that does not return, that call's place: it ends the
+    // block, and what follows is lowered only where a label is (`call_ends`).
+    last_call: Option[Span] = None
+    // The chance that each `&&` and `||` a hint was given of is true, by its node's identity (`lower_hints.sysl`).
+    leans: Map[&ExprKind, u32] = map()
+end Lowerer
+
+// Until its first function, the lowerer's builder writes to a function no module holds.
+new_lowerer(c: Checked, m: &ir.Module, opts: LowerOptions) -> Lowerer
+    val idle = ir.new_function("", m.sig([], [], false, ir.CvC), ir.LkInternal, [])
+
+    Lowerer(c, m, opts, report(), c.checker.tables, c.checker.tables.target, map(), map(), map(), map(), map(), map(), map(),
+        ir.Builder(m, idle, idle.entry(), ir.NOWHERE), "", t_void(), map(), map(), NO_VALUE, false, map(), false,
+        Jumps(None, None, None, None), None, map(), buf(), map(), buf())
+
+impl Lowerer
+    // -- diagnostics and locations --------------------------------------------------------------
+
+    // Refuses `what` at `at`: `cmit cannot lower <what> yet`.
+    // Said once for each place.
+    nyi(*self, at: Span, what: string)
+        val message = s"cmit cannot lower ${what} yet"
+
+        for i in 0..<self.report.len()
+            if self.report.at(i).span.start == at.start && self.report.at(i).message == message then return
+
+        self.report.add(error(at, message))
+    end nyi
+
+    // The IR location of `offset`: the file, line and column the checker presumes there.
+    loc_of(self, offset: usize) -> (u32, u32, u32)
+        val set = self.c.parsed.sources.set
+
+        set.presumed(offset) match
+            Some(p) -> (self.m.file(shown_text(p.name)), u32(p.line), u32(p.col))
+            None -> (0, 0, 0)
+
+    // The following operations come from `offset`.
+    at(*self, offset: usize)
+        val (f, line, col) = self.loc_of(offset)
+
+        self.b.locate_in(f, line, col)
+
+    // Where the operator `op` is written after `from` (the end of its left operand), skipping white
+    // space, comments and closing parentheses; `fallback` — the right operand's start — when it is not
+    // found there, as inside a macro's expansion. The operator's place is where a trap reports, as
+    // clang's does.
+    op_at(self, from: usize, op: string, fallback: usize) -> usize
+        val set = self.c.parsed.sources.set
+        val fi = set.index_of(from) match
+            Some(i) -> i
+            None -> return fallback
+        val f = self.c.parsed.sources.files[fi]
+        val text = f.text.bytes
+        var i = from - f.base
+
+        while i < text.len
+            val ch = text[i]
+
+            if ch == u8(' ') || ch == u8('\t') || ch == u8('\n') || ch == u8('\r') || ch == u8(')') || ch == u8('\\')
+                i += 1
+            elif ch == u8('/') && i + 1 < text.len && text[i + 1] == u8('*')
+                i += 2
+
+                while i + 1 < text.len && !(text[i] == u8('*') && text[i + 1] == u8('/'))
+                    i += 1
+
+                i += 2
+            elif ch == u8('/') && i + 1 < text.len && text[i + 1] == u8('/')
+                while i < text.len && text[i] != u8('\n')
+                    i += 1
+            else
+                break
+
+        if i + op.len <= text.len && f.text[i..<i + op.len] == op then f.base + i else fallback
+    end op_at
+
+    // -- types ----------------------------------------------------------------------------------
+
+    signed(self, t: CType) -> bool = self.t.signed(self.tables.int_kind(t))
+
+    // The IR type of a scalar value of C type `t`: an integer of its width (`_Bool` is `i1`), `ptr`, or
+    // the float format the target gives a floating type — an imaginary type its one value's, a
+    // complex type each part's.
+    value_type(*self, t: CType, at: Span) -> ir.TypeId = t.kind match
+        TInt(Bool) -> self.m.int(1)
+        // A bit-precise type is EMIT's `iN` (D1625) at every width the checker lets a unit name: the
+        // target's `BITINT_MAXWIDTH` is the one limit (D1780).
+        TInt(BitInt(n, _)) -> self.m.int(n)
+        TInt(k) -> self.m.int(u32(self.t.size(k) * 8))
+        // Its underlying type's: `int` or `unsigned int`, or the type C23 lets it fix (D810).
+        TEnum(_) -> self.value_type(t_int_of(self.tables.int_kind(t)), at)
+        TPtr(_) -> self.m.ptr()
+        TFloat(k) -> self.float_type(k)
+        TComplex(k) -> self.float_type(k)
+        TComplexInt(_) -> self.value_type(part_type(t), at)
+        TImaginary(k) -> self.float_type(k)
+        TVector(_, _) -> self.vec_type(t, at)
+        _ -> self.m.ptr()
+
+    // The IR type of the floating type `k`: `f32` where the target holds it in binary32, else `f64`
+    // (`long double` is binary64 on Darwin arm64, a type of its own with `double`'s format).
+    float_type(*self, k: FloatKind) -> ir.TypeId = self.m.float(if self.t.single(k) then ir.F32 else ir.F64)
+
+    // The IR type a scalar of C type `t` has in memory: a `_Bool` is a byte, and a bit-precise type its
+    // container, the integer of its size (D1741): an `unsigned _BitInt(7)` is an `i8`, a `_BitInt(37)` an
+    // `i64`.
+    mem_type(*self, t: CType, at: Span) -> ir.TypeId
+        if self.tables.is_bool(t) then return self.m.int(8)
+
+        if is_bitint(t)
+            self.value_type(t, at)
+
+            return self.m.int(u32(self.size_of(t) * 8))
+
+        self.value_type(t, at)
+
+    // The size of `t`; `void`'s is 1, what arithmetic on a `void *` steps by (D2461).
+    size_of(self, t: CType) -> u64 = if is_void(t) then 1 else self.tables.size_of(t).unwrap_or(0)
+
+    align_of(self, t: CType) -> u32 = u32(self.tables.align_of(t))
+
+    // Whether values of `t` live only in memory: a struct, a union or an array.
+    is_aggregate(self, t: CType) -> bool = is_record(t) || is_array(t)
+
+    // Whether an object of `t` is described by a layout: an aggregate, a complex number, whose two parts no
+    // one IR type holds, or a vector with bytes past its lanes.
+    has_layout(self, t: CType) -> bool = self.is_aggregate(t) || is_complex(t) || self.is_padded_vector(t)
+
+    // Whether a value of type `t` crosses a call by its address, `byval` or `sret`: a struct or union, a complex
+    // integer, which clang passes as the struct of its two parts (D2531), or a large vector. Which registers or
+    // memory such a struct travels in is the target's to say.
+    crosses_in_memory(self, t: CType) -> bool = is_record(t) || is_complex_int(t) || self.by_address(t)
+
+    // What a field, an element or a global of C type `t` is in a layout.
+    elem_of(*self, t: CType, at: Span) -> ir.LElem
+        if is_record(t) || is_array(t) then return ir.LeLayout(self.layout_of(t, at))
+
+        if is_complex(t) then return ir.LeLayout(self.complex_layout(t))
+
+        if self.is_padded_vector(t) then return ir.LeLayout(self.vec_layout(t, at))
+
+        ir.LeType(self.mem_type(t, at))
+
+    // The layout of the struct, union or array `t`, made once. A record's fields are its members at
+    // their offsets — a union's all at 0 — with each byte bit-fields occupy as an `i8` of its own, so
+    // the layout says where every byte with a value is. An array is its elements.
+    layout_of(*self, t: CType, at: Span) -> ir.LayoutId
+        // An atomic struct or union padded or aligned past its own (D56) is its record inside a
+        // layout of the atomic size, `atomic.struct.c3`.
+        if is_atomic(t) && is_record(t) && (self.size_of(t) != self.size_of(unqual(t)) || self.align_of(t) != self.align_of(unqual(t)))
+            val inner = self.layout_of(unqual(t), at)
+            val key = s"atomic.${self.m.layouts[inner.ix()].name}"
+
+            self.array_layouts.get(key) match
+                Some(l) -> return l
+                None -> ()
+
+            var fields: Buf[ir.Field] = buf()
+
+            fields.push(ir.Field(ir.LeLayout(inner), 0))
+
+            val l = self.m.layout(ir.Layout(key, ir.ShStruct(fields), self.size_of(t), self.align_of(t)))
+
+            self.array_layouts.put(key, l)
+            return l
+
+        t.kind match
+            TRecord(id) ->
+                self.record_layouts.get(id) match
+                    Some(l) -> return l
+                    None -> ()
+
+                val r = self.tables.records[id]
+                var fields: Buf[ir.Field] = buf()
+                var bit_bytes: Map[u64, bool] = map()
+
+                for mb in r.members
+                    mb.width match
+                        Some(w) ->
+                            if w > 0 && mb.name != ""
+                                var k = mb.bit / 8
+
+                                while k * 8 < mb.bit + w
+                                    if bit_bytes.get(k) is None
+                                        bit_bytes.put(k, true)
+                                        fields.push(ir.Field(ir.LeType(self.m.int(8)), k))
+
+                                    k += 1
+                        None -> fields.push(ir.Field(self.elem_of(mb.ty, at), mb.offset))
+
+                val name = self.fresh_layout_name(s"${if r.is_union then "union" else "struct"}.${if r.tag == "" then "anon" else r.tag}")
+                val l = self.m.layout(ir.Layout(name, ir.ShStruct(sorted_fields(fields)), r.size, u32(r.align)))
+
+                self.record_layouts.put(id, l)
+                l
+            TArray(of, n, _) ->
+                val key = self.array_name(t)
+
+                self.array_layouts.get(key) match
+                    Some(l) -> return l
+                    None -> ()
+
+                val e = self.elem_of(of, at)
+                val l = self.m.layout(ir.Layout(key, ir.ShArray(n.unwrap_or(0), e), self.size_of(t), self.align_of(t)))
+
+                self.array_layouts.put(key, l)
+                l
+            _ -> ir.LayoutId(0)
+    end layout_of
+
+    // `a4.i32`, `a2.a3.i8`, `a3.struct.pair`: an array layout's name, from its count and element.
+    array_name(*self, t: CType) -> string = t.kind match
+        TArray(of, n, _) -> s"a${n.unwrap_or(0)}.${self.array_name(of)}"
+        TRecord(_) -> self.m.layouts[self.layout_of(t, Span(0, 0)).ix()].name
+        TComplex(_) | TComplexInt(_) -> self.m.layouts[self.complex_layout(t).ix()].name
+        TVector(of, n) -> s"v${n}.${self.array_name(of)}"
+        TInt(_) | TEnum(_) -> if self.tables.is_bool(t) then "i8" else ir.type_text(self.m, self.value_type(t, Span(0, 0)))
+        _ -> ir.type_text(self.m, self.value_type(t, Span(0, 0)))
+
+    // `stem`, or `stem.k` for the first `k` no layout has.
+    fresh_layout_name(self, stem: string) -> string
+        var name = stem
+        var k = 1
+
+        loop
+            var taken = false
+
+            for l in self.m.layouts
+                if l.name == name then taken = true
+
+            if !taken then return name
+
+            name = s"${stem}.${k}"
+            k += 1
+    end fresh_layout_name
+
+    // -- signatures -----------------------------------------------------------------------------
+
+    // Whether a value of C type `t` crosses a call — as an argument, a parameter or a result — as an
+    // `int` (D1742): a bit-precise integer narrower than `int`. Apple clang passes one so, though C does
+    // not promote it: extended to 32 bits by its sign in a register, and in a 4-byte slot on the stack,
+    // where a `char` or `short` is packed at its own size (D170).
+    crosses_as_int(self, t: CType) -> bool = is_bitint(t) && self.t.bits(self.tables.int_kind(t)) < self.t.int_size * 8
+
+    // The IR type a value of C type `t` crosses a call as.
+    wire_type(*self, t: CType, at: Span) -> ir.TypeId =
+        if self.crosses_as_int(t) then self.m.int(u32(self.t.int_size * 8)) else self.value_type(t, at)
+
+    // The value `v`, of C type `t`, as it crosses a call: extended to an `int` by its sign where it
+    // crosses as one; any other as it is.
+    to_wire(*self, t: CType, v: ir.ValueId) -> ir.ValueId =
+        if self.crosses_as_int(t) then self.resize(v, self.signed(t), u32(self.t.int_size * 8)) else v
+
+    // The value `v` that crossed a call as C type `t`, back at `t`'s width: an `int` wrapped to it, the
+    // bits above never trusted (D1628); any other as it is.
+    from_wire(*self, t: CType, v: ir.ValueId, at: Span) -> ir.ValueId =
+        if self.crosses_as_int(t) then self.b.trunc(ir.TrWrap, self.value_type(t, at), v) else v
+
+    // Whether an argument of the struct or union type `t` has bytes, all of them padding (GNU's struct of
+    // unnamed bit-fields alone): Darwin arm64 passes nothing of it, as of one with no bytes (D2496).
+    crosses_as_nothing(self, t: CType) -> bool = is_record(t) && self.size_of(t) > 0 && self.tables.holds_nothing(t)
+
+    // The layout such an argument goes `byval` as: no bytes, so that no register or slot is its.
+    private nothing_layout(*self) -> ir.LayoutId
+        self.nothing match
+            Some(l) -> return l
+            None -> ()
+
+        val l = self.m.layout(ir.Layout("nothing", ir.ShStruct(buf()), 0, 1))
+
+        self.nothing = Some(l)
+        l
+    end nothing_layout
+
+    // A parameter or result of C type `t`: its IR type and how it travels — an integer narrower than
+    // `int` says how it widens (as its promotion would), a bit-precise one is an `int`, a struct or
+    // union goes `byval` (or, as the result, `sret`).
+    param_of(*self, t: CType, at: Span, result: bool) -> (ir.TypeId, ir.PAttr)
+        // A transparent union travels as its first member does (D814), as clang passes it wherever it
+        // is an argument: after a prototype's `...` and through a declaration with none too.
+        if !result
+            self.tables.transparent_first(t) match
+                Some(first) -> return self.param_of(first, at, false)
+                None -> ()
+
+        if is_record(t)
+            val l = if !result && self.crosses_as_nothing(t) then self.nothing_layout() else self.layout_of(t, at)
+
+            return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
+
+        if self.by_address(t)
+            val l = self.vec_layout(t, at)
+
+            return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
+
+        if is_complex_int(t) then
+            val l = self.complex_layout(t)
+
+            return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
+
+        val ty = self.value_type(t, at)
+
+        // A bit-precise integer narrower than `int` travels as an `int` (`crosses_as_int`); a wider one
+        // unmarked, the bits above its width unspecified, its receiver assuming nothing of them (D1628).
+        if self.crosses_as_int(t) then return (self.m.int(u32(self.t.int_size * 8)), ir.PaNone)
+
+        if is_integer(t)
+            val bits = self.m.int_bits(ty)
+
+            if u64(bits) < self.t.int_size * 8 then return (ty, if self.signed(t) then ir.PaSext else ir.PaZext)
+
+        (ty, ir.PaNone)
+    end param_of
+
+    // The IR signature of the C function type `ft`: its parameters, then, for a struct result, an
+    // `sret` destination first.
+    sig_of(*self, ft: CType, at: Span) -> ir.SigId = ft.kind match
+        TFunc(ret, params, v, _) -> self.sig_parts(uncv(ret), params, v, at)
+        _ -> self.sig_parts(t_void(), buf(), false, at)
+
+    // The signature of a function returning `ret` that takes `params`. A complex result is two
+    // results, and a complex parameter two parameters, its real part first — or one `byval` of its
+    // two parts where the platform passes the pair in memory whole (`FloatRegs`, D441). The last
+    // `extras` of them are the arguments a call lists after the `...`: what it passes a variadic
+    // function beyond its parameters, written out because a struct among them is passed by value
+    // (D420).
+    sig_parts(*self, ret: CType, params: Buf[CType], variadic: bool, at: Span, extras: u32 = 0) -> ir.SigId
+        var ps: Buf[ir.TypeId] = buf()
+        var pa: Buf[ir.PAttr] = buf()
+        var rs: Buf[ir.TypeId] = buf()
+        var ra: Buf[ir.PAttr] = buf()
+        var regs = FloatRegs(self.t.float_arg_regs())
+
+        // How clang passes an atomic struct, union or complex number is its own ABI question, left
+        // until a program needs it (D507).
+        var atomic_aggregate = is_atomic(ret) && (is_record(ret) || is_complex(ret))
+
+        for i in 0..<params.len()
+            if is_atomic(params[i]) && (is_record(params[i]) || is_complex(params[i])) then atomic_aggregate = true
+
+        if atomic_aggregate then self.nyi(at, "an atomic struct, union or complex number as a parameter or result")
+
+        if self.crosses_in_memory(ret)
+            val (t, a) = self.param_of(ret, at, true)
+
+            ps.push(t)
+            pa.push(a)
+        elif is_complex(ret)
+            for _ in 0..<2
+                rs.push(self.value_type(ret, at))
+                ra.push(ir.PaNone)
+        elif !is_void(ret)
+            val (t, a) = self.param_of(ret, at, true)
+
+            rs.push(t)
+            ra.push(a)
+
+        for i in 0..<params.len()
+            val p = params[i]
+            // A complex number after the dots is listed as the aggregate it is passed as (D445).
+            val whole = regs.takes(self.tables, decayed(p)) || u64(i) + u64(extras) >= u64(params.len())
+
+            if is_complex(p)
+                if whole
+                    ps.push(self.m.ptr())
+                    pa.push(ir.PaByval(self.complex_layout(p)))
+                else
+                    for _ in 0..<2
+                        ps.push(self.value_type(p, at))
+                        pa.push(ir.PaNone)
+
+                continue
+
+            val (t, a) = self.param_of(decayed(p), at, false)
+
+            ps.push(t)
+            pa.push(a)
+
+        self.m.sig_at_call(ps.view(), pa.view(), rs.view(), ra.view(), variadic, ir.CvC, extras)
+    end sig_parts
+
+    // The IR function the C function `s` is, declared the first time it is asked for. Whatever asks
+    // first, a use in an initializer or its definition, its linkage is the one the unit gives it: one
+    // with no definition here is internal, which says nothing of it, or weak (D2493).
+    func_named(*self, s: &Sym, at: Span) -> ir.FuncId
+        val name = s.link_name()
+
+        self.funcs.get(name) match
+            Some(f) -> return f
+            None -> ()
+
+        val here = s.defined && !s.is_inline_definition()
+        val linkage = if self.is_weak(s, here) then ir.LkWeak elif here && s.linkage != Linkage.Internal then ir.LkExport else ir.LkInternal
+        val f = self.m.func(name, self.sig_of(s.ty, at), linkage)
+
+        self.promise_effects(f, s, here)
+        self.funcs.put(name, f)
+        f
+    end func_named
+
+    // Whether the symbol of `s`, which this unit defines or not as `here` says, is weak: `weak_import`
+    // is of one defined elsewhere.
+    is_weak(self, s: &Sym, here: bool) -> bool = s.weak_seen || (s.weak_import && !here)
+
+    // -- the unit -------------------------------------------------------------------------------
+
+    // Every file-scope definition, in order: the functions first get their names, so a call before a
+    // definition names the function it defines.
+    unit(*self)
+        for x in self.c.parsed.unit.items
+            x match
+                ExtFunc(f) ->
+                    val name = decl_name(f.decl)
+
+                    self.c.lookup(name) match
+                        Some(s) ->
+                            if !s.is_inline_definition() then self.func_named(s, f.span)
+                        None -> ()
+                ExtDecl(d) -> self.file_declaration(d)
+                // `FENV_ACCESS` bears on no initializer of static storage (F.8.4).
+                ExtPragma(p) -> if p.name == PnFenvRound then self.pragma(p)
+
+        for x in self.c.parsed.unit.items
+            x match
+                ExtFunc(f) ->
+                    self.strict = self.file_strict
+                    self.round = self.file_round
+                    self.function(f)
+                ExtDecl(_) -> ()
+                ExtPragma(p) ->
+                    self.strict = self.file_strict
+                    self.round = self.file_round
+                    self.pragma(p)
+                    self.file_strict = self.strict
+                    self.file_round = self.round
+
+        self.strict = false
+        self.round = None
+        self.define_runtime()
+        self.hooks()
+
+        for a in self.c.checker.aliases do self.alias(a)
+
+        if self.touches_more
+            for f in self.m.funcs
+                f.noalias = buf()
+    end unit
+
+    // Each function a `constructor` or `destructor` attribute asks to run around `main` (D2523), in the order
+    // they are defined in. An inline definition is emitted nowhere, so nothing here runs it.
+    private hooks(*self)
+        for x in self.c.parsed.unit.items
+            val (s, at) = x match
+                ExtFunc(f) ->
+                    self.c.lookup(decl_name(f.decl)) match
+                        Some(s) if !s.is_inline_definition() -> (s, f.span)
+                        _ -> continue
+                _ -> continue
+
+            for (priority, time) in [(s.ctor, ir.HkInit), (s.dtor, ir.HkFini)]
+                priority match
+                    Some(p) -> self.m.hooks.push(ir.Hook(time, self.func_named(s, at), p))
+                    None -> ()
+    end hooks
+
+    // The symbol `a` defined as another name of its target's (D2524), weak: the unit's own declaration of it
+    // where something uses that, and what it names in every fact but its linkage.
+    private alias(*self, a: Alias)
+        val name = a.alias match
+            Some(s) -> s.link_name()
+            None -> a.name
+
+        if a.target.kind == SymKind.Function
+            val t = self.func_named(a.target, a.target.span)
+            val s = self.m.func_at(t).sig
+            val f = self.funcs.get(name) match
+                Some(f) -> f
+                None -> self.m.func(name, s, ir.LkWeak)
+            val g = self.m.func_at(f)
+
+            g.sig = s
+            g.linkage = ir.LkWeak
+            g.alias = Some(t)
+        else
+            val t = self.global_named(a.target, a.target.span)
+            var g = self.m.globals[t.ix()]
+
+            g.name = name
+            g.init = None
+            g.pieces = None
+            g.section = ""
+            g.linkage = ir.LkWeak
+            g.alias = Some(t)
+
+            self.globals.get(name) match
+                Some(k) -> self.m.globals[k.ix()] = g
+                None -> self.m.global(g)
+    end alias
+
+    // Takes the standard pragma `p` where it stands (D550, D2756). `DEFAULT` is off, as clang has it.
+    pragma(*self, p: StdcPragma)
+        if p.name == PnFenvAccess then self.strict = p.state == PsOn
+
+        if p.name == PnFenvRound then self.round = constant_round(p.state)
+
+    // The environment a floating operation lowered here carries: the mode `FENV_ROUND` establishes, or
+    // else `dyn` where `FENV_ACCESS` is on and `rne` where it is off; its flags are observed where
+    // `FENV_ACCESS` is on (D550, D2756).
+    fenv(*self) -> ir.FpEnv =
+        ir.FpEnv(self.round.map(ir_round).unwrap_or(if self.strict then ir.RnDynamic else ir.RnNearestEven), self.strict, 0)
+
+    // Whether a floating operation here rounds to nearest and nothing observes it, as `rmw.fadd` does.
+    default_env(*self) -> bool = !self.strict && self.fold_round() == NearestEven
+
+    // The mode a constant folded here rounds in (`Checker.fold_round`).
+    fold_round(self) -> RoundingMode = self.round.unwrap_or(NearestEven)
+
+    // A file-scope declaration's objects, each defined here, tentatively or with an initializer, made a
+    // global; a declaration that only names one made elsewhere waits for a use.
+    file_declaration(*self, d: Declaration)
+        if d.specs.storage == "typedef" then return
+
+        for item in d.items
+            val idx = self.c.sym_declared(item.decl) match
+                Some(i) -> i
+                None -> continue
+            val s = self.c.sym(idx)
+
+            if s.kind != SymKind.Object then continue
+
+            // A `constexpr` object is in memory only where a use needs it there (D1842).
+            if s.is_constexpr && !s.materialise then continue
+
+            if !s.defined && d.specs.storage == "extern" then continue
+
+            if self.globals.get(s.link_name()) is Some(_)
+                // A later declaration may give the initializer a tentative one lacked.
+                if item.init is Some(init) then self.define_global(s.name, s, Some(init), d.span)
+
+                continue
+
+            self.define_global(s.name, s, item.init, d.span)
+    end file_declaration
+end Lowerer
+
+// The floating-point argument registers a call has left, counted as its arguments are taken in order,
+// to tell where a complex argument's two parts go. **A complex number is passed as its two parts,
+// one after the other**, which is where the platform's convention puts a pair of its real type —
+// in two registers, or in two stack slots once the registers are gone — but for one case: when one
+// register is left, the convention passes the pair in memory whole and gives the register up
+// (AAPCS64 §6.8.2 C.2–C.3: a homogeneous aggregate is never split), and `takes` answers true: that
+// argument travels `byval`, as the aggregate it is. Counting needs each earlier argument's share: one
+// for a real or imaginary floating value, two for a complex one, and a struct's or union's count of
+// floating members when it is a homogeneous aggregate of at most four (D441). A complex integer takes
+// none, and always travels as its aggregate (D2531).
+struct FloatRegs
+    left: u64
+
+    // Takes the registers the parameter of type `t` uses; whether it is a complex number that travels as
+    // its aggregate.
+    takes(*self, tables: TypeTables, t: CType) -> bool
+        if is_complex_int(t) then return true
+
+        if is_complex(t)
+            if self.left >= 2
+                self.left -= 2
+                return false
+
+            val split = self.left == 1
+
+            self.left = 0
+            return split
+
+        if is_floating(t) || is_imaginary(t)
+            if self.left > 0 then self.left -= 1
+
+            return false
+
+        homogeneous(tables, t) match
+            Some((n, _)) -> if n <= 4 then self.left = if self.left >= n then self.left - n else 0
+            None -> ()
+
+        false
+    end takes
+end FloatRegs
+
+// What a vector's size is added to in `homogeneous`'s second answer, which tells it from a float as large.
+private val VEC_KEY: u64 = 1024
+
+// How many floating or vector members the struct, union or array `t` is made of when it has no other and
+// they share one format, the second answer: a float's size, or, over `VEC_KEY`, a vector's, of 8 or 16
+// bytes, whatever its lanes. It is AAPCS64's homogeneous aggregate (§5.9.5.1), as clang reads it on
+// Darwin, where `long double` is `double`'s format. A complex member counts two, an array its length times
+// its element's; a union's count is its largest member's. A bit-field, being of an integer type, makes it
+// none, and so does an array of size 0; a zero-width bit-field is no member, and an empty record holds none,
+// so either leaves the rest homogeneous, as clang has it.
+homogeneous(tables: TypeTables, t: CType) -> Option[(u64, u64)]
+    val float = (k: FloatKind) -> if tables.target.single(k) then u64(4) else 8
+
+    t.kind match
+        TFloat(k) -> return Some((1, float(k)))
+        TImaginary(k) -> return Some((1, float(k)))
+        TComplex(k) -> return Some((2, float(k)))
+        TVector(_, _) ->
+            val n = tables.size_of(t).unwrap_or(0)
+
+            return if n == 8 || n == 16 then Some((1, VEC_KEY + n)) else None
+        TArray(of, len, _) ->
+            val n = len.unwrap_or(0)
+
+            if n == 0 then return None
+
+            return homogeneous(tables, of) match
+                Some((c, s)) -> Some((c * n, s))
+                None -> None
+        TRecord(id) ->
+            val r = tables.records[id]
+            var count: u64 = 0
+            var format: u64 = 0
+
+            if !r.complete then return None
+
+            for m in r.members
+                if tables.size_of(m.ty) == Some(u64(0)) && !holds_empty_array(tables, m.ty) then continue
+
+                val (c, s) = homogeneous(tables, m.ty) match
+                    Some(x) -> x
+                    None -> return None
+
+                if count > 0 && s != format then return None
+
+                format = s
+                count = if r.is_union then (if c > count then c else count) else count + c
+
+            return if count == 0 then None else Some((count, format))
+        _ -> return None
+end homogeneous
+
+// Whether an array of no elements, a flexible one among them, is anywhere in `t`.
+private holds_empty_array(tables: TypeTables, t: CType) -> bool = t.kind match
+    TArray(of, n, _) -> n.unwrap_or(0) == 0 || holds_empty_array(tables, of)
+    TRecord(id) ->
+        for m in tables.records[id].members
+            if holds_empty_array(tables, m.ty) then return true
+
+        false
+    _ -> false
+
+// A parameter's type as the function receives it: an array a pointer to its element, a function a
+// pointer to it (§6.7.5.3p7, p8).
+decayed(t: CType) -> CType = t.kind match
+    TArray(of, _, _) -> ptr_to(of)
+    TFunc(_, _, _, _) -> ptr_to(t)
+    _ -> unqual(t)
+
+// `fs` by offset, keeping the order of those at one offset.
+private sorted_fields(fs: Buf[ir.Field]) -> Buf[ir.Field]
+    var out = fs.copy()
+
+    sort_stable_by_key(out.view_mut(), fs.copy().into_view(), (f) -> f.offset)
+    out
+
+// The IR's name for the constant rounding mode `r`.
+ir_round(r: RoundingMode) -> ir.Round = r match
+    NearestEven -> ir.RnNearestEven
+    Upward -> ir.RnUp
+    Downward -> ir.RnDown
+    TowardZero -> ir.RnTowardZero

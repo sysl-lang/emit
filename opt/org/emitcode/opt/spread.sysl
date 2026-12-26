@@ -1,0 +1,534 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sysl.math.max
+import org.emitcode.ir.*
+
+// Spreading (`docs/optimizer.md § (c) Loops`, D2592–D2596): the body of a small innermost `loop` copied, at `-O2`, so
+// that its trips spend less on going round.
+//
+// **Whole** (D2592). A loop whose trips are known, few and small is written a trip at a time and no loop is left: each
+// trip's numbers are then constants. `unroll.sysl` does the same for the calls in a loop, at `-O1`.
+//
+// **Several trips at a time** (D2594). A loop that ends in a test of a counter against a limit it does not change
+// is written as
+//
+//     loop 'l (%i = %a, %s = %b) -> T {          if a trip and three more are certain to be made {
+//         BODY                                       loop 'l { BODY BODY BODY BODY; if not so again { break }; continue }
+//         %j = add %i, 1                   =>    }
+//         %c = cmp.sge %j, %n                    loop 'l (what is left) -> T { as it was }
+//         if %c { break 'l %t }
+//         continue 'l %j, %t
+//     }
+//
+// The first loop tests once for its four trips, and the counter's steps between them fold into the
+// addresses. The second is the loop the program wrote: it always has a trip to make, and gives the results, so
+// nothing is said about a loop that is wrong where the loop goes round fewer times, or never ends.
+//
+// **What is certain.** With the limit `n`, a step `d` up and `U` trips, the first loop goes on while `i` stands to
+// `n - U·d` as the test has it stand to `n`. Where `n - U·d` does not wrap, no step from such an `i` does,
+// and each of the `U` tests would have gone on; where it wraps, the first loop is not entered. For a test that
+// leaves at equality the steps are one and the trips left are `n - i`. The limit and the first number are
+// frozen for the guard: the program tests them only after its first trip, which may never end, so a
+// guard that branched on poison would be undefined behaviour the program did not have.
+//
+// **Judged** (D2595) by the session, like every copy the optimiser makes: the loops as they stand and the loops as
+// they would be are each optimised, and what one trip costs is compared. It must fall by an eighth. A
+// loop whose trips wait for one another through a slow operation (a sum of floats, a product, a pointer
+// followed) is not asked about: its time is theirs, and going round costs nothing beside it.
+
+// The trips at a time that are tried, the most first.
+private val AT_A_TIME: [2]u32 = [4, 2]
+
+// What a loop of a function may be written as, those not yet judged, the one to try next first.
+private struct Asked
+    loop_: InstId
+    forms: Buf[LoopForm]
+
+// Whether `loop` operation `i` of `f` is one whose body may be copied: the innermost, one block that ends in its one
+// `continue`, and nothing in it that calls, takes stack or names a block by its address.
+private copies_well(f: &Function, i: InstId) -> bool
+    val r = f.region_at(f.inst_at(i).region(0))
+
+    if r.blocks.len() != 1 then return false
+
+    f.last(r.entry()) match
+        Some(j) -> if f.inst_at(j).op != OpContinue(f.inst_at(i).region(0)) then return false
+        None -> return false
+
+    !goes_round_early(f, i) && only_plain(f, r.entry())
+
+// Whether no operation of block `b` of `f`, or inside one, is a loop, a call, or one of its activation's stack or labels.
+private only_plain(f: &Function, b: BlockId) -> bool
+    for i in f.block_at(b).insts
+        val x = f.inst_at(i)
+
+        val plain = x.op match
+            OpLoop -> false
+            OpCall(_) -> false
+            OpCallIndirect(_) -> false
+            OpTailCall(_) -> false
+            OpAlloca(_) -> false
+            OpStackSave -> false
+            OpStackRestore -> false
+            OpBrLabel -> false
+            _ -> x.nregions == 0 || is_structured(x.op)
+
+        if !plain then return false
+
+        for k in 0..<x.nregions
+            for c in f.region_at(x.region(k)).blocks
+                if !only_plain(f, c) then return false
+
+    true
+end only_plain
+
+// How `loop` operation `i` of `f` counts, where its body ends in a test of a counter against a limit it does not
+// change, just before the `continue`.
+stride_of(m: &Module, f: &Function, i: InstId) -> Option[Stride]
+    val r = f.inst_at(i).region(0)
+    val b = f.region_at(r).entry()
+    val is = f.block_at(b).insts
+
+    if is.len() < 3 then return None
+
+    val last = is[is.len() - 1]
+    val leave = is[is.len() - 2]
+    val on = leaves_on(f, leave, r)
+
+    if on.is_none() then return None
+
+    val c = f.value_at(on.unwrap()).def match
+        DResult(j, _) -> if f.inst_at(j).block == b then j else return None
+        _ -> return None
+
+    f.inst_at(c).op match
+        OpCmp(cc) ->
+            val x = counted(m, f, b, last, f.arg(c, 0), f.arg(c, 1), inverse_cc(cc), leave)
+
+            if x.is_some() then x else counted(m, f, b, last, f.arg(c, 1), f.arg(c, 0), swapped_cc(inverse_cc(cc)), leave)
+        _ -> None
+end stride_of
+
+// The test of number `x` against `limit` in body `b`, which goes on where `x` stands in `stay` to it, where `x` is a
+// parameter stepped by a constant the way the relation bounds, and `continue` `last` carries it on as
+// that parameter.
+private counted(m: &Module, f: &Function, b: BlockId, last: InstId, x: ValueId, limit: ValueId, stay: Cc, leave: InstId) -> Option[Stride]
+    val bits = m.int_bits(f.type_of(x))
+
+    if bits < 8 || bits > 64 || made_in(f, limit) == Some(b) then return None
+
+    val add = f.value_at(x).def match
+        DResult(j, _) -> j
+        _ -> return None
+    var param = NONE
+
+    for k in 0..<f.inst_at(last).args_len
+        if param == NONE && f.arg(last, k) == x then param = k
+
+    if param == NONE then return None
+
+    val p = f.block_at(b).param(param)
+    var step: i64 = 0
+
+    f.inst_at(add).op match
+        OpArith(k, mode) ->
+            val quiet = mode match
+                OvWrap -> true
+                OvPoison(_) -> true
+                _ -> false
+
+            if !quiet then return None
+
+            k match
+                ArAdd ->
+                    if f.arg(add, 0) == p then step = number_of(m, f, f.arg(add, 1), bits)
+                    else if f.arg(add, 1) == p then step = number_of(m, f, f.arg(add, 0), bits)
+                ArSub -> if f.arg(add, 0) == p then step = -number_of(m, f, f.arg(add, 1), bits)
+                ArMul -> ()
+        _ -> ()
+
+    // Every multiple of the step this pass writes is a number of the type, whichever way it is read.
+    if step == 0 || step > smax_of(bits) / 8 || step < -(smax_of(bits) / 8) then return None
+
+    val bounded = stay match
+        CcNe -> step == 1 || step == -1
+        CcSlt -> step > 0
+        CcSle -> step > 0
+        CcUlt -> step > 0
+        CcUle -> step > 0
+        CcSgt -> step < 0
+        CcSge -> step < 0
+        CcUgt -> step < 0
+        CcUge -> step < 0
+        CcEq -> false
+
+    if bounded then Some(Stride(leave, param, step, stay, limit)) else None
+end counted
+
+// The block value `v` of `f` is defined in, or `None` for a constant.
+private made_in(f: &Function, v: ValueId) -> Option[BlockId] = f.value_at(v).def match
+    DConst(_) -> None
+    DParam(b, _) -> Some(b)
+    DResult(i, _) -> Some(f.inst_at(i).block)
+
+// The constant `v` is, as a signed number of `bits` bits, at most 64; 0 where it is no constant or is past what a
+// step may be.
+private number_of(m: &Module, f: &Function, v: ValueId, bits: u32) -> i64
+    f.value_at(v).def match
+        DConst(c) -> m.const_at(c) match
+            CInt(_, w) ->
+                val u = w[0] & umax_of(bits)
+
+                if u <= u64(smax_of(bits)) then return i64(u)
+
+                // `u - 2^bits`, whose size is a number of the type but for the least one.
+                val size = umax_of(bits) - u + 1
+
+                if size <= u64(smax_of(bits)) then return -i64(size)
+
+                return 0
+            _ -> return 0
+        _ -> return 0
+
+// Whether a trip of `loop` operation `i` of `f` waits for the one before it through a slow operation (D2595): some
+// parameter but `counter` is carried on as a value worked out from itself by one.
+waits(f: &Function, i: InstId, counter: u32) -> bool
+    val b = f.region_at(f.inst_at(i).region(0)).entry()
+    val body = f.block_at(b)
+    val last = body.insts[body.insts.len() - 1]
+
+    for k in 0..<body.nparams
+        if k == counter then continue
+
+        var d = Derived(f, map())
+
+        d.known.put(u32(body.param(k)), QUICKLY)
+        d.block(b)
+
+        if d.of(f.arg(last, k)) == SLOWLY then return true
+
+    false
+end waits
+
+// How a value is worked out from a parameter: not at all, by quick operations alone, or by a slow one too.
+private val NOT_AT_ALL: u32 = 0
+private val QUICKLY: u32 = 1
+private val SLOWLY: u32 = 2
+
+// What is worked out from one parameter of a loop, by `ValueId`.
+private struct Derived
+    f: &Function
+    known: Map[u32, u32]
+
+    of(self, v: ValueId) -> u32 = self.known.get(u32(v)) match
+        Some(h) -> h
+        None -> NOT_AT_ALL
+
+    // `v` is worked out in way `how` as well.
+    adds(*self, v: ValueId, how: u32)
+        if how > self.of(v) then self.known.put(u32(v), how)
+
+    block(*self, b: BlockId)
+        for i in self.f.block_at(b).insts
+            val x = self.f.inst_at(i)
+            var how = NOT_AT_ALL
+
+            for v in self.f.args(i)
+                how = max(how, self.of(v))
+
+            if how != NOT_AT_ALL && slow(x.op) then how = SLOWLY
+
+            for k in 0..<x.nresults
+                self.adds(x.result(k), how)
+
+            for s in 0..<x.succ_len
+                val to = self.f.succ(i, s)
+                val given = self.f.succ_args(to)
+
+                for k in 0..<given.len
+                    self.adds(self.f.block_at(to.block).param(u32(k)), self.of(given[k]))
+
+            for k in 0..<x.nregions
+                for c in self.f.region_at(x.region(k)).blocks
+                    self.block(c)
+
+            // What a region gives is what the operation holding it gives.
+            val h = x.op match
+                OpYield -> self.f.region_at(region_with(self.f, i)).parent
+                OpBreak(r) -> self.f.region_at(r).parent
+                _ -> None
+
+            if h.is_some()
+                for k in 0..<x.args_len
+                    self.adds(self.f.inst_at(h.unwrap()).result(k), self.of(self.f.arg(i, k)))
+    end block
+end Derived
+
+// The region operation `i` of `f` is in.
+private region_with(f: &Function, i: InstId) -> RegionId = f.block_at(f.inst_at(i).block).region
+
+// Whether operation `op` takes several times as long as an addition.
+private slow(op: Op) -> bool = op match
+    OpArith(k, _) -> k == ArMul
+    OpDiv(_, _) -> true
+    OpFBin(_, _) -> true
+    OpFUn(_, _) -> true
+    OpFma(_) -> true
+    OpFToI(_, _, _, _) -> true
+    OpIToF(_, _, _) -> true
+    OpLoad(_, _, _, _) -> true
+    OpLoadAtomic(_, _, _, _) -> true
+    OpRmw(_, _, _, _) -> true
+    _ -> false
+
+// What the forms of a `loop` of `f`, operation `i`, that are to be tried are, the first first.
+forms_of(m: &Module, f: &Function, i: InstId, budget: Budget) -> Buf[LoopForm]
+    val out: Buf[LoopForm] = buf()
+
+    if !copies_well(f, i) then return out
+
+    var size: usize = 0
+
+    for j in f.block_at(f.region_at(f.inst_at(i).region(0)).entry()).insts
+        size += whole_size(f, j)
+
+    // A loop of more trips than its operations allow is not counted to the end.
+    val most = max(budget.whole / size, 2 * usize(AT_A_TIME[0]))
+    val trips = known_trips(m, f, i, u32(most))
+
+    if trips != 0 && usize(trips) * size <= budget.whole then out.push(LfWhole(trips))
+
+    val stride = stride_of(m, f, i)
+
+    // A loop of vectors, and the one that does the trips it leaves, are as they should be (D2569, D2596).
+    if stride.is_some() && !in_vectors(m, f, i) && !waits(f, i, stride.unwrap().param)
+        for by in AT_A_TIME
+            if usize(by) * size <= budget.spread && (trips == 0 || trips > 2 * by) then out.push(LfStrided(by, stride.unwrap()))
+
+    out
+end forms_of
+
+// How many operations form `form` of `loop` `i` of `f` adds to the loop as it stands.
+private added(f: &Function, i: InstId, form: LoopForm) -> usize = form match
+    LfKept -> 0
+    LfWhole(n) -> usize(n) * whole_size(f, i)
+    LfStrided(by, _) -> usize(by) * whole_size(f, i)
+
+// What a trip of the loop labelled `label` of `f` costs under `c`, or `None` where it has none: each operation in
+// it but those of a block that leaves the loop, which run once.
+loop_cost(m: &Module, f: &Function, c: Costs, label: string) -> Option[u64]
+    val costs = caller_costs(m, f, c)
+
+    for b in f.blocks
+        for i in b.insts
+            if f.inst_at(i).op == OpLoop && f.region_at(f.inst_at(i).region(0)).label == label
+                return Some(region_cost(f, costs, f.inst_at(i).region(0), f.inst_at(i).region(0)))
+
+    None
+
+private region_cost(f: &Function, costs: Buf[u64], r: RegionId, around: RegionId) -> u64
+    var cost: u64 = 0
+
+    for b in f.region_at(r).blocks
+        if leaves(f, b, around) then continue
+
+        for i in f.block_at(b).insts
+            cost += costs[i.ix()]
+
+            for k in 0..<f.inst_at(i).nregions
+                cost += region_cost(f, costs, f.inst_at(i).region(k), around)
+
+    cost
+end region_cost
+
+// Whether block `b` of `f` ends by leaving the loop of region `around`, which it is in.
+private leaves(f: &Function, b: BlockId, around: RegionId) -> bool = f.last(b) match
+    Some(i) -> f.inst_at(i).op match
+        OpRet -> true
+        OpTrap -> true
+        OpUnreachable -> true
+        OpBreak(t) -> t == around || !inside(f, t, around)
+        _ -> false
+    None -> false
+
+// Whether region `t` of `f` is in region `around`.
+private inside(f: &Function, t: RegionId, around: RegionId) -> bool
+    var at = t
+
+    loop
+        f.region_at(at).parent match
+            Some(i) -> at = region_with(f, i)
+            None -> return false
+
+        if at == around then return true
+
+// A function with its loops in some forms, `f`, the session that read it and what that session wrote, `g`. The loops of
+// both are labelled to be found again (`judged_label`).
+private struct Trial
+    f: &Function
+    s: &Session
+    g: &Function
+
+// Function `f`, whose loops are so labelled, as the session leaves it, or `None` where the session does not take it.
+private judged(pm: &Manager, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, globals: Buf[bool]) -> Option[Trial]
+    if !session_takes(f, forest) then return None
+
+    val s = session_on(pm.m, f, flow, dom, forest, pm.rules, pm.budget, pm.costs, globals, pm.audit, None)
+
+    Some(Trial(f, s, s.elaborate()))
+
+// The label each `loop` of `f` has, by the label it is judged under.
+private labels_of(f: &Function) -> Map[string, string]
+    var out: Map[string, string] = map()
+
+    for i in 0..<f.insts.len()
+        if f.insts[i].op == OpLoop then out.put(judged_label(InstId(u32(i))), f.region_at(f.insts[i].region(0)).label)
+
+    out
+
+// Gives each `loop` of `f` the label it is judged under.
+private mark(f: &Function)
+    for i in 0..<f.insts.len()
+        if f.insts[i].op == OpLoop then f.regions[f.insts[i].region(0).ix()].label = judged_label(InstId(u32(i)))
+
+// Gives each region of `f` that has a label of `labels` the program's label for it.
+private unmark(f: &Function, labels: Map[string, string])
+    for r in 0..<f.regions.len()
+        labels.get(f.regions[r].label) match
+            Some(own) -> f.regions[r].label = own
+            None -> ()
+
+// Whether what a trip costs when the loop makes `by` at a time, `now` for them all, is an eighth less than `was`, what
+// it costs one at a time (D2595).
+pays(was: u64, now: u64, by: u32) -> bool = now * 8 <= was * u64(by) * 7
+
+// Function `k` of `pm`'s module with the loops worth it written whole or several trips at a time, or `None` where
+// there is none. `globals` is which globals escape.
+spread_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[&Function]
+    val m = pm.m
+    val f = pm.func(k)
+    var any = false
+
+    if pm.budget.whole == 0 && pm.budget.spread == 0 then return None
+
+    for x in f.insts
+        // A region-holding operation this pass does not know could hold a `continue` it cannot see.
+        if x.nregions != 0 && !is_structured(x.op) then return None
+
+        if x.op == OpLoop then any = true
+
+    if !any then return None
+
+    val flow = pm.flow(k)
+    val dom = pm.dom(k)
+    var asked: Buf[Asked] = buf()
+
+    for i in 0..<f.insts.len()
+        if f.insts[i].op == OpLoop && flow.op_node[i] != NONE && dom.reached(flow.op_node[i])
+            val forms = forms_of(m, f, InstId(u32(i)), pm.budget)
+
+            if !forms.is_empty() then asked.push(Asked(InstId(u32(i)), forms))
+
+    if asked.is_empty() then return None
+
+    // The function as it stands is read itself and not a copy of it, so that where no loop is worth another form what the
+    // session wrote is what the `egraph` pass would (D2680).
+    val labels = labels_of(f)
+
+    mark(f)
+
+    val stands = judged(pm, f, flow, dom, pm.forest(k), globals)
+
+    unmark(f, labels)
+
+    if stands.is_none() then return None
+
+    val plain = stands.unwrap().g
+    // The trial of the loops in the forms `chosen`, where there was one.
+    var best = stands
+    var chosen: Buf[LoopForm] = buf_filled(f.insts.len(), LfKept)
+    var took: usize = 0
+    var at: usize = 0
+
+    // Each round tries the next form of every loop not settled, all of them at once, beside what is chosen.
+    while !asked.is_empty()
+        var trial = chosen.copy()
+        var tried: Buf[Asked] = buf()
+        var left: Buf[Asked] = buf()
+        var spent = took
+
+        for a in asked
+            if at < a.forms.len()
+                val more = added(f, a.loop_, a.forms[at])
+
+                // What there is no room for is passed over, and a smaller form of it may still have some.
+                if spent + more <= pm.budget.copied
+                    spent += more
+                    trial[a.loop_.ix()] = a.forms[at]
+                    tried.push(a)
+                else left.push(a)
+
+        at += 1
+
+        if !tried.is_empty()
+            val copy = with_forms(m, f, trial, true)
+            val copy_flow = flow_of(copy)
+            val copy_dom = dominators(copy_flow)
+            val got = judged(pm, copy, copy_flow, copy_dom, loop_forest(copy_flow, copy_dom), globals)
+            var taken: usize = 0
+
+            for a in tried
+                val form = a.forms[at - 1]
+
+                if got.is_some() && worth(m, pm.costs, plain, got.unwrap().g, a.loop_, form)
+                    chosen[a.loop_.ix()] = form
+                    took += added(f, a.loop_, form)
+                    taken += 1
+
+                    form match
+                        LfWhole(_) -> pm.whole += 1
+                        _ -> pm.spread += 1
+                else left.push(a)
+
+            if taken == tried.len() then best = got elif taken != 0 then best = None
+
+        asked = left
+    end while
+
+    best match
+        Some(t) ->
+            unmark(t.f, labels)
+            unmark(t.g, labels)
+            pm.keep_judged(k, t.f, globals, t.g, audited(pm, t.s))
+
+            if took == 0 then None else Some(t.f)
+        // Some of the forms tried together were taken and some were not: no session has read these.
+        None -> Some(with_forms(m, f, chosen, false))
+end spread_func
+
+// Whether `loop` `i`, as the session leaves it in `got`, is worth form `form`, `plain` holding it as it stood: written
+// whole, no loop is left; several trips at a time, a trip costs less.
+private worth(m: &Module, c: Costs, plain: &Function, got: &Function, i: InstId, form: LoopForm) -> bool
+    val now = loop_cost(m, got, c, judged_label(i))
+
+    // A loop the session takes apart by itself is left to it.
+    loop_cost(m, plain, c, judged_label(i)) match
+        Some(was) -> form match
+            LfKept -> false
+            LfWhole(_) -> now.is_none()
+            LfStrided(by, _) -> now.is_some() && pays(was, now.unwrap(), by)
+        None -> false
+
+// Every function of `m` with its loops spread where that is worth it, as at `-O2`, in place, each rewrite validated
+// (D1380); a refusal is a bug in EMIT and stops the program with its message.
+spread(m: &Module)
+    val pm = manager(m)
+
+    pm.budget = budget_of(O2)
+    pm.validation = validation_on()
+
+    val e = run_pass(pm, "spread")
+
+    if e != "" then panic(e)

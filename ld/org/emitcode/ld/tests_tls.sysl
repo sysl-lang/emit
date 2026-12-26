@@ -1,0 +1,252 @@
+module org.emitcode.ld
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.get_u64_le
+import org.emitcode.obj.{Object, Symbol, new_object, SkText, SkData, SkTData, SkTZero, Bind, BdGlobal, BdLocal, BdWeak, DfSection,
+                         DfUndefined, VsDefault}
+
+// Thread-locals through EMIT's linker (`docs/toolchain.md § Thread-locals`, D618, D619): every symbol of a
+// name thread-local or none; a descriptor per thread-local the link keeps, its first word bound to
+// `__tlv_bootstrap` and its third the image's offset in the template; a thread-local kind's slot holding
+// the descriptor's address; the sections, the header flag, the symbols and the fixups as the system's
+// tools read them; and programs run, on one thread and on several.
+
+private lib() -> Dylib = dylib(["printf", "_tlv_bootstrap", "pthread_create", "pthread_join"], ["tlv_thing"])
+
+private targets(inputs: Buf[Input]) -> string = resolve(inputs, lib()) match
+    Ok(r) -> r.targets.map((ts) -> ts.map((t) -> t match
+        TgPlace(i, s, off) -> s"${i}.${s}+${off}"
+        TgImport(k) -> s"import${k}"
+        _ -> "other").join(" ")).join(" | ")
+    Err(es) -> "errors: " + es.join("; ")
+
+// An object of one thread-local section of `n` bytes and symbol `y`.
+private tls_sym(y: Symbol) -> Object
+    var o = new_object()
+
+    o.sections.push(sec(SkTData, 8, 8))
+    o.symbols.push(y)
+    o
+
+private tl(name: string, b: Bind) -> Symbol = Symbol(name, DfSection(0, 0, 4), b, VsDefault, true)
+
+// -- resolution ----------------------------------------------------------------------------------------
+
+@test
+tls_a_thread_local_definition_resolves_as_any()
+    assert_eq(targets(inputs_of([obj_input("a.o", tls_sym(tl("x", BdGlobal))), obj_input("b.o", tls_sym(Symbol("x", DfUndefined, BdGlobal, VsDefault, true)))])), "0.0+0 | 0.0+0")
+    assert_eq(targets(inputs_of([obj_input("a.o", tls_sym(tl("x", BdLocal))), obj_input("b.o", tls_sym(tl("x", BdLocal)))])), "0.0+0 | 1.0+0")
+    assert_eq(targets(inputs_of([obj_input("a.o", tls_sym(tl("x", BdWeak))), obj_input("b.o", tls_sym(tl("x", BdGlobal)))])), "1.0+0 | 1.0+0")
+
+@test
+tls_a_name_thread_local_in_one_input_and_not_another_is_refused()
+    val t = tls_sym(tl("x", BdGlobal))
+    val plain = one_data(Symbol("x", DfUndefined, BdGlobal))
+
+    assert_eq(targets(inputs_of([obj_input("a.o", t), obj_input("b.o", plain)])), "errors: symbol 'x' is thread-local in a.o and not in b.o")
+    assert_eq(targets(inputs_of([obj_input("a.o", plain), obj_input("b.o", t)])), "errors: symbol 'x' is thread-local in b.o and not in a.o")
+    // Reported once, however many inputs disagree.
+    val use = tls_sym(Symbol("x", DfUndefined, BdGlobal, VsDefault, true))
+
+    assert_eq(targets(inputs_of([obj_input("a.o", plain), obj_input("b.o", t), obj_input("c.o", use)])), "errors: symbol 'x' is thread-local in b.o and not in a.o")
+
+private one_data(y: Symbol) -> Object
+    var o = new_object()
+
+    o.sections.push(sec(SkData, 8, 8))
+    o.symbols.push(y)
+    o
+
+@test
+tls_an_import_must_agree_and_is_never_thread_local()
+    assert_eq(targets(inputs_of([obj_input("a.o", one_data(Symbol("printf", DfUndefined, BdGlobal, VsDefault, true)))])),
+        "errors: symbol 'printf' is thread-local in a.o, and /usr/lib/libSystem.B.dylib's is not")
+    assert_eq(targets(inputs_of([obj_input("a.o", one_data(Symbol("tlv_thing", DfUndefined, BdGlobal, VsDefault, true)))])),
+        "errors: symbol 'tlv_thing' of /usr/lib/libSystem.B.dylib is thread-local, and the EMIT linker does not bind a thread-local import")
+    assert_eq(targets(inputs_of([obj_input("a.o", one_data(Symbol("tlv_thing", DfUndefined, BdGlobal)))])),
+        "errors: symbol 'tlv_thing' of /usr/lib/libSystem.B.dylib is thread-local, and the EMIT linker does not bind a thread-local import")
+
+// -- the link ------------------------------------------------------------------------------------------
+
+private val TWO = raw"""
+    _Thread_local int a = 7;
+    _Thread_local long z[2];
+    static _Thread_local char s = 3;
+    int *p(void) { return &a; }
+    long main(void) { z[1] = 5; return a + z[1] + s + *p(); }
+    """
+
+// Each descriptor's words, its bind, and where each thread-local kind's slot points.
+private descriptors(img: Image) -> string
+    val tv = img.outs[out_index(OTlv)]
+    var rows: Buf[string] = buf()
+
+    for k in 0..<tv.size / 24
+        val at = usize(24 * k)
+        val binds = img.fixups.view().count_where((f) -> f.out == u32(out_index(OTlv)) && f.off == u64(at) && f.bind && img.imports[usize(f.imp)].name == "_tlv_bootstrap")
+
+        rows.push(s"desc ${k}: key ${get_u64_le(tv.bytes.view()[at + 8..]).unwrap()} offset ${get_u64_le(tv.bytes.view()[at + 16..]).unwrap()} binds ${binds}")
+
+    for f in img.fixups
+        if f.out == u32(out_index(OGot)) && !f.bind && f.value >= tv.addr && f.value < tv.addr + tv.size
+            rows.push(s"got+${f.off} -> desc ${(f.value - tv.addr) / 24}")
+
+    rows.join("\n")
+
+@test
+tls_link_makes_a_descriptor_per_thread_local()
+    val img = link(inputs_of([c_input("t.c", TWO)]), lib(), LinkOptions()).unwrap()
+
+    // `a` at 0 and `s` at 4 of the data, `z` at 8, in the zeros after it.
+    assert_eq(descriptors(img), "desc 0: key 0 offset 0 binds 1\ndesc 1: key 0 offset 8 binds 1\ndesc 2: key 0 offset 4 binds 1\ngot+0 -> desc 0\ngot+8 -> desc 1\ngot+16 -> desc 2")
+    assert_eq(img.outs[out_index(OTlv)].align, 8)
+    assert_eq(img.outs[out_index(OTlv)].size, 72)
+    assert_eq(img.outs[out_index(OTData)].size, 5)
+    assert_eq(img.outs[out_index(OTZero)].size, 16)
+    assert_eq(img.outs[out_index(OTZero)].addr - img.outs[out_index(OTData)].addr, 8)
+    assert_eq(img.symbols.view().filter((y) -> y.name.contains("$tlv$init") || y.out == u32(out_index(OTlv))).map((y) -> s"${y.name} ${out_name(OUTS[usize(y.out)])} ${y.global}").join(", "),
+        "a tlv true, a$tlv$init tdata false, z tlv true, z$tlv$init tzero false, s tlv false, s$tlv$init tdata false")
+
+// A thread-local defined in one input and used from another shares one descriptor.
+@test
+tls_link_shares_a_descriptor_across_inputs()
+    val a = c_input("a.c", "_Thread_local int shared = 4;\nint get(void);\nint main(void) { shared += 1; return get() + shared; }\n")
+    val b = c_input("b.c", "extern _Thread_local int shared;\nint get(void) { return shared * 10; }\n")
+    val img = link(inputs_of([a, b]), lib(), LinkOptions()).unwrap()
+
+    assert_eq(descriptors(img), "desc 0: key 0 offset 0 binds 1\ngot+0 -> desc 0")
+    assert_eq(ran(inputs_of([a, b])), "exit 55\n")
+
+@test
+tls_link_refuses_a_thread_local_defined_nowhere()
+    var o = new_object()
+    var t = sec(SkText, 8, 4)
+
+    t.relocs.push(rel(0, 1, 6, 0))
+    t.relocs.push(rel(4, 1, 7, 0))
+    o.sections.push(t)
+    o.symbols.push(Symbol("main", DfSection(0, 0, 8), BdGlobal))
+    o.symbols.push(Symbol("gone", DfUndefined, BdWeak, VsDefault, true))
+    assert_eq(errors_of(link(inputs_of([obj_input("a.o", o)]), lib(), LinkOptions())),
+        "a.o: text+0x0: 'gone': tlv.page21 reaches a thread-local defined nowhere, which has no descriptor\na.o: text+0x4: 'gone': tlv.pageoff12 reaches a thread-local defined nowhere, which has no descriptor")
+
+@test
+tls_link_needs_the_bootstrap()
+    assert_eq(errors_of(link(inputs_of([c_input("t.c", TWO)]), dylib(["printf"], []), LinkOptions())),
+        "thread-local descriptors need '_tlv_bootstrap', which /usr/lib/libSystem.B.dylib does not export")
+    // A program with no thread-local needs none.
+    assert_eq(errors_of(link(inputs_of([c_input("t.c", "int main(void) { return 0; }\n")]), dylib(["printf"], []), LinkOptions())), "linked")
+
+// A pointer in a thread-local's image is a rebase, fixed before each thread's copy is made.
+@test
+tls_link_a_pointer_in_an_image_is_a_rebase()
+    val prog = "int g = 9;\n_Thread_local int *tp = &g;\nint main(void) { return *tp; }\n"
+    val img = link(inputs_of([c_input("t.c", prog)]), lib(), LinkOptions()).unwrap()
+
+    assert_eq(img.fixups.view().count_where((f) -> f.out == u32(out_index(OTData)) && !f.bind), 1)
+    assert_eq(ran(inputs_of([c_input("t.c", prog)])), "exit 9\n")
+
+// -- the executable ------------------------------------------------------------------------------------
+
+private lines_of(text: string, keys: []const string) -> string
+    var out: Buf[string] = buf()
+
+    for l in text.split("\n")
+        val t = l.trim()
+
+        for k in keys
+            if t.starts_with(k)
+                out.push(t)
+                break
+
+    out.join("\n")
+
+@test
+tls_exe_sections_and_header_as_otool_reads_them()
+    val got = with_exe(inputs_of([c_input("t.c", TWO)]), (exe) -> run_tool("otool", ["-l", "-v", "-h", exe]))
+
+    assert_eq(lines_of(got, ["sectname", "type S_THREAD", "MH_MAGIC_64"]), raw"""
+        MH_MAGIC_64    ARM64        ALL  0x00     EXECUTE    15       1072   NOUNDEFS DYLDLINK TWOLEVEL PIE MH_HAS_TLV_DESCRIPTORS
+        sectname __text
+        sectname __got
+        sectname __thread_vars
+        type S_THREAD_LOCAL_VARIABLES
+        sectname __thread_data
+        type S_THREAD_LOCAL_REGULAR
+        sectname __thread_bss
+        type S_THREAD_LOCAL_ZEROFILL""")
+
+@test
+tls_exe_fixups_as_dyld_reads_them()
+    val got = with_exe(inputs_of([c_input("t.c", TWO)]), (exe) -> run_tool("dyld_info", ["-fixups", exe]))
+    var rows: Buf[string] = buf()
+
+    for l in got.split("\n")
+        val f = l.fields()
+
+        if f.len == 5 && (f[3] == "bind" || f[3] == "rebase") then rows.push(s"${f[0]} ${f[1]} ${f[3]} ${if f[3] == "bind" then f[4] else "local"}")
+
+    // The slots are rebased to the descriptors; each descriptor's first word is bound.
+    assert_eq(rows.join("\n"), raw"""
+        __DATA_CONST __got rebase local
+        __DATA_CONST __got rebase local
+        __DATA_CONST __got rebase local
+        __DATA __thread_vars bind libSystem/__tlv_bootstrap
+        __DATA __thread_vars bind libSystem/__tlv_bootstrap
+        __DATA __thread_vars bind libSystem/__tlv_bootstrap""")
+
+// A thread-local is its descriptor, and its image `x$tlv$init`, local, as Apple's linker names them.
+@test
+tls_exe_symbols_as_nm_lists_them()
+    val got = with_exe(inputs_of([c_input("t.c", TWO)]), (exe) -> run_tool("nm", ["-m", exe]))
+
+    assert_eq(lines_of(got, ["0"]), raw"""
+        0000000100000000 (__TEXT,__text) [referenced dynamically] external __mh_execute_header
+        0000000100008000 (__DATA,__thread_vars) external _a
+        0000000100008048 (__DATA,__thread_data) non-external _a$tlv$init
+        0000000100000470 (__TEXT,__text) external _main
+        0000000100000450 (__TEXT,__text) external _p
+        0000000100008030 (__DATA,__thread_vars) non-external _s
+        000000010000804c (__DATA,__thread_data) non-external _s$tlv$init
+        0000000100008018 (__DATA,__thread_vars) external _z
+        0000000100008050 (__DATA,__thread_bss) non-external _z$tlv$init""")
+
+// -- running -------------------------------------------------------------------------------------------
+
+@test
+tls_exe_runs_on_one_thread()
+    assert_eq(ran(inputs_of([c_input("t.c", TWO)])), "exit 22\n")
+
+private val THREADS = raw"""
+    typedef struct _opaque_pthread_t *pthread_t;
+    int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
+    int pthread_join(pthread_t, void **);
+    int printf(const char *, ...);
+    _Thread_local int n = 10;
+    _Thread_local long big[3] = { 1, 2, 3 };
+    static _Atomic int arrived;
+    static long out[3];
+    static void *run(void *arg) {
+        long id = (long)arg;
+        long fresh = n == 10 && big[2] == 3;
+        arrived++;
+        while (arrived < 3) { }
+        n += (int)id;
+        big[2] *= id + 2;
+        out[id] = fresh * 1000 + n * 10 + big[2];
+        return 0;
+    }
+    int main(void) {
+        pthread_t t[3];
+        for (long i = 0; i < 3; i++) pthread_create(&t[i], 0, run, (void *)i);
+        for (int i = 0; i < 3; i++) pthread_join(t[i], 0);
+        printf("%ld %ld %ld %d %ld\n", out[0], out[1], out[2], n, big[2]);
+        return 0;
+    }
+    """
+
+// Three threads, each with its own fresh copies: the values prove distinct storage.
+@test
+tls_exe_runs_on_three_threads()
+    assert_eq(ran(inputs_of([c_input("t.c", THREADS)])), "exit 0\n1106 1119 1132 10 3\n")

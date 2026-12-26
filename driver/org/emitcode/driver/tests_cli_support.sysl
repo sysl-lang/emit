@@ -1,0 +1,144 @@
+module org.emitcode.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{read_bytes, remove_dir_all, remove_file, temp_dir, write_text}
+import sysl.text.{cstring, from_utf8_lossy, replace_all}
+import sysl.process.{fork, exit_now, InChild, InParent, Exited, Signalled, TimedOut}
+
+// The `cmit` command run as a process of its own (D190): this test process forks, the child moves to the
+// test's directory, points its standard output and standard error at two files, runs `cmit_main` — all
+// that `bin/cmit.sysl` runs — and exits with its status; the parent waits and reads the files back.
+
+private extern "dup2" c_dup2(from: int, to: int) -> int
+private extern "creat" c_creat(path: *u8, mode: u16) -> int
+private extern "close" c_close(fd: int) -> int
+private extern "chdir" c_chdir(path: *u8) -> int
+
+// What a run of `cmit` left: its status, and its two streams, the test's directory shown as `D`.
+struct Ran
+    code: int
+    out: string
+    err: string
+
+// A directory of the test's own, holding each `(name, text)` of `files`.
+dir_with(files: []const (string, string)) -> string
+    val d = temp_dir("cmit-cli-").unwrap()
+
+    for (name, text) in files
+        write_text(d + "/" + name, text).unwrap()
+
+    d
+end dir_with
+
+// `cmit` with `args`, run in directory `d`.
+cmit_in(d: string, args: []const string) -> Ran
+    flush()
+
+    fork().unwrap() match
+        InChild ->
+            val dir = cstring(d)
+            val out = cstring(d + "/.stdout")
+            val err = cstring(d + "/.stderr")
+
+            c_chdir(dir.ptr)
+
+            val o = c_creat(out.ptr, 0o644)
+            val e = c_creat(err.ptr, 0o644)
+
+            c_dup2(o, 1)
+            c_dup2(e, 2)
+            c_close(o)
+            c_close(e)
+            exit_now(cmit_main(args))
+        InParent(child) ->
+            val code = child.wait().unwrap() match
+                Exited(c) -> c
+                Signalled(n) -> 1000 + n
+                TimedOut -> 2000
+
+            val out = from_utf8_lossy(read_bytes(d + "/.stdout").unwrap())
+            val err = from_utf8_lossy(read_bytes(d + "/.stderr").unwrap())
+
+            remove_file(d + "/.stdout").unwrap()
+            remove_file(d + "/.stderr").unwrap()
+            Ran(code, replace_all(out, d, "D"), replace_all(err, d, "D"))
+end cmit_in
+
+// `cmit` with `args` in a directory holding nothing.
+cmit(args: []const string) -> Ran
+    val d = dir_with([])
+    val r = cmit_in(d, args)
+
+    remove_dir_all(d).unwrap()
+    r
+end cmit
+
+// The refusal a run with `args` ends in: status 1, nothing on standard output, and `message` alone.
+refused(args: []const string, message: string)
+    val r = cmit(args)
+
+    assert_eq(r.err, "cmit: error: " + message + "\n")
+    assert_eq(r.out, "")
+    assert_eq(r.code, 1)
+end refused
+
+// Unit `name` of `d` compiled to `name.o` by cmit, with `flags`, or by clang: "" or what went wrong.
+private object_by(d: string, name: string, by_cmit: bool, flags: []const string) -> string
+    if by_cmit
+        var args: Buf[string] = buf()
+
+        args.extend(flags)
+        args.extend(["-c", name + ".c", "-o", name + ".o"])
+
+        val r = cmit_in(d, args.view())
+
+        return if r.code == 0 then "" else s"cmit ${name}.c: ${r.err}"
+
+    val got = run_tool("clang", ["-arch", "arm64", "-O1", "-w", "-c", d + "/" + name + ".c", "-o", d + "/" + name + ".o"])
+
+    if got == "exit 0\n" then "" else s"clang ${name}.c: ${got}"
+end object_by
+
+// A program in two units that share `abi.h`, each compiled by cmit, with `flags`, or by clang, linked and
+// run: how it ended and what it printed, or what went wrong before that.
+two_units(header: string, callers: string, callees: string, callers_by_cmit: bool, callees_by_cmit: bool, flags: []const string = []) -> string
+    val d = dir_with([("abi.h", header), ("callers.c", callers), ("callees.c", callees)])
+    var got = object_by(d, "callers", callers_by_cmit, flags)
+
+    if got == "" then got = object_by(d, "callees", callees_by_cmit, flags)
+
+    if got == ""
+        val l = cmit_in(d, ["callers.o", "callees.o", "-o", "p"])
+
+        got = if l.code == 0 then run_tool(d + "/p", []) else s"link: ${l.err}"
+
+    remove_dir_all(d).unwrap()
+    got
+end two_units
+
+// `cmit` with `args` in directory `d` building an executable both ways (D572) — through the system's
+// linker, and with `--ld=emit` through EMIT's — and each run: the system's build's answer (its run, or
+// `cmit <status>: <what it said>`) when EMIT's agrees with it. Two failed builds agree, each in its own
+// words.
+both_ways(d: string, args: []const string) -> string
+    var sys_args: Buf[string] = buf()
+    var emit_args: Buf[string] = buf()
+
+    emit_args.push("--ld=emit")
+    sys_args.extend(args)
+    emit_args.extend(args)
+    sys_args.push("-o")
+    sys_args.push("sys.out")
+    emit_args.push("-o")
+    emit_args.push("emit.out")
+
+    val s = cmit_in(d, sys_args.view())
+    val sys = if s.code == 0 then run_tool(d + "/sys.out", []) else s"cmit ${s.code}: ${s.err}"
+    val e = cmit_in(d, emit_args.view())
+    val emit = if e.code == 0 then run_tool(d + "/emit.out", []) else s"cmit ${e.code}: ${e.err}"
+
+    if s.code != 0 then return if e.code != 0 then sys else s"the system's build failed, and EMIT's ran: ${emit}"
+
+    if sys == emit then sys else s"EMIT's linker disagrees with the system's:\nsystem: ${sys}\nEMIT:   ${emit}"
+end both_ways

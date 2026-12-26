@@ -1,0 +1,740 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.*
+import org.emitcode.interp.{IVal, int_val, poison_val, eval_int, RVals, same, of_u64}
+
+// Rewrite rules as data, and the checker that proves each one (`docs/optimizer.md § Rules as data,
+// proved`, D260, D261). A rule says that its right side **refines** its left: where the left side is
+// not poison the right is the same value, and where it is poison the right may be anything. The
+// operations a rule may name are the pure ones the session's graph holds, so neither side can trap or
+// be undefined behaviour.
+
+// A side of a rule, or a condition's term.
+enum Term
+    // Any value, as variable `k`.
+    XVar(k: u32)
+    // An integer constant, as variable `k`.
+    XConst(k: u32)
+    // The constant `v`, at the width of the place it stands in.
+    XLit(v: i64)
+    // An operation over terms. The type an `ext` or `trunc` names is a **type slot**, not a type.
+    XOp(op: Op, args: Buf[Term])
+    // The width of type slot `slot`, as a constant at the width of the place it stands in.
+    XWidth(slot: u32)
+
+// Type slots, as a condition or an `ext` or `trunc` of a rule names them: the type of variable `k` is
+// slot `k`; `SLOT_TO` and `SLOT_TO + 1` are the types the left side's `ext` and `trunc` operations
+// name; `SLOT_ROOT` is the type of the whole left side.
+val SLOT_TO: u32 = 4
+val SLOT_ROOT: u32 = 9
+
+// What must hold for a rule to apply.
+enum Cond
+    // The term, over constant variables, is `i1 1`.
+    CTrue(t: Term)
+    // Slot `a`'s type is narrower than slot `b`'s.
+    CNarrower(a: u32, b: u32)
+    // Slot `a`'s type is slot `b`'s.
+    CSame(a: u32, b: u32)
+    // What the facts of the values a rule binds say (`facts.sysl`, D693). A fact holds of a value
+    // wherever it is not poison, so both tiers take each as "poison, or so" and so try the rule on a
+    // poison input too.
+    // Every bit of `m`, a term over constants at variable `k`'s width, is known 0 in variable `k`.
+    CZero(k: u32, m: Term)
+    // No bit is set in both variables.
+    CDisjoint(k: u32, j: u32)
+    // `a` `cc` `b` is known, `a` a variable and `b` a variable or a term over constants at `a`'s width.
+    CHolds(cc: Cc, a: Term, b: Term)
+    // Variable `k` is never poison.
+    CSound(k: u32)
+    // Variable `k` is bound to no constant. It says nothing of the value, so the proofs ignore it; it
+    // keeps a rule off the operations other passes read in one form only (D699).
+    CVaries(k: u32)
+    // Variable `k` is an `i1`.
+    CBool(k: u32)
+
+struct Rule
+    name: string
+    lhs: Term
+    rhs: Term
+    conds: Buf[Cond]
+    // How many variables it has, and how many `SLOT_TO` slots.
+    vars: u32
+    tos: u32
+    // The widest of `SOLVER_WIDTHS` the solver tier's proof is recorded at, every narrower one with
+    // it, or 0 for no solver proof.
+    solver: u32
+    // Whether a variable may be a pointer, proved as an integer of the pointer's width: only where
+    // the rule's operations on it are `cmp`, which compares addresses (D698).
+    ptrs: bool = false
+    // Whether the generic tier proves it (`prove_generic`), and so at every width.
+    generic: bool = false
+    // Whether its right side is only another way to compute the left, no simpler: it is offered where a
+    // target's prices choose between the two, on legal IR with machine rules, and nowhere else (D2431).
+    priced: bool = false
+
+    // The widest type the exhaustive tier proves it at: `i8`, or `i4` with three variables or more.
+    exhaustive_max(self) -> u32 = if self.vars >= 3 then 4 else 8
+
+    // Whether it is proved where every type it touches is one of `widths`: by the generic tier, or all
+    // within the exhaustive tier, or all among the solver's up to the widest recorded.
+    proved_at(self, widths: Buf[u32]) -> bool
+        if self.generic then return true
+
+        var small = true
+        var solved = true
+
+        for w in widths
+            if w > self.exhaustive_max() then small = false
+
+            if !solver_width(w) || w > self.solver then solved = false
+
+        small || solved
+end Rule
+
+// The widths the solver tier proves a rule at; a rule over several types is proved at every
+// combination of them.
+val SOLVER_WIDTHS: [5]u32 = [1, 8, 16, 32, 64]
+
+solver_width(w: u32) -> bool = w == 1 || w == 8 || w == 16 || w == 32 || w == 64
+
+// -- evaluating a side ------------------------------------------------------------------------------
+
+// What a term gives under an assignment; `bad` when its types do not fit together.
+private struct Ev
+    bad: bool
+    v: IVal
+
+private ill() -> Ev = Ev(true, poison_val(1))
+
+// An assignment: each variable's value, the width of each `SLOT_TO` slot, and of the left side.
+private struct Env
+    vals: Buf[IVal]
+    tos: Buf[u32]
+    root: u32
+
+    width(self, slot: u32) -> u32 = if slot == SLOT_ROOT then self.root else if slot >= SLOT_TO then self.tos[usize(slot - SLOT_TO)] else self.vals[usize(slot)].bits
+
+// The slot an `ext` or `trunc` names.
+op_slot(op: Op) -> u32 = op match
+    OpExt(_, t) -> u32(t)
+    OpTrunc(_, t) -> u32(t)
+    _ -> NONE
+
+// `op` over `args` through the interpreter's own semantics, where the verifier would take the types.
+private applied(op: Op, args: Buf[IVal], to: u32) -> Ev
+    val a = args[0].bits
+    val fits = op match
+        OpSelect -> a == 1 && args[1].bits == args[2].bits
+        OpExt(_, _) -> to > a
+        OpTrunc(_, _) -> to < a
+        OpNeg(_) -> true
+        OpAbs(_) -> true
+        OpNot -> true
+        OpCount(k) -> if k == CtRotl || k == CtRotr then args[1].bits == a else true
+        _ -> args.len() == 2 && args[1].bits == a
+
+    if !fits then return ill()
+
+    eval_int(op, args, to) match
+        RVals(vs) -> Ev(false, vs[0])
+        _ -> ill()
+
+// Whether `t` takes its width from where it stands: a literal, a slot's width, or an operation over
+// those that gives the width it takes.
+term_is_lit(t: Term) -> bool = t match
+    XLit(_) -> true
+    XWidth(_) -> true
+    XOp(op, ts) ->
+        var all = op_slot(op) == NONE && !(op is OpCmp(_)) && op != OpSelect
+
+        for x in ts
+            if !term_is_lit(x) then all = false
+
+        all
+    _ -> false
+
+// Term `t` under `e`; a literal standing alone takes `want` bits.
+private ev(t: Term, e: Env, want: u32) -> Ev = t match
+    XVar(k) -> Ev(false, e.vals[usize(k)])
+    XConst(k) -> Ev(false, e.vals[usize(k)])
+    XLit(v) -> if want == 0 then ill() else Ev(false, int_val(want, int_words(want, v)))
+    XWidth(slot) -> if want == 0 then ill() else Ev(false, int_val(want, int_words(want, i64(e.width(slot)))))
+    XOp(op, ts) ->
+        var args: Buf[IVal] = buf()
+        var w: u32 = 0
+
+        // A literal operand is as wide as its first sibling that is not one, or as the place the
+        // operation stands in where every operand is one; a `select`'s condition is an `i1`.
+        for k in 0..<ts.len()
+            if term_is_lit(ts[k]) then args.push(poison_val(1))
+            else
+                val r = ev(ts[k], e, 0)
+
+                if r.bad then return ill()
+
+                args.push(r.v)
+
+                if w == 0 && !(op == OpSelect && k == 0) then w = r.v.bits
+
+        if w == 0 then w = want
+
+        for k in 0..<ts.len()
+            val at: u32 = if op == OpSelect && k == 0 then 1 else w
+
+            if term_is_lit(ts[k])
+                val r = ev(ts[k], e, at)
+
+                if r.bad then return ill()
+
+                args[k] = r.v
+
+        val slot = op_slot(op)
+
+        applied(op, args, if slot == NONE then 0 else e.width(slot))
+end ev
+
+// -- the exhaustive tier ----------------------------------------------------------------------------
+
+// What a proof found: how many assignments it checked, and why the rule is refused, or "".
+struct Proof
+    cases: u64
+    refusal: string
+
+private val_text(v: IVal) -> string = if v.poison then s"i${v.bits} poison" else s"i${v.bits} ${v.w[0]}"
+
+// A bit for each variable `t` matches as a constant.
+private const_vars(t: Term) -> u32 = t match
+    XConst(k) -> u32(1) << k
+    XOp(_, ts) ->
+        var out: u32 = 0
+
+        for x in ts
+            out = out | const_vars(x)
+
+        out
+    _ -> 0
+
+// A bit for each variable of `r` that stands for a constant, which is never poison.
+rule_consts(r: Rule) -> u32 = const_vars(r.lhs)
+
+private conds_hold(r: Rule, e: Env) -> bool
+    for c in r.conds
+        val ok = c match
+            CTrue(t) ->
+                val x = ev(t, e, 0)
+
+                !x.bad && !x.v.poison && x.v.bits == 1 && x.v.w[0] == 1
+            CNarrower(a, b) -> e.width(a) < e.width(b)
+            CSame(a, b) -> e.width(a) == e.width(b)
+            // A fact holds of a poison value; a mask that is not a constant decides nothing.
+            CZero(k, m) ->
+                val x = e.vals[usize(k)]
+                val mask = ev(m, e, x.bits)
+
+                !mask.bad && !mask.v.poison && mask.v.bits == x.bits && (x.poison || x.w[0] & mask.v.w[0] == 0)
+            CDisjoint(k, j) ->
+                val x = e.vals[usize(k)]
+                val y = e.vals[usize(j)]
+
+                x.bits == y.bits && (x.poison || y.poison || x.w[0] & y.w[0] == 0)
+            CHolds(cc, a, b) ->
+                val x = ev(a, e, 0)
+                val y = if x.bad then ill() else ev(b, e, x.v.bits)
+
+                if x.bad || y.bad || y.v.bits != x.v.bits then false
+                else if x.v.poison || y.v.poison then true
+                else
+                    var two: Buf[IVal] = buf()
+
+                    two.push(x.v)
+                    two.push(y.v)
+
+                    val t = applied(OpCmp(cc), two, 0)
+
+                    !t.bad && t.v.w[0] == 1
+            CSound(k) -> !e.vals[usize(k)].poison
+            CVaries(_) -> true
+            CBool(k) -> e.width(k) == 1
+
+        if !ok then return false
+
+    true
+
+// Rule `r` checked at every assignment of the exhaustive tier (D261): every width of each variable
+// from `i1` to `r.exhaustive_max()`, every width of each named type from `i1` to `i8`, and at those
+// every value of each variable, poison included; a constant variable is never poison.
+prove(r: Rule) -> Proof
+    val max = r.exhaustive_max()
+    val consts = const_vars(r.lhs)
+    val n = usize(r.vars)
+    val digits = n + usize(r.tos)
+    var widths: Buf[u32] = buf()
+    var cases: u64 = 0
+
+    for _ in 0..<digits
+        widths.push(1)
+
+    loop
+        var e = Env(buf(), buf(), 0)
+
+        for k in 0..<n
+            e.vals.push(int_val(widths[k], of_u64(widths[k], 0)))
+
+        for k in n..<digits
+            e.tos.push(widths[k])
+
+        val shape = ev(r.lhs, e, 0)
+
+        if !shape.bad
+            e.root = shape.v.bits
+
+            // Each variable counts from 0 to 2ᴺ − 1, then poison where it may be.
+            var at: Buf[u64] = buf()
+
+            for _ in 0..<n
+                at.push(0)
+
+            loop
+                for k in 0..<n
+                    e.vals[k] = if at[k] == u64(1) << u64(widths[k]) then poison_val(widths[k]) else int_val(widths[k], of_u64(widths[k], at[k]))
+
+                if conds_hold(r, e)
+                    val l = ev(r.lhs, e, 0)
+                    val x = ev(r.rhs, e, e.root)
+
+                    cases += 1
+
+                    if x.bad || x.v.bits != l.v.bits then return Proof(cases, s"rule '${r.name}': the right side is not of the left side's type i${l.v.bits}")
+
+                    if !l.v.poison && (x.v.poison || !same(l.v.w, x.v.w))
+                        var given = ""
+
+                        for k in 0..<n
+                            given = given + s"${if k == 0 then "" else ", "}%${k} = ${val_text(e.vals[k])}"
+
+                        return Proof(cases, s"rule '${r.name}' is no refinement at ${given}: the left side is ${val_text(l.v)} and the right side is ${val_text(x.v)}")
+
+                var k: usize = 0
+
+                while k < n
+                    val last = (u64(1) << u64(widths[k])) - (if consts & (u32(1) << u32(k)) != 0 then 1 else 0)
+
+                    if at[k] < last
+                        at[k] = at[k] + 1
+                        break
+
+                    at[k] = 0
+                    k += 1
+
+                if k == n then break
+
+        var d: usize = 0
+
+        while d < digits
+            if widths[d] < (if d < n then max else 8)
+                widths[d] = widths[d] + 1
+                break
+
+            widths[d] = 1
+            d += 1
+
+        if d == digits then break
+
+    if cases == 0 then return Proof(0, s"rule '${r.name}' applies at no assignment up to i${max}")
+
+    Proof(cases, "")
+end prove
+
+// -- the table --------------------------------------------------------------------------------------
+
+private op1(op: Op, a: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    XOp(op, ts)
+
+private op2(op: Op, a: Term, b: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    ts.push(b)
+    XOp(op, ts)
+
+private op3(op: Op, a: Term, b: Term, c: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    ts.push(b)
+    ts.push(c)
+    XOp(op, ts)
+
+// A rule with no condition, over one type.
+rule(name: string, lhs: Term, rhs: Term, vars: u32) -> Rule = Rule(name, lhs, rhs, buf(), vars, 0, 0)
+
+// A rule that holds under `cond`.
+rule_if(name: string, lhs: Term, rhs: Term, cond: Cond, vars: u32, tos: u32) -> Rule
+    var cs: Buf[Cond] = buf()
+
+    cs.push(cond)
+    Rule(name, lhs, rhs, cs, vars, tos, 0)
+
+// Rule `r`, recorded as proved by the generic tier (`generic.sysl`): `tests_generic.sysl` proves every
+// rule so recorded again, and refuses the rest.
+private always(r: Rule) -> Rule
+    var out = r
+
+    out.generic = true
+    out
+
+// Constant variable `k` has exactly one bit set.
+private pow2(k: u32) -> Cond = pow2_of(XConst(k))
+
+// `t`, a term over constants, has exactly one bit set.
+private pow2_of(t: Term) -> Cond = CTrue(op2(OpCmp(CcEq), op1(OpCount(CtPopcnt), t), XLit(1)))
+
+private val CC: [10]Cc = [CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge, CcUlt, CcUle, CcUgt, CcUge]
+// What each comparison of a value with itself is.
+private val CC_SELF: [10]i64 = [1, 0, 0, 1, 0, 1, 0, 1, 0, 1]
+
+// The modes of `add`, `sub` and `mul` that are pure with one result.
+private modes() -> Buf[Ovf]
+    var out: Buf[Ovf] = buf()
+
+    out.push(OvWrap)
+    out.push(OvPoison(SgS))
+    out.push(OvPoison(SgU))
+    out.push(OvPoison(SgSU))
+    out
+
+// Negation has one spelling, `neg x`, which a subtraction from 0 is rewritten to; a negation of a
+// negation or of a difference, a multiplication by -1, and a negation added or subtracted, are each one
+// operation (D2430). A negation is stated as `wrap` and as `poison.s`: one that cannot wrap as unsigned is
+// a negation of 0. Where both operations of the left side are `poison.s` the right side is too, since none
+// of these computes a number the left side does not reach: `-(a - b)` fits, and is `b - a`.
+private negations(t: Buf[Rule])
+    val x = XVar(0)
+    val y = XVar(1)
+    val signed = OvPoison(SgS)
+
+    for m in modes()
+        // `neg` has no `su` mode.
+        val to = if m == OvPoison(SgSU) then OvWrap else m
+        val r = rule(s"sub.${ovf_name(m)} 0, x => neg.${ovf_name(to)} x", op2(OpArith(ArSub, m), XLit(0), x), op1(OpNeg(to), x), 1)
+
+        t.push(if to == OvWrap then always(r) else r)
+
+        val by = if m == signed then signed else OvWrap
+        val p = rule(s"mul.${ovf_name(m)} x, -1 => neg.${ovf_name(by)} x", op2(OpArith(ArMul, m), x, XLit(-1)), op1(OpNeg(by), x), 1)
+
+        t.push(if by == OvWrap then always(p) else p)
+
+    for m in [OvWrap, signed]
+        for n in [OvWrap, signed]
+            val both = if m == signed && n == signed then signed else OvWrap
+            val (mn, nn, bn) = (ovf_name(m), ovf_name(n), ovf_name(both))
+            val sum = OpArith(ArAdd, both)
+            val dif = OpArith(ArSub, both)
+            val minus = op1(OpNeg(n), y)
+
+            t.push(always(rule(s"neg.${mn} (neg.${nn} x) => x", op1(OpNeg(m), op1(OpNeg(n), x)), x, 1)))
+
+            for r in [rule(s"neg.${mn} (sub.${nn} x, y) => sub.${bn} y, x", op1(OpNeg(m), op2(OpArith(ArSub, n), x, y)), op2(dif, y, x), 2),
+                    rule(s"sub.${mn} x, (neg.${nn} y) => add.${bn} x, y", op2(OpArith(ArSub, m), x, minus), op2(sum, x, y), 2),
+                    rule(s"add.${mn} x, (neg.${nn} y) => sub.${bn} x, y", op2(OpArith(ArAdd, m), x, minus), op2(dif, x, y), 2)]
+                t.push(if both == OvWrap then always(r) else r)
+end negations
+
+// A multiplication by a constant one away from a power of two, or by a power of two negated, as a shift and
+// an addition or a subtraction (D2432): each says the same product another way, and a target's prices choose.
+// The right side wraps whatever the left side's mode is: `8x - x` may pass the signed range on its way to a
+// `7x` that fits. The amount is `ctz` of the power, so that the generic tier proves each.
+private products(t: Buf[Rule])
+    val x = XVar(0)
+    val c = XConst(1)
+    val add = OpArith(ArAdd, OvWrap)
+    val sub = OpArith(ArSub, OvWrap)
+    val times = (p: Term) -> op2(OpShift(ShShl, AmMod), x, op1(OpCount(CtCtz), p))
+
+    for m in modes()
+        val mn = ovf_name(m)
+        val mul = op2(OpArith(ArMul, m), x, c)
+        val above = op2(add, c, XLit(1))
+        val below = op2(sub, c, XLit(1))
+        val across = op2(sub, XLit(1), c)
+        val minus = op2(sub, XLit(0), c)
+
+        for r in [rule_if(s"mul.${mn} x, C => (x << ctz (C + 1)) - x if pow2 C + 1", mul, op2(sub, times(above), x), pow2_of(above), 2, 0),
+                rule_if(s"mul.${mn} x, C => x + (x << ctz (C - 1)) if pow2 C - 1", mul, op2(add, x, times(below)), pow2_of(below), 2, 0),
+                rule_if(s"mul.${mn} x, C => x - (x << ctz (1 - C)) if pow2 1 - C", mul, op2(sub, x, times(across)), pow2_of(across), 2, 0),
+                rule_if(s"mul.${mn} x, C => neg (x << ctz -C) if pow2 -C", mul, op1(OpNeg(OvWrap), times(minus)), pow2_of(minus), 2, 0)]
+            var offer = always(r)
+
+            offer.priced = true
+            t.push(offer)
+end products
+
+// A condition compared with one of its two values is the condition or its `not` (D2598): an `i1` widened, as C
+// makes an `int` of a truth value before it tests it, and an `i1` as it is. `x` is an `i1` exactly where its
+// type is the comparison's own. The widened 1 is 1 or, by the sign, -1.
+private conditions(t: Buf[Rule])
+    val x = XVar(0)
+    val to0 = TypeId(SLOT_TO)
+    val flip = op1(OpNot, x)
+    val is_bool = CSame(0, SLOT_ROOT)
+
+    for signed in [false, true]
+        val wide = op1(OpExt(signed, to0), x)
+        val name = if signed then "ext.s" else "ext.u"
+        val one: i64 = if signed then -1 else 1
+
+        t.push(rule_if(s"cmp.ne (${name} x), 0 => x if x is i1", op2(OpCmp(CcNe), wide, XLit(0)), x, is_bool, 1, 1))
+        t.push(rule_if(s"cmp.eq (${name} x), ${one} => x if x is i1", op2(OpCmp(CcEq), wide, XLit(one)), x, is_bool, 1, 1))
+        t.push(rule_if(s"cmp.eq (${name} x), 0 => not x if x is i1", op2(OpCmp(CcEq), wide, XLit(0)), flip, is_bool, 1, 1))
+        t.push(rule_if(s"cmp.ne (${name} x), ${one} => not x if x is i1", op2(OpCmp(CcNe), wide, XLit(one)), flip, is_bool, 1, 1))
+
+    t.push(rule_if("cmp.ne x, 0 => x if x is i1", op2(OpCmp(CcNe), x, XLit(0)), x, is_bool, 1, 0))
+    t.push(rule_if("cmp.eq x, 1 => x if x is i1", op2(OpCmp(CcEq), x, XLit(1)), x, is_bool, 1, 0))
+    t.push(rule_if("cmp.eq x, 0 => not x if x is i1", op2(OpCmp(CcEq), x, XLit(0)), flip, is_bool, 1, 0))
+    t.push(rule_if("cmp.ne x, 1 => not x if x is i1", op2(OpCmp(CcNe), x, XLit(1)), flip, is_bool, 1, 0))
+end conditions
+
+// The mid-end rule table (`docs/optimizer.md § (b)`): identities, annihilators and inverses, strength
+// reduction by powers of two, comparison and `select` simplification, `ext` and `trunc` chains, and
+// re-association toward constants. Constant folding is not a rule: an operation over constants is
+// the interpreter's answer, at every width.
+rule_table() -> Buf[Rule]
+    var t: Buf[Rule] = buf()
+    val x = XVar(0)
+    val y = XVar(1)
+    val c1 = XConst(1)
+    val c2 = XConst(2)
+    val shl = OpShift(ShShl, AmMod)
+    val to0 = TypeId(SLOT_TO)
+    val to1 = TypeId(SLOT_TO + 1)
+
+    for m in modes()
+        val mn = ovf_name(m)
+        val add = OpArith(ArAdd, m)
+        val sub = OpArith(ArSub, m)
+        val mul = OpArith(ArMul, m)
+
+        t.push(always(rule(s"add.${mn} x, 0 => x", op2(add, x, XLit(0)), x, 1)))
+        t.push(always(rule(s"sub.${mn} x, 0 => x", op2(sub, x, XLit(0)), x, 1)))
+        t.push(always(rule(s"sub.${mn} x, x => 0", op2(sub, x, x), XLit(0), 1)))
+        t.push(always(rule(s"mul.${mn} x, 1 => x", op2(mul, x, XLit(1)), x, 1)))
+        t.push(always(rule(s"mul.${mn} x, 0 => 0", op2(mul, x, XLit(0)), XLit(0), 1)))
+        t.push(always(rule_if(s"mul.${mn} x, C => shl.mod x, ctz C if pow2 C", op2(mul, x, c1), op2(shl, x, op1(OpCount(CtCtz), c1)), pow2(1), 2, 0)))
+
+        for inner in modes()
+            t.push(always(rule(s"add.${mn} (add.${ovf_name(inner)} x, C), D => add.wrap x, C + D", op2(add, op2(OpArith(ArAdd, inner), x, c1), c2),
+                op2(OpArith(ArAdd, OvWrap), x, op2(OpArith(ArAdd, OvWrap), c1, c2)), 3)))
+
+    val wmul = OpArith(ArMul, OvWrap)
+
+    t.push(always(rule("mul.wrap (mul.wrap x, C), D => mul.wrap x, C * D", op2(wmul, op2(wmul, x, c1), c2), op2(wmul, x, op2(wmul, c1, c2)), 3)))
+
+    t.push(always(rule("and x, x => x", op2(OpBit(BwAnd), x, x), x, 1)))
+    t.push(always(rule("and x, 0 => 0", op2(OpBit(BwAnd), x, XLit(0)), XLit(0), 1)))
+    t.push(always(rule("and x, -1 => x", op2(OpBit(BwAnd), x, XLit(-1)), x, 1)))
+    t.push(always(rule("or x, x => x", op2(OpBit(BwOr), x, x), x, 1)))
+    t.push(always(rule("or x, 0 => x", op2(OpBit(BwOr), x, XLit(0)), x, 1)))
+    t.push(always(rule("or x, -1 => -1", op2(OpBit(BwOr), x, XLit(-1)), XLit(-1), 1)))
+    t.push(always(rule("xor x, x => 0", op2(OpBit(BwXor), x, x), XLit(0), 1)))
+    t.push(always(rule("xor x, 0 => x", op2(OpBit(BwXor), x, XLit(0)), x, 1)))
+    t.push(always(rule("xor x, -1 => not x", op2(OpBit(BwXor), x, XLit(-1)), op1(OpNot, x), 1)))
+
+    for k in [BwAnd, BwOr, BwXor]
+        val n = bitwise_name(k)
+
+        t.push(always(rule(s"${n} (${n} x, C), D => ${n} x, ${n} C D", op2(OpBit(k), op2(OpBit(k), x, c1), c2), op2(OpBit(k), x, op2(OpBit(k), c1, c2)), 3)))
+
+    t.push(always(rule("not (not x) => x", op1(OpNot, op1(OpNot, x)), x, 1)))
+    negations(t)
+    products(t)
+
+    for k in [ShShl, ShShrS, ShShrU]
+        t.push(always(rule(s"${shift_name(k)}.mod x, 0 => x", op2(OpShift(k, AmMod), x, XLit(0)), x, 1)))
+        t.push(always(rule(s"${shift_name(k)}.poison x, 0 => x", op2(OpShift(k, AmPoison), x, XLit(0)), x, 1)))
+
+    t.push(rule_if("div.u.poison x, C => shr.u.mod x, ctz C if pow2 C", op2(OpDiv(DvDivU, DmPoison), x, c1),
+        op2(OpShift(ShShrU, AmMod), x, op1(OpCount(CtCtz), c1)), pow2(1), 2, 0))
+    t.push(rule_if("rem.u.poison x, C => and x, C - 1 if pow2 C", op2(OpDiv(DvRemU, DmPoison), x, c1),
+        op2(OpBit(BwAnd), x, op2(OpArith(ArSub, OvWrap), c1, XLit(1))), pow2(1), 2, 0))
+    t.push(rule("div.s.poison x, 1 => x", op2(OpDiv(DvDivS, DmPoison), x, XLit(1)), x, 1))
+    t.push(rule("rem.s.poison x, 1 => 0", op2(OpDiv(DvRemS, DmPoison), x, XLit(1)), XLit(0), 1))
+
+    for k in 0..<CC.len
+        t.push(always(rule(s"cmp.${cc_name(CC[k])} x, x => ${CC_SELF[k]}", op2(OpCmp(CC[k]), x, x), XLit(CC_SELF[k]), 1)))
+
+    t.push(always(rule("select 1, x, y => x", op3(OpSelect, XLit(1), x, y), x, 2)))
+    t.push(always(rule("select 0, x, y => y", op3(OpSelect, XLit(0), x, y), y, 2)))
+    t.push(always(rule("select c, x, x => x", op3(OpSelect, y, x, x), x, 2)))
+
+    // `ext` and `trunc` chains. The inner operation names slot `SLOT_TO`, the outer `SLOT_TO + 1`.
+    for (outer, inner) in [(true, true), (false, false), (true, false)]
+        val on = if outer then "s" else "u"
+        val inn = if inner then "s" else "u"
+
+        t.push(Rule(s"ext.${on} (ext.${inn} x) => ext.${inn} x", op1(OpExt(outer, to1), op1(OpExt(inner, to0), x)), op1(OpExt(inner, to1), x), buf(), 1, 2, 0))
+
+    for signed in [true, false]
+        val sn = if signed then "s" else "u"
+        val chain = op1(OpTrunc(TrWrap, to1), op1(OpExt(signed, to0), x))
+
+        t.push(rule_if(s"trunc.wrap (ext.${sn} x) => x at x's type", chain, x, CSame(SLOT_TO + 1, 0), 1, 2))
+        t.push(rule_if(s"trunc.wrap (ext.${sn} x) => trunc.wrap x below x's type", chain, op1(OpTrunc(TrWrap, to1), x), CNarrower(SLOT_TO + 1, 0), 1, 2))
+        t.push(rule_if(s"trunc.wrap (ext.${sn} x) => ext.${sn} x above x's type", chain, op1(OpExt(signed, to1), x), CNarrower(0, SLOT_TO + 1), 1, 2))
+
+    t.push(Rule("trunc.wrap (trunc.wrap x) => trunc.wrap x", op1(OpTrunc(TrWrap, to1), op1(OpTrunc(TrWrap, to0), x)), op1(OpTrunc(TrWrap, to1), x), buf(), 1, 2, 0))
+    conditions(t)
+
+    for r in fact_rules()
+        t.push(r)
+
+    // What the solver tier proved (`driver`'s `tests_solver.sysl` proves it again): every rule at every
+    // solver width, but division by a constant power of two or by a shifted 1, which the solver
+    // settles to 32 bits and gives up on at 64.
+    for k in 0..<t.len()
+        var r = t[k]
+
+        r.solver = if solved_to_32(r.name) then 32 else 64
+        t[k] = r
+
+    t
+end rule_table
+
+// The rules the solver settles to 32 bits only, answering "unknown" at 64 within its time limit: a
+// division or remainder by a constant power of two, and a quotient or remainder by a shifted 1
+// (D701: the `mod` quotient finishes at 64 on an idle machine and not on a loaded one, so a recorded
+// proof that depends on the machine's load is not one).
+private solved_to_32(name: string) -> bool =
+    name.contains(" x, C => ") && (name.starts_with("div.u") || name.starts_with("rem.u") || name.starts_with("div.s.poison x, C") || name.starts_with("rem.s.poison x, C")) ||
+        name.starts_with("rem.u.poison x, (shl.") || name.starts_with("div.u.poison x, (shl.")
+
+// Whether rule `r` reads facts: whether one of its conditions is on what a value is known to be.
+reads_facts(r: Rule) -> bool
+    for c in r.conds
+        val fact = c match
+            CZero(_, _) -> true
+            CDisjoint(_, _) -> true
+            CHolds(_, _, _) -> true
+            CSound(_) -> true
+            _ -> false
+
+        if fact then return true
+
+    false
+
+// A rule under the conditions `cs`.
+private rule_all(name: string, lhs: Term, rhs: Term, cs: []const Cond, vars: u32, tos: u32) -> Rule
+    var out: Buf[Cond] = buf()
+
+    out.extend(cs)
+    Rule(name, lhs, rhs, out, vars, tos, 0)
+
+// The rules that read facts (`facts.sysl`, D693, D699): each holds where the facts of what it binds say
+// what its conditions ask, and is proved with them as conditions on its inputs.
+fact_rules() -> Buf[Rule]
+    var t: Buf[Rule] = buf()
+    val x = XVar(0)
+    val y = XVar(1)
+    val c1 = XConst(1)
+    val zero = XLit(0)
+    val to0 = TypeId(SLOT_TO)
+    val to1 = TypeId(SLOT_TO + 1)
+    val and = OpBit(BwAnd)
+    val or = OpBit(BwOr)
+    val shl = OpShift(ShShl, AmMod)
+
+    // Known bits: a mask that clears only known zeros, or only bits that are known zero anyway.
+    t.push(rule_if("and x, C => x if the bits C clears are known 0 in x", op2(and, x, c1), x, CZero(0, op1(OpNot, c1)), 2, 0))
+    t.push(rule_if("and x, C => 0 if the bits C keeps are known 0 in x", op2(and, x, c1), zero, CZero(0, c1), 2, 0))
+
+    // No bit set in both: no carries, so `or`, `xor` and addition agree. Addition is the form an
+    // address, an immediate of any bits and re-association toward constants all take.
+    val add = OpArith(ArAdd, OvWrap)
+
+    t.push(rule_if("or x, y => add.wrap x, y if no bit is set in both", op2(or, x, y), op2(add, x, y), CDisjoint(0, 1), 2, 0))
+    t.push(rule_if("xor x, y => add.wrap x, y if no bit is set in both", op2(OpBit(BwXor), x, y), op2(add, x, y), CDisjoint(0, 1), 2, 0))
+
+    // A sign bit known 0 makes a signed reading an unsigned one.
+    t.push(rule_if("ext.s x => ext.u x if x >= 0", op1(OpExt(true, to0), x), op1(OpExt(false, to0), x), CHolds(CcSge, x, zero), 1, 1))
+
+    for m in [AmMod, AmPoison]
+        val mn = if m == AmMod then "mod" else "poison"
+
+        t.push(rule_if(s"shr.s.${mn} x, y => shr.u.${mn} x, y if x >= 0", op2(OpShift(ShShrS, m), x, y), op2(OpShift(ShShrU, m), x, y), CHolds(CcSge, x, zero), 2, 0))
+
+    t.push(rule_if("abs.wrap x => x if x >= 0", op1(OpAbs(OvWrap), x), x, CHolds(CcSge, x, zero), 1, 0))
+    t.push(rule_if("abs.poison.s x => x if x >= 0", op1(OpAbs(OvPoison(SgS)), x), x, CHolds(CcSge, x, zero), 1, 0))
+    t.push(rule_all("div.s.poison x, C => shr.u.mod x, ctz C if pow2 C and x >= 0", op2(OpDiv(DvDivS, DmPoison), x, c1),
+        op2(OpShift(ShShrU, AmMod), x, op1(OpCount(CtCtz), c1)), [pow2(1), CHolds(CcSge, x, zero)], 2, 0))
+    t.push(rule_all("rem.s.poison x, C => and x, C - 1 if pow2 C and x >= 0", op2(OpDiv(DvRemS, DmPoison), x, c1),
+        op2(and, x, op2(OpArith(ArSub, OvWrap), c1, XLit(1))), [pow2(1), CHolds(CcSge, x, zero)], 2, 0))
+
+    // A divisor that is 1 shifted is a power of two whatever the amount.
+    for m in [AmMod, AmPoison]
+        val mn = if m == AmMod then "mod" else "poison"
+        val one_shl = op2(OpShift(ShShl, m), XLit(1), y)
+
+        t.push(rule(s"div.u.poison x, (shl.${mn} 1, y) => shr.u.mod x, y", op2(OpDiv(DvDivU, DmPoison), x, one_shl), op2(OpShift(ShShrU, AmMod), x, y), 2))
+        t.push(rule(s"rem.u.poison x, (shl.${mn} 1, y) => and x, (shl.mod 1, y) - 1", op2(OpDiv(DvRemU, DmPoison), x, one_shl),
+            op2(and, x, op2(OpArith(ArSub, OvWrap), op2(shl, XLit(1), y), XLit(1))), 2))
+
+    // A dividend below its divisor.
+    t.push(rule_if("div.u.poison x, y => 0 if x < y", op2(OpDiv(DvDivU, DmPoison), x, y), zero, CHolds(CcUlt, x, y), 2, 0))
+    t.push(rule_if("rem.u.poison x, y => x if x < y", op2(OpDiv(DvRemU, DmPoison), x, y), x, CHolds(CcUlt, x, y), 2, 0))
+
+    // A `min` or `max` the facts decide, whichever operand the match binds first.
+    for (k, cc) in [(MmMinS, CcSle), (MmMinU, CcUle), (MmMaxS, CcSge), (MmMaxU, CcUge)]
+        t.push(rule_if(s"${min_max_name(k)} x, y => x if x ${cc_name(cc)} y", op2(OpMinMax(k), x, y), x, CHolds(cc, x, y), 2, 0))
+        t.push(rule_if(s"${min_max_name(k)} x, y => y if y ${cc_name(cc)} x", op2(OpMinMax(k), x, y), y, CHolds(cc, y, x), 2, 0))
+
+    // An amount that varies but is known to be below the width: `mod` and `poison` agree, and
+    // `poison` needs no mask of the amount on a type narrower than a register. A constant amount is
+    // left in the one form the address and recurrence analyses read.
+    for k in [ShShl, ShShrS, ShShrU]
+        t.push(rule_all(s"${shift_name(k)}.mod x, y => ${shift_name(k)}.poison x, y if y varies and is < the width", op2(OpShift(k, AmMod), x, y),
+            op2(OpShift(k, AmPoison), x, y), [CVaries(1), CHolds(CcUlt, y, XWidth(SLOT_ROOT))], 2, 0))
+
+    // Bits above a narrower type known to be 0, or copies of its sign, survive the round trip.
+    val round = op1(OpTrunc(TrWrap, to0), x)
+    val high = op2(shl, XLit(-1), XWidth(SLOT_TO))
+    val low_s = op2(shl, XLit(-1), op2(OpArith(ArSub, OvWrap), XWidth(SLOT_TO), XLit(1)))
+
+    t.push(rule_all("ext.u (trunc.wrap x) => x if the bits trunc drops are known 0", op1(OpExt(false, to1), round), x, [CSame(SLOT_TO + 1, 0), CZero(0, high)], 1, 2))
+    t.push(rule_all("ext.s (trunc.wrap x) => x if x fits the narrower type", op1(OpExt(true, to1), round), x,
+        [CSame(SLOT_TO + 1, 0), CHolds(CcSge, x, low_s), CHolds(CcSle, x, op1(OpNot, low_s))], 1, 2))
+
+    // An `i1` `select` with a constant arm is `or` or `and` where the other arm is never poison: where
+    // the condition picks the constant, a poison other arm would make `or` and `and` poison.
+    t.push(rule_all("select c, 1, y => or c, y if y is never poison", op3(OpSelect, y, XLit(1), x), op2(or, y, x), [CSame(0, 1), CSound(0)], 2, 0))
+    t.push(rule_all("select c, y, 0 => and c, y if y is never poison", op3(OpSelect, y, x, zero), op2(and, y, x), [CSame(0, 1), CSound(0)], 2, 0))
+
+    // An order that only tells 1 from 0, of a value known to be one or the other, is `ne` or `eq` with 0
+    // (D2727): of a widened condition `conditions` takes that on to the `i1` or its `not`. The unsigned four hold
+    // of any value, and are asked of these alone so that the test of a loop's counter keeps its order. The signed
+    // four hold of a value from 0 to 1 read signed, which none of an `i1` is, its 1 being -1.
+    val is01 = CZero(0, XLit(-2))
+
+    for (cc, k, to) in [(CcUgt, 0, CcNe), (CcUge, 1, CcNe), (CcUlt, 1, CcEq), (CcUle, 0, CcEq)]
+        t.push(rule_if(s"cmp.${cc_name(cc)} x, ${k} => cmp.${cc_name(to)} x, 0 if x is 0 or 1", op2(OpCmp(cc), x, XLit(k)), op2(OpCmp(to), x, zero), is01, 1, 0))
+
+    for (cc, k, to) in [(CcSgt, 0, CcNe), (CcSge, 1, CcNe), (CcSlt, 1, CcEq), (CcSle, 0, CcEq)]
+        t.push(rule_all(s"cmp.${cc_name(cc)} x, ${k} => cmp.${cc_name(to)} x, 0 if x is 0 or 1", op2(OpCmp(cc), x, XLit(k)), op2(OpCmp(to), x, zero), [CHolds(CcSge, x, zero), CHolds(CcSle, x, XLit(1))], 1, 0))
+
+    // A comparison the facts decide, of integers or of pointers, `null` among them.
+    for k in 0..<CC.len
+        val cc = CC[k]
+        var yes = rule_if(s"cmp.${cc_name(cc)} x, y => 1 if the facts say so", op2(OpCmp(cc), x, y), XLit(1), CHolds(cc, x, y), 2, 0)
+        var no = rule_if(s"cmp.${cc_name(cc)} x, y => 0 if the facts say otherwise", op2(OpCmp(cc), x, y), zero, CHolds(inverse_cc(cc), x, y), 2, 0)
+
+        yes.ptrs = true
+        no.ptrs = true
+        t.push(yes)
+        t.push(no)
+
+    t
+end fact_rules

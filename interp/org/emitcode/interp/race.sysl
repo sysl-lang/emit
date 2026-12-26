@@ -1,0 +1,228 @@
+module org.emitcode.interp
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.max
+import org.emitcode.ir.*
+
+// Happens-before and data races (`docs/interpreter.md § Threads`, D2253–D2257). Each thread has a vector
+// clock: by thread, the last of that thread's epochs whose accesses happen before what the thread does
+// next. A thread's own entry is its epoch, which moves on when it releases, so an access of epoch `e` by
+// thread `t` happens before another thread's next operation exactly when that thread's clock holds at
+// least `e` for `t`. Every byte keeps the accesses that a later one could still race with. Nothing is
+// recorded until a run has a second thread: all that came before it happens before it.
+
+// The entry of clock `c` for thread `t`: 0 for a thread it has heard nothing of, whose epochs start at 1.
+seen(c: Buf[u64], t: u32) -> u64 = if usize(t) < c.len() then c[usize(t)] else 0
+
+// Adds to clock `c` all that clock `d` has seen.
+join_clock(c: Buf[u64], d: Buf[u64])
+    for t in 0..<d.len()
+        if t < c.len() then c[t] = max(c[t], d[t])
+        else c.push(d[t])
+
+// Whether an operation of ordering `o` acquires, as one that reads, and releases, as one that writes.
+acquires(o: Ordering) -> bool = o == OrAcquire || o == OrAcqRel || o == OrSeqCst
+releases(o: Ordering) -> bool = o == OrRelease || o == OrAcqRel || o == OrSeqCst
+
+// An access of `n` bytes from offset `off` of an allocation, by thread `thread` in its epoch `epoch`:
+// operation `i` of `f`.
+struct Touch
+    thread: u32
+    epoch: u64
+    write: bool
+    atomic: bool
+    off: u64
+    n: u64
+    f: &Function
+    i: InstId
+
+    // `thread 2's atomic write of 4 bytes at offset 0`.
+    text(self) -> string = s"thread ${self.thread + 1}'s ${if self.atomic then "atomic " else ""}${if self.write then "write" else "read"} of ${bytes_text(self.n)} at offset ${self.off}"
+
+    // Whether the two may not both happen unordered (`docs/ir.md § Undefined behaviour`, item 4): one is a
+    // write, and they are not atomic accesses of the same bytes.
+    conflicts(self, b: Touch) -> bool = (self.write || b.write) && !(self.atomic && b.atomic && self.off == b.off && self.n == b.n)
+
+    // Whether every access that conflicts with `b`, an earlier one of the same thread, conflicts with this
+    // one too, so that `b` need not be kept.
+    covers(self, b: Touch) -> bool = (self.write || !b.write) && (!self.atomic || b.atomic && self.off == b.off && self.n == b.n)
+end Touch
+
+// What an acquiring read of a value learns from thread `head`: the clock of a release `head` made, whose
+// release sequence the value belongs to.
+struct Release
+    head: u32
+    clock: Buf[u64]
+
+// The value last stored atomically in the `n` bytes from offset `off` of an allocation, by the releases
+// it carries, one a thread at most. A plain write of the bytes, or an atomic one of others among them,
+// ends their release sequences, and the cell need not be told: a read that does not race with that write
+// happens after it, and so after all that the releases it wrote over would teach.
+struct Cell
+    off: u64
+    n: u64
+    carried: Buf[Release]
+
+// What an atomic access does.
+enum AtomicKind
+    AtLoad
+    AtStore
+    AtUpdate
+
+struct Races
+    m: &Module
+    // By thread: its clock, its clock at its last release fence (empty before one), and what its
+    // non-acquiring reads learned, which its next acquire fence takes.
+    clocks: Buf[Buf[u64]]
+    fenced: Buf[Buf[u64]]
+    waiting: Buf[Buf[u64]]
+    // By allocation: for each byte, the accesses a later one could race with; and its atomic values.
+    bytes: Buf[Buf[Buf[Touch]]]
+    cells: Buf[Buf[Cell]]
+    // The thread running, and the operation it is at.
+    cur: u32
+    f: &Function
+    i: InstId
+    // Set while an atomic operation moves its bytes: `atomic` records it instead.
+    paused: bool = false
+
+    // A thread nothing happened before; its number.
+    begin(*self) -> u32
+        val t = u32(self.clocks.len())
+        val c: Buf[u64] = buf_filled(usize(t) + 1, 0)
+
+        c[usize(t)] = 1
+        self.clocks.push(c)
+        self.fenced.push(buf())
+        self.waiting.push(buf())
+        t
+
+    // A thread the running one starts: all the running one has done happens before it; its number.
+    fork(*self) -> u32
+        val t = self.begin()
+
+        join_clock(self.clocks[usize(t)], self.clocks[usize(self.cur)])
+        self.advance()
+        t
+
+    // All that thread `t`, which has ended, did happens before what the running one does next.
+    join(*self, t: u32) = join_clock(self.clocks[usize(self.cur)], self.clocks[usize(t)])
+
+    // Starts the running thread's next epoch: what it does from here is not among what it released.
+    private advance(*self)
+        val c = self.clocks[usize(self.cur)]
+
+        c[usize(self.cur)] = c[usize(self.cur)] + 1
+
+    // The lists of allocation `k`.
+    private reach(*self, k: u32)
+        while self.bytes.len() <= usize(k)
+            self.bytes.push(buf())
+            self.cells.push(buf())
+
+    // Forgets allocation `k`, which no access reaches any more.
+    forget(*self, k: u32)
+        if usize(k) < self.bytes.len()
+            self.bytes[usize(k)] = buf()
+            self.cells[usize(k)] = buf()
+
+    // Records an access of `n` bytes, `n` at least 1, from offset `off` of allocation `k`, called `name`;
+    // the race it makes with an earlier one, or "".
+    access(*self, k: u32, name: string, off: u64, n: u64, write: bool, atomic: bool) -> string
+        val c = self.clocks[usize(self.cur)]
+        val now = Touch(self.cur, seen(c, self.cur), write, atomic, off, n, self.f, self.i)
+
+        self.reach(k)
+
+        val rows = self.bytes[usize(k)]
+
+        while u64(rows.len()) < off + n
+            rows.push(buf())
+
+        for b in off..<off + n
+            for t in rows[usize(b)]
+                if t.thread != self.cur && t.epoch > seen(c, t.thread) && now.conflicts(t)
+                    return s"${now.text()} of ${name} is not ordered with ${t.text()} ${self.where_text(t)}"
+
+        for b in off..<off + n
+            var kept: Buf[Touch] = buf()
+
+            // A plain write that races with nothing follows everything, so what races with an access before
+            // it and not with the write would have to follow the write: the write stands for them all.
+            if !write || atomic
+                for t in rows[usize(b)]
+                    if t.thread != self.cur || !now.covers(t) then kept.push(t)
+
+            kept.push(now)
+            rows[usize(b)] = kept
+
+        ""
+    end access
+
+    private where_text(self, t: Touch) -> string = where_text(where_at(self.m, t.f, t.i))
+
+    // The atomic value of the `n` bytes from offset `off` of allocation `k`.
+    private cell(*self, k: u32, off: u64, n: u64) -> Buf[Release]
+        self.reach(k)
+
+        for l in self.cells[usize(k)]
+            if l.off == off && l.n == n then return l.carried
+
+        val made: Buf[Release] = buf()
+
+        self.cells[usize(k)].push(Cell(off, n, made))
+        made
+
+    // Records an atomic access of the `n` bytes from offset `off` of allocation `k`, called `name`, of
+    // ordering `o`, and what it synchronises with; the race it makes, or "".
+    atomic(*self, k: u32, name: string, off: u64, n: u64, kind: AtomicKind, o: Ordering) -> string
+        // What the read synchronises with happens before the access itself, so it comes first.
+        if kind != AtStore
+            val into = if acquires(o) then self.clocks[usize(self.cur)] else self.waiting[usize(self.cur)]
+
+            for r in self.cell(k, off, n)
+                join_clock(into, r.clock)
+
+        val race = self.access(k, name, off, n, kind != AtLoad, true)
+
+        if race != "" || kind == AtLoad then return race
+
+        val carried = self.cell(k, off, n)
+
+        // A store continues the release sequences of its own thread alone, and a read-modify-write those
+        // of every thread (C17 § 5.1.2.4p10).
+        if kind == AtStore
+            var j: usize = 0
+
+            while j < carried.len()
+                if carried[j].head != self.cur then carried.swap_remove(j)
+                else j += 1
+
+        val given = if releases(o) then self.clocks[usize(self.cur)] else self.fenced[usize(self.cur)]
+
+        if !given.is_empty()
+            var found = false
+
+            for r in carried
+                if r.head == self.cur
+                    join_clock(r.clock, given)
+                    found = true
+
+            if !found then carried.push(Release(self.cur, given.copy()))
+
+        if releases(o) then self.advance()
+
+        ""
+    end atomic
+
+    // A fence of ordering `o`. A `seq_cst` one orders the values threads read, which the interleaving
+    // does, and synchronises as an `acq_rel` one.
+    fence(*self, o: Ordering)
+        val c = self.clocks[usize(self.cur)]
+
+        if acquires(o) then join_clock(c, self.waiting[usize(self.cur)])
+
+        if releases(o)
+            self.fenced[usize(self.cur)] = c.copy()
+            self.advance()
+end Races

@@ -1,0 +1,498 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Module, Func, Level, Op, TypeId, ValueId, Loc as Place, verify_text, held_all, held_places, survival_all, survival_text}
+import org.emitcode.legal.{LegalTable, legalise, flatten_mapped, legal_errors, type_held, op_legal}
+import org.emitcode.opt.{OptLevel, O0, O2, optimise_for, optimise_legal, Costs, Legality, MachTable, Pick, Validation, validation_on, validation_off}
+
+// The object path's stages, written once over a target (`docs/mir.md § Overview`, D129, D194–D196, D973):
+// the IR as it was handed over, optimised, legalised, optimised again, flattened, selected, allocated and framed, each
+// stage followed by the checkers of what it made. A checker that refuses is a bug in EMIT — the front end
+// that made the IR or a pass after it — never in the program being compiled, and the error says so.
+
+// What the stages need of a target beside the register file `Target` describes: the table it legalises
+// to, the selector that turns flat IR into its level, the verifier of that level, and the rules final
+// code owes beyond the shared ones. A pass that is written over `T: Stages` is specialised per target.
+trait Stages: Target
+    // The legality table (`docs/mir.md § Legalisation`) the IR is legalised to and checked against.
+    legal_table() -> LegalTable
+
+    // What the optimiser's choice of a loop's parameters counts as free (D404): the address forms
+    // selection folds into a load or a store.
+    address_costs() -> Costs
+
+    // What the target's calling convention cannot place yet in `m`, said, or "". Checked before
+    // legalisation.
+    boundary_check(m: &Module) -> string = ""
+
+    // `m`'s functions run around the program made what the target's objects can list (D2519), in place, or
+    // why they cannot be, or "". Done before the module is optimised. A target says nothing of it when
+    // nothing on it runs them.
+    ready_hooks(m: &Module) -> string = hooks_refused(m)
+
+    // The rules derived from the description that the back session selects by extraction (D1296), or
+    // none where the target selects by hand alone.
+    machine_rules() -> Option[MachTable] = None
+
+    // How many forms computing a thread-local's address takes, which the back session then makes a node
+    // of (D2286), or 0 where it is a constant as any other global's is.
+    thread_local_cost() -> u64 = 0
+
+    // How many instructions `op`, which reads no memory and no state, is written as: what a constant made
+    // in a loop costs each trip (D2544).
+    constant_cost(op: Self::L::Op) -> u32 = 1
+
+    // Whether branch `op` goes to a block by its address, so that each block it may go to is a place of its own
+    // and stays where it is (D2547).
+    names_blocks(op: Self::L::Op) -> bool = false
+
+    // The branch that goes to its second target exactly where `op`, a branch of two targets, goes to its first and the other
+    // way about, reading what `op` reads; or none where the target has no such branch (D2617).
+    turned(op: Self::L::Op) -> Option[Self::L::Op] = None
+
+    // How the top of a small innermost loop is aligned at `-O2`, or none where alignment is worth nothing (D2620).
+    loop_align() -> Option[LoopAlign] = None
+
+    // Selects every function of `m`, which is legal and flat; declarations stay in `m`. `picks[k]` holds
+    // what the back session picked in function `k` of `m`, its values `m`'s (D1294); an operation picked
+    // is the form of its rule.
+    select_all(m: &Module, picks: Buf[Buf[Pick]]) -> Result[Buf[&Func[Self::L]], string]
+
+    // Every error of `f` under the level's own rules, one a line, or "".
+    verify_func(m: &Module, f: &Func[Self::L]) -> string
+
+    // The rules final code owes beyond the shared checkers' (a frame's offsets and saves), one error a
+    // line, or "". `regs` holds the register of each value.
+    final_check(f: &Func[Self::L], regs: Buf[PReg]) -> string
+end Stages
+
+// A module's functions at level `L`, beside the module whose declarations they name: what selection
+// made from it.
+struct MModule[L: Level]
+    m: &Module
+    funcs: Buf[&Func[L]]
+
+// A module whose functions the shared allocator has rewritten in place (`docs/mir.md § SSA in MIR, and
+// register allocation`, D130), and the register each value holds.
+struct AllocatedModule[L: Level]
+    mm: MModule[L]
+    // `regs[k][v]`: the register of value `v` of function `k`, 255 for a value of unreachable code.
+    regs: Buf[Buf[PReg]]
+
+// An allocated module the frame pass has been over (`docs/mir.md § The frame`, D164).
+struct FramedModule[L: Level]
+    mm: MModule[L]
+    // `regs[k][v]`: the register of value `v` of function `k`, as allocation left it and the frame pass
+    // extended it.
+    regs: Buf[Buf[PReg]]
+    // `frames[k]`: function `k`'s layout.
+    frames: Buf[Frame]
+
+// A point of the pipeline whose code is checked: the IR as it was handed over, then what each stage made.
+enum Stage
+    StInput
+    // After the optimiser's `promote` (D272); reached at `-O1` and above only.
+    StPromoted
+    // After the optimiser's `selfcalls` (D2583); reached at `-O1` and above only.
+    StLooped
+    // After the optimiser's `rotate` (D400); reached at `-O1` and above only.
+    StRotated
+    // After the optimiser's `carry` (D2445); reached at `-O1` and above only.
+    StCarried
+    // After the optimiser's `unroll` (D2543); reached at `-O1` and above only.
+    StUnrolled
+    // After the optimiser's `vectorise` (D2563); reached at `-O2` only.
+    StVectorised
+    // After the optimiser's `spread` (D2592); reached at `-O2` only.
+    StSpread
+    // After the optimiser's `egraph` session (D272); reached at `-O1` and above only.
+    StRewritten
+    // After the optimiser's `slp` (D2718); reached at `-O2` only.
+    StPacked
+    StLegalised
+    // After the optimiser's `share` (D2556); reached at `-O1` and above only.
+    StShared
+    // After the back session on the legal IR (D253, D1250); reached at `-O1` and above only.
+    StLegalRewritten
+    StFlattened
+    StSelected
+    // After the constants loops make over and over leave them (D2544); reached at `-O1` and above only.
+    StHoisted
+    StAllocated
+    StFinal
+end Stage
+
+// The code at stage `s`, as an error names it.
+stage_code(s: Stage) -> string = s match
+    StInput -> "the input IR"
+    StPromoted -> "the promoted IR"
+    StLooped -> "the looped IR"
+    StRotated -> "the rotated IR"
+    StCarried -> "the carried IR"
+    StUnrolled -> "the unrolled IR"
+    StVectorised -> "the vectorised IR"
+    StSpread -> "the spread IR"
+    StRewritten -> "the rewritten IR"
+    StPacked -> "the packed IR"
+    StLegalised -> "the legalised IR"
+    StShared -> "the legal IR with shared slots"
+    StLegalRewritten -> "the rewritten legal IR"
+    StFlattened -> "the flattened IR"
+    StSelected -> "the selected MIR"
+    StHoisted -> "the hoisted MIR"
+    StAllocated -> "the allocated MIR"
+    StFinal -> "the final MIR"
+
+// How the object path runs its checkers (D195).
+struct Checks[T: Stages]
+    // Whether each stage's checkers run.
+    verify: bool
+    // A test's hand on the pipeline: called with what each stage made, before its checkers read it, so a
+    // test can plant the fault a checker exists to catch. The IR stages pass the module with no
+    // functions selected and no registers.
+    tamper: Option[&Fn(Stage, MModule[T::L], Buf[Buf[PReg]])]
+    // The optimiser's level (D270): at `O0` the path is exactly the stages below, at `O1` and above
+    // the optimiser's passes run first and its back session after legalisation (D1250), each one's
+    // output checked.
+    opt: OptLevel = O0
+    // Whether each optimiser rewrite is also checked by running the function before and after it
+    // (D1380), which happens only with `verify`: on here, which is what the tests build, and off in a
+    // compile the command line makes unless `--validate` asks.
+    validate: bool = true
+
+// The stage the optimiser's pass `name` ends.
+stage_after(name: string) -> Stage = name match
+    "promote" -> StPromoted
+    "selfcalls" -> StLooped
+    "rotate" -> StRotated
+    "carry" -> StCarried
+    "unroll" -> StUnrolled
+    "vectorise" -> StVectorised
+    "spread" -> StSpread
+    "egraph" -> StRewritten
+    "slp" -> StPacked
+    "share" -> StShared
+    "back" -> StLegalRewritten
+    _ -> panic(s"no stage follows a pass called '${name}'")
+
+// The optimiser's validation when `on` asks for it.
+private validation_of(on: bool) -> Validation = if on then validation_on() else validation_off()
+
+// Every checker on, nothing tampered: what the object path runs.
+checked[T: Stages]() -> Checks[T] = Checks[T](true, None)
+
+// No checker: the stages alone.
+unchecked[T: Stages]() -> Checks[T] = Checks[T](false, None)
+
+// The error of `checker` refusing the code at stage `s` with `lines`, or "" when `lines` is "".
+refusal(s: Stage, checker: string, lines: string) -> string
+    if lines == "" then return ""
+
+    s"internal error (a bug in EMIT, not in the program): the ${checker} refuses ${stage_code(s)}:\n${lines}"
+
+// `a` and `b`, one a line, either of them possibly "".
+join_lines(a: string, b: string) -> string = if a == "" then b else if b == "" then a else a + "\n" + b
+
+// Each of `n` functions' `check(k)`, one a line.
+private per_func(n: usize, check: &Fn(usize) -> string) -> string
+    var out = ""
+
+    for k in 0..<n
+        out = join_lines(out, check(k))
+
+    out
+
+// The first refusal of the checkers of stage `s` over `mm` and `regs`, in the order they run, or "".
+stage_errors[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]]) -> string
+    val m = mm.m
+    val n = mm.funcs.len()
+    val mir = () -> refusal(s, "MIR verifier", per_func(n, (k: usize) -> T.verify_func(m, mm.funcs[k])))
+
+    s match
+        StInput -> refusal(s, "IR verifier", verify_text(m))
+        StPromoted -> refusal(s, "IR verifier", verify_text(m))
+        StLooped -> refusal(s, "IR verifier", verify_text(m))
+        StRotated -> refusal(s, "IR verifier", verify_text(m))
+        StCarried -> refusal(s, "IR verifier", verify_text(m))
+        StUnrolled -> refusal(s, "IR verifier", verify_text(m))
+        StVectorised -> refusal(s, "IR verifier", verify_text(m))
+        StSpread -> refusal(s, "IR verifier", verify_text(m))
+        StPacked -> refusal(s, "IR verifier", verify_text(m))
+        StRewritten -> refusal(s, "IR verifier", verify_text(m))
+        StLegalised -> legal_stage_errors[T](s, m)
+        StShared -> legal_stage_errors[T](s, m)
+        StLegalRewritten -> legal_stage_errors[T](s, m)
+        StFlattened -> refusal(s, "IR verifier", verify_text(m))
+        StSelected -> mir()
+        StHoisted -> mir()
+        StAllocated ->
+            val v = mir()
+
+            if v != "" then v else refusal(s, "allocation checker", per_func(n, (k: usize) -> allocationText[T](mm.funcs[k], regs[k])))
+        StFinal ->
+            val v = mir()
+
+            if v != "" then return v
+
+            val r = refusal(s, "final register checker", per_func(n, (k: usize) -> finalText[T](mm.funcs[k], regs[k])))
+
+            if r != "" then r else refusal(s, "frame checker", per_func(n, (k: usize) -> T.final_check(mm.funcs[k], regs[k])))
+end stage_errors
+
+// The first refusal of the checkers of legal IR at stage `s` over `m`: the IR verifier, then the
+// legality checker against `T`'s table.
+private legal_stage_errors[T: Stages](s: Stage, m: &Module) -> string
+    val v = refusal(s, "IR verifier", verify_text(m))
+
+    if v != "" then v else refusal(s, "legality checker", legal_errors(m, T.legal_table()))
+
+// What table `t` takes, as the back session asks it of the nodes of `m`'s functions (D1251), with the
+// machine rules `rules` it selects by extraction where there are any (D1290), and what computing a
+// thread-local's address takes (D2286).
+legality_of(m: &Module, t: LegalTable, rules: Option[MachTable] = None, thread_local: u64 = 0) -> Legality =
+    Legality((ty: TypeId) -> type_held(m, t, ty), (op: Op, args: Buf[TypeId], amount: Option[u64]) -> op_legal(m, t, op, args, amount), rules,
+        buf(), thread_local)
+
+// `picks`, made on the functions `maps` maps from, on what they became: a pick any of whose values is
+// gone is dropped, and its operation is selected by hand (D1294). Where no back session ran there are none, for
+// any function: that is how selection knows an unoptimised module.
+carried(picks: Buf[Buf[Pick]], maps: Buf[Buf[u32]]) -> Buf[Buf[Pick]]
+    var out: Buf[Buf[Pick]] = buf()
+
+    if picks.is_empty() then return out
+
+    for k in 0..<maps.len()
+        var kept: Buf[Pick] = buf()
+
+        if k < picks.len()
+            for p in picks[k]
+                val map = maps[k]
+                val root = map[usize(u32(p.root))]
+                var ops: Buf[ValueId] = buf()
+                var whole = root != GONE
+
+                for o in p.ops
+                    val v = map[usize(u32(o))]
+
+                    if v == GONE then whole = false
+
+                    ops.push(ValueId(v))
+
+                if whole then kept.push(Pick(ValueId(root), p.rule, ops))
+
+        out.push(kept)
+
+    out
+
+// What a value no longer in a function maps to (`flatten_mapped`).
+private val GONE: u32 = 0xffffffff
+
+// Stage `s` done: `c`'s tamper, then, when `c` verifies, the stage's checkers. The first refusal, or "".
+private passed[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]], c: Checks[T]) -> string
+    c.tamper match
+        Some(t) -> t(s, mm, regs)
+        None -> ()
+
+    if c.verify then stage_errors[T](s, mm, regs) else ""
+
+// Module `m` compiled for `T`, in place, to selected MIR: checked as it was handed over, checked for what
+// the convention cannot place yet, legalised, flattened with its static rounding modes set in the environment
+// (`place_modes`), then selected, each stage's output checked under `c`. At `c.opt` above `O0` the
+// optimiser runs after the first check, and its back session on the legal IR before flattening (D253,
+// D1250).
+pipeline_compile[T: Stages](m: &Module, c: Checks[T]) -> Result[MModule[T::L], string]
+    val none: Buf[Buf[PReg]] = buf()
+    val ir = MModule[T::L](m, buf())
+    var e = passed[T](StInput, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    e = T.ready_hooks(m)
+
+    if e != "" then return Err(e)
+
+    e = optimise_for(m, c.opt, c.verify, T.address_costs(), (name: string) -> passed[T](stage_after(name), ir, none, c), validation_of(c.validate))
+
+    if e != "" then return Err(e)
+
+    e = T.boundary_check(m)
+
+    if e != "" then return Err(e)
+
+    var held = ir_held[T](m, c)
+
+    e = legalise(m, T.legal_table())
+
+    if e != "" then return Err(e)
+
+    e = passed[T](StLegalised, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    e = survival_all(m, held, "legalise")
+
+    if e != "" then return Err(e)
+
+    val legal = legality_of(m, T.legal_table(), T.machine_rules(), T.thread_local_cost())
+
+    e = optimise_legal(m, c.opt, c.verify, T.address_costs(), legal, (name: string) -> passed[T](stage_after(name), ir, none, c), validation_of(c.validate))
+
+    if e != "" then return Err(e)
+
+    held = ir_held[T](m, c)
+
+    val picks = carried(legal.picks, flatten_mapped(m))
+
+    // Written into the flat functions as they stand, so what was picked keeps its place.
+    place_modes(m, T.legal_table())
+
+    e = passed[T](StFlattened, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    e = survival_all(m, held, "flatten")
+
+    if e != "" then return Err(e)
+
+    held = defined_held[T](m, c)
+
+    val mm = MModule[T::L](m, T.select_all(m, picks)?)
+
+    e = passed[T](StSelected, mm, none, c)
+
+    if e != "" then return Err(e)
+
+    e = mir_survival[T](m, held, mm.funcs, "select")
+
+    if e != "" then Err(e) else Ok(mm)
+end pipeline_compile
+
+// Whether `c` checks that every source place survives each stage (D1475): with the optimiser's
+// validation, on the checkers' switch (D1380).
+private surviving[T: Stages](c: Checks[T]) -> bool = c.verify && c.validate
+
+// The places each function of `m` holds, where `c` checks survival; none otherwise, which checks nothing.
+private ir_held[T: Stages](m: &Module, c: Checks[T]) -> Buf[Buf[Place]] = if surviving[T](c) then held_all(m) else buf()
+
+// The places each function `m` defines holds, where `c` checks survival: selection makes one MIR
+// function for each, in order, and none for a declaration.
+private defined_held[T: Stages](m: &Module, c: Checks[T]) -> Buf[Buf[Place]]
+    var out: Buf[Buf[Place]] = buf()
+
+    if !surviving[T](c) then return out
+
+    for f in m.funcs
+        if f.is_defined() then out.push(held_places(f))
+
+    out
+
+// The places each function of `mm` holds, where `c` checks survival, before a stage that rewrites them in
+// place; each function's list of deletions is emptied for the stage to declare its own (D1474).
+private mir_held[T: Stages](mm: MModule[T::L], c: Checks[T]) -> Buf[Buf[Place]]
+    var out: Buf[Buf[Place]] = buf()
+
+    if !surviving[T](c) then return out
+
+    for f in mm.funcs
+        f.dropped.clear()
+        out.push(held_places(f))
+
+    out
+
+// The first refusal of stage `pass` for losing a place one of `funcs` held (`held`), or "".
+private mir_survival[T: Stages](m: &Module, held: Buf[Buf[Place]], funcs: Buf[&Func[T::L]], pass: string) -> string
+    for k in 0..<funcs.len()
+        if k >= held.len() then break
+
+        val e = survival_text(m, held[k], funcs[k], pass)
+
+        if e != "" then return e
+
+    ""
+
+// Allocates every function of `mm`, in place; the first refusal.
+allocate_funcs[T: Stages](mm: MModule[T::L]) -> Result[AllocatedModule[T::L], string]
+    var regs: Buf[Buf[PReg]] = buf()
+
+    for f in mm.funcs
+        regs.push(allocate[T](f)?.reg)
+
+    Ok(AllocatedModule[T::L](mm, regs))
+
+// Whether `r` is a register a callee keeps, in any of `T`'s banks.
+keeps_across_calls[T: Target](r: PReg) -> bool
+    for b in 0..<T.banks()
+        if holds(T.callee_saved(b), r) then return true
+
+    false
+
+// The callee-saved registers some value holds, in the order they first appear. The banks' numbers are
+// apart, so the register alone says which it is.
+private saved_of[T: Target](regs: Buf[PReg]) -> Buf[PReg]
+    var saved: Buf[PReg] = buf()
+
+    for r in regs
+        if r != NOREG && keeps_across_calls[T](r) && !holds(saved, r) then saved.push(r)
+
+    saved
+
+// Frames every function of `am`, in place; the first refusal.
+frame_funcs[T: Stages](am: AllocatedModule[T::L]) -> Result[FramedModule[T::L], string]
+    var frames: Buf[Frame] = buf()
+
+    for k in 0..<am.mm.funcs.len()
+        frames.push(frame[T](am.mm.funcs[k], am.regs[k], saved_of[T](am.regs[k]))?)
+
+    Ok(FramedModule[T::L](am.mm, am.regs, frames))
+
+// Module `m` compiled, in place, to final MIR — registers allocated, frames laid out — each stage's
+// output checked under `c`. At `c.opt` above `O0` a constant wanted past a call is made again there where that
+// is no dearer than keeping it (D2654), the constants of loops leave them before allocation (D2544), and framed
+// code branches past its empty blocks (D2547) and has its blocks put in order (D2613).
+pipeline_final[T: Stages](m: &Module, c: Checks[T]) -> Result[FramedModule[T::L], string]
+    val mm = pipeline_compile[T](m, c)?
+    var held = mir_held[T](mm, c)
+    var e = ""
+
+    if c.opt != O0
+        for f in mm.funcs
+            remake[T](f)
+            hoist[T](f)
+
+        e = passed[T](StHoisted, mm, buf(), c)
+
+        if e != "" then return Err(e)
+
+        e = mir_survival[T](m, held, mm.funcs, "hoist")
+
+        if e != "" then return Err(e)
+
+        held = mir_held[T](mm, c)
+
+    val am = allocate_funcs[T](mm)?
+
+    e = passed[T](StAllocated, am.mm, am.regs, c)
+
+    if e != "" then return Err(e)
+
+    e = mir_survival[T](m, held, am.mm.funcs, "allocate")
+
+    if e != "" then return Err(e)
+
+    held = mir_held[T](am.mm, c)
+
+    val fm = frame_funcs[T](am)?
+
+    if c.opt != O0
+        for f in fm.mm.funcs
+            straighten[T](f)
+            place_blocks[T](f, c.opt == O2)
+
+    e = passed[T](StFinal, fm.mm, fm.regs, c)
+
+    if e != "" then return Err(e)
+
+    e = mir_survival[T](m, held, fm.mm.funcs, "frame")
+
+    if e != "" then Err(e) else Ok(fm)
+end pipeline_final

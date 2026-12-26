@@ -1,0 +1,966 @@
+module org.emitcode.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.backend.reg_bytes
+
+// Vectors on AArch64 (`docs/aarch64.md § Vectors`, D2506, D2507): what each operation becomes, and every one
+// run at every stage — selected, allocated, final — against the IR's interpreter, on lanes at the edges of
+// their width. The words of the encodings are in `tests_vector_encode.sysl`.
+
+// -- programs ---------------------------------------------------------------------------------------
+
+// `@main` of two registers' halves, `%x` and `%y` as `ty`, whose last value `%r`, a register, comes back
+// as its two halves.
+private halves(ty: string, lines: string) -> string
+    func_text("%a: i64, %b: i64, %c: i64, %d: i64", "(i64, i64)", raw"""
+        %x0 = vec.splat <2 x i64>, %a
+        %x1 = vec.insert %x0, %b, i32 1
+        %y0 = vec.splat <2 x i64>, %c
+        %y1 = vec.insert %y0, %d, i32 1
+        """ + s"%x = bitcast ${ty}, %x1\n%y = bitcast ${ty}, %y1\n" + lines + raw"""
+        %s = bitcast <2 x i64>, %r
+        %s0 = vec.extract %s, i32 0
+        %s1 = vec.extract %s, i32 1
+        ret %s0, %s1
+        """)
+
+// Halves whose lanes, at every width, are 0, 1, −1, the least and the greatest, and neighbours of those.
+private val INTS: []const u64 = [0, 1, 2, 0xffffffffffffffff,
+    0x8000000000000000, 0x7fffffffffffffff, 0x7fffffffffffffff, 0x8000000000000000,
+    0x80000000_7fffffff, 0x00000001_ffffffff, 0x7fffffff_80000000, 0x00000001_ffffffff,
+    0x80007fff_0001ffff, 0x12345678_9abcdef0, 0x7fff8000_ffff0001, 0x0fedcba9_87654321,
+    0x807f01ff_00fe7f80, 0x0102030405060708, 0x7f80ff01_00017f80, 0x0807060504030201,
+    0x1122334455667788, 0x99aabbccddeeff00, 0x1122334455667788, 0x99aabbccddeeff00]
+
+// The same as the lanes of floats: zeros of both signs, ones, infinities, quiet and signalling NaNs, the
+// least subnormal and the greatest number.
+private val F64S: []const u64 = [0x0000000000000000, 0x3ff0000000000000, 0x8000000000000000, 0x4000000000000000,
+    0x7ff0000000000000, 0x7ff8000000000000, 0x7ff0000000000000, 0x3ff0000000000000,
+    0xfff0000000000000, 0x0000000000000001, 0x7ff0000000000000, 0x7fefffffffffffff,
+    0x7ff0000000000001, 0xbff8000000000000, 0x3ff0000000000000, 0xbff8000000000000,
+    0x3fb999999999999a, 0x4024000000000000, 0x3fc999999999999a, 0x4008000000000000]
+
+private val F32S: []const u64 = [0x3f800000_00000000, 0x7f800000_c0000000, 0x40000000_80000000, 0x7f800000_3f800000,
+    0x7fc00000_ff800000, 0x00000001_7f7fffff, 0x3f800000_7f800000, 0x3f800000_7f7fffff,
+    0x3dcccccd_41200000, 0x7f800001_bfc00000, 0x3e4ccccd_40400000, 0x3f800000_bfc00000]
+
+private ints(ty: string, lines: string) = runs(halves(ty, lines), rows(INTS, 4))
+
+private val WIDTHS: []const (string, string) = [("<16 x i8>", "i8"), ("<8 x i16>", "i16"), ("<4 x i32>", "i32"), ("<2 x i64>", "i64")]
+
+// -- each operation, on every lane width -------------------------------------------------------------
+
+@test(timeout: 200000)
+vector_integer_arithmetic_runs()
+    for (ty, _) in WIDTHS
+        for op in ["add.wrap", "sub.wrap", "mul.wrap", "and", "or", "xor"] do ints(ty, s"%r = ${op} %x, %y\n")
+
+        ints(ty, "%r = neg.wrap %x\n")
+        ints(ty, "%r = not %x\n")
+
+@test(timeout: 200000)
+vector_comparisons_run()
+    for (ty, _) in WIDTHS
+        for p in ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+            ints(ty, s"%m = cmp.${p} %x, %y\n%r = ext.s ${ty}, %m\n")
+
+// A carry chain over lanes, each lane's carry its own: the flags hold one carry, so the others wait in registers.
+@test(timeout: 200000)
+vector_carry_chains_run()
+    for (ty, _) in WIDTHS
+        ints(ty, "%l, %k = add.flag.u %x, %y\n%h = add.carry.wrap %y, %x, %k\n%r = xor %l, %h\n")
+        ints(ty, "%l, %k = sub.flag.u %x, %y\n%h = sub.borrow.wrap %y, %x, %k\n%r = xor %l, %h\n")
+        ints(ty, "%k = cmp.ult %x, %y\n%m = cmp.borrow.slt %y, %x, %k\n%r = select %m, %x, %y\n")
+
+@test(timeout: 200000)
+vector_select_runs()
+    for (ty, _) in WIDTHS
+        ints(ty, "%m = cmp.slt %x, %y\n%r = select %m, %y, %x\n")
+        // The mask's own register is wanted after the choice.
+        ints(ty, s"%m = cmp.ult %x, %y\n%v = select %m, %x, %y\n%e = ext.s ${ty}, %m\n%r = xor %v, %e\n")
+        ints(ty, "%m = cmp.eq %x, %y\n%n = cmp.slt %x, %y\n%o = or %m, %n\n%p = not %o\n%r = select %p, %y, %x\n")
+
+// Each shift, by one amount in every lane at each end of the lane's width, and by the lanes of a vector.
+@test(timeout: 200000)
+vector_shifts_run()
+    for (ty, e) in WIDTHS
+        val w = if e == "i8" then 8 else if e == "i16" then 16 else if e == "i32" then 32 else 64
+
+        for op in ["shl.poison", "shr.s.poison", "shr.u.poison"]
+            for by in [0, 1, w - 1]
+                ints(ty, s"%n = vec.splat ${ty}, ${e} ${by}\n%r = ${op} %x, %n\n")
+
+            ints(ty, s"%k = vec.splat ${ty}, ${e} ${w - 1}\n%n = and %y, %k\n%r = ${op} %x, %n\n")
+end vector_shifts_run
+
+@test(timeout: 200000)
+vector_float_operations_run()
+    for (ty, cases, m) in [("<2 x f64>", F64S, "<2 x i64>"), ("<4 x f32>", F32S, "<4 x i32>")]
+        for p in ["oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "ugt", "uge", "ult", "ule", "une", "uno"]
+            runs(halves(ty, s"%m = fcmp.${p} %x, %y\n%r = ext.s ${m}, %m\n"), rows(cases, 4))
+
+        for op in ["fneg", "fabs"]
+            runs(halves(ty, s"%r = ${op} %x\n"), rows(cases, 4))
+
+        // Each lane as a float, so that a NaN the operation makes is compared as one.
+        val e = if ty == "<2 x f64>" then "f64" else "f32"
+        val last = if e == "f64" then 1 else 3
+
+        for op in ["fadd %x, %y", "fsub %x, %y", "fmul %x, %y", "fdiv %x, %y", "fsqrt %x"]
+            for k in [0, last]
+                val t = halves(ty, s"%q = ${op}\n%z = vec.extract %q, i32 ${k}\n%r = add.wrap %x1, %x1\n")
+
+                runs(t.split("(i64, i64)").join(s"(${e}, i64)").split("ret %s0").join("ret %z"), rows(cases, 4))
+end vector_float_operations_run
+
+// -- lanes ------------------------------------------------------------------------------------------
+
+@test(timeout: 200000)
+vector_lanes_are_read_and_written()
+    for (ty, e) in WIDTHS
+        val n = if e == "i8" then 16 else if e == "i16" then 8 else if e == "i32" then 4 else 2
+
+        for k in [0, 1, n - 1]
+            ints(ty, s"%v = vec.extract %y, i32 ${k}\n%r = vec.insert %x, %v, i32 ${n - 1 - k}\n")
+            ints(ty, s"%v = vec.extract %y, i32 ${k}\n%r = vec.splat ${ty}, %v\n")
+
+            // By a value, through memory.
+            ints(ty, s"%i = and %a, i64 ${n - 1}\n%v = vec.extract %y, %i\n%r = vec.insert %x, %v, %i\n")
+
+            if e != "i64"
+                for x in ["ext.s", "ext.u"]
+                    ints(ty, s"%v = vec.extract %y, i32 ${k}\n%w = ${x} i64, %v\n%r = vec.splat <2 x i64>, %w\n")
+end vector_lanes_are_read_and_written
+
+@test
+vector_shuffles_run()
+    ints("<4 x i32>", "%r = vec.shuffle %x, %y, [3, 4, 0, 7]\n")
+    ints("<8 x i16>", "%r = vec.shuffle %x, %y, [0, 8, 1, 9, 2, 10, 3, 11]\n")
+    ints("<4 x i32>", "%q = vec.shuffle %x, %y, [1, 6]\n%r = vec.shuffle %q, %q, [0, 1, 1, 0]\n")
+
+// A conversion of every lane to twice its width and back, each half of the wide ones seen, and across more
+// than one doubling (D2566).
+@test(timeout: 200000)
+vector_width_conversions_run()
+    for (k, narrow, wide) in [(16, "i8", "i16"), (8, "i16", "i32"), (4, "i32", "i64")]
+        for x in ["ext.s", "ext.u"]
+            // The widened lanes added to themselves shifted, so that a wrong upper half is seen in the lower.
+            val all = s"%w = ${x} <${k} x ${wide}>, %x\n%m = mul.wrap %w, %w\n%h = vec.splat <${k} x ${wide}>, ${wide} ${if k == 16 then 8 else if k == 8 then 16 else 32}\n%u = shr.u.poison %m, %h\n"
+
+            ints(s"<${k} x ${narrow}>", all + s"%r = trunc.wrap <${k} x ${narrow}>, %u\n")
+            ints(s"<${k} x ${narrow}>", s"%w = ${x} <${k} x ${wide}>, %x\n%r = trunc.wrap <${k} x ${narrow}>, %w\n")
+
+    ints("<16 x i8>", "%w = ext.s <16 x i32>, %x\n%v = ext.u <16 x i32>, %y\n%a2 = add.wrap %w, %v\n%h = vec.splat <16 x i32>, i32 8\n%u = shr.u.poison %a2, %h\n%r = trunc.wrap <16 x i8>, %u\n")
+end vector_width_conversions_run
+
+@test
+vector_constants_run()
+    for c in ["<4 x i32> [0, 0, 0, 0]", "<4 x i32> [-1, -1, -1, -1]", "<4 x i32> [1, 2, 3, 4]", "<4 x i32> [7, 0, 0, 0]", "<4 x i32> [0, 0, 0, 7]",
+            "<4 x i32> [70000, 70000, 70000, 70000]", "<4 x i32> [5, 6, 5, 6]"]
+        ints("<4 x i32>", s"%r = add.wrap %x, ${c}\n")
+
+    ints("<16 x i8>", "%r = xor %x, <16 x i8> [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]\n")
+    ints("<8 x i16>", "%r = xor %x, <8 x i16> [258, 258, 258, 258, 258, 258, 258, 258]\n")
+
+// A constant mask is lanes of all ones and all zeros, not of 1 and 0.
+@test
+vector_constant_masks_run()
+    for (ty, e) in WIDTHS
+        val n = if e == "i8" then 16 else if e == "i16" then 8 else if e == "i32" then 4 else 2
+        var bits: Buf[string] = buf()
+
+        for k in 0..<n do bits.push(s"${(k + 1) % 2}")
+
+        val mask = s"<${n} x i1> [${bits.join(", ")}]"
+
+        ints(ty, s"%r = select ${mask}, %x, %y\n")
+        ints(ty, s"%m = cmp.slt %x, %y\n%k = xor %m, ${mask}\n%r = ext.s ${ty}, %k\n")
+
+    // Legalisation takes a constant mask apart; one handed to selection is whole lanes too.
+    val got = selected_flat(halves("<4 x i32>", "%m = cmp.slt %x, %y\n%k = xor %m, <4 x i1> [1, 1, 1, 1]\n%r = ext.s <4 x i32>, %k\n"))
+
+    assert(got.contains(" = movi.16b 0xff\n"))
+
+// The instruction shifts right by as much as a lane's width, which selection never asks: nothing is left of
+// an unsigned lane, and of a signed one its sign.
+@test
+vector_a_right_shift_by_the_whole_width()
+    for (op, k, want) in [("shr.u", VsUshr, "ret 0, 0, 0, 0, 0, 0, 0, 0"), ("shr.s", VsSshr, "ret 18374686479671623680, 65535, 0, 0, 0, 0, 0, 0")]
+        val mm = compile_text(halves("<16 x i8>", s"%r = ${op}.poison %x, <16 x i8> [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]\n"))
+        val f = mm.funcs[0]
+        var changed = 0
+
+        for i in 0..<f.insts.len()
+            if f.insts[i].op == MVShI(k, LnB, 7)
+                var x = f.insts[i]
+
+                x.op = MVShI(k, LnB, 8)
+                f.insts[i] = x
+                changed += 1
+
+        assert_eq(changed, 1)
+        assert_eq(mend_text(run_mir(mm, "main", [0x807f01020304_0506, 0x0102030405068081, 0, 0])), want)
+
+// -- memory, calls and pressure ---------------------------------------------------------------------
+
+// Vectors read from a list between narrower arguments: each at a multiple of 16, the list left past it.
+@test
+vector_arguments_of_a_list_run()
+    val callee = raw"""
+        func @take(%n: i64, ...) -> <2 x i64> {
+            slot $ap : 8 align 8
+            %ap = addr $ap
+            va.start %ap
+            %a = va.arg i64, %ap
+            %v = va.arg <2 x i64>, %ap
+            %w = va.arg <2 x i64>, %ap
+            %b = va.arg i64, %ap
+            va.end %ap
+            %s = vec.splat <2 x i64>, %a
+            %t = vec.splat <2 x i64>, %b
+            %p = sub.wrap %v, %s
+            %q = xor %p, %w
+            %r = sub.wrap %q, %t
+            ret %r
+        }
+        """
+
+    runs(halves("<2 x i64>", "%r = call @take(%a, %b, %x, %y, %c)\n") + callee, rows(INTS, 4))
+
+// A homogeneous aggregate of vectors passed and returned, all 128 bits of each.
+@test
+vector_aggregates_cross_a_call_whole()
+    val main = halves("<2 x i64>", raw"""
+        %p = alloca i64 32, align 16
+        %q = alloca i64 32, align 16
+        %p1 = ptr.add %p, i64 16
+        store %x, %p, align 16
+        store %y, %p1, align 16
+        call @swap(%p) into %q
+        %q1 = ptr.add %q, i64 16
+        %u = load <2 x i64>, %q, align 16
+        %v = load <2 x i64>, %q1, align 16
+        %r = sub.wrap %u, %v
+        """)
+    val callee = raw"""
+        func @swap(%s: byval %pair) -> sret %pair into %d {
+            %s1 = ptr.add %s, i64 16
+            %d1 = ptr.add %d, i64 16
+            %a = load <2 x i64>, %s, align 16
+            %b = load <2 x i64>, %s1, align 16
+            store %b, %d, align 16
+            store %a, %d1, align 16
+            ret
+        }
+        """
+    val text = "emit 1\nlayout %pair = struct { <2 x i64> @0, <2 x i64> @16 } size 32 align 16\n" + main[7..<main.len] + callee
+
+    runs(text, rows(INTS, 4))
+    holds_all(text, ["ldr.q", "bl @swap(q0: "])
+
+// A frame saves of `v8`–`v15` the 64 bits a callee keeps, whatever a register holds.
+@test
+vector_a_frame_saves_the_half_a_callee_keeps()
+    val t = a64_description()
+
+    assert_eq(reg_bytes(t, V0 + 8), 8)
+    assert_eq(reg_bytes(t, V0 + 15), 8)
+    assert_eq(reg_bytes(t, 19), 8)
+
+// Every length of vector stored and loaded, with the bytes on each side of it left alone.
+@test(timeout: 200000)
+vector_memory_runs()
+    for n in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31]
+        ints("<16 x i8>", s"%t = alloca i64 48, align 16\nstore <16 x i8> [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], %t, align 16\n%p = ptr.add %t, i64 16\nstore %x, %p, align 16\n%q = ptr.add %t, i64 32\nstore %y, %q, align 16\n" +
+            s"%o = ptr.add %t, i64 1\n%v = load <${n} x i8>, %p, align 16\n%w = add.wrap %v, %v\nstore %w, %o, align 1\n%h = load <16 x i8>, %t, align 16\n%i = load <16 x i8>, %q, align 16\n%r = xor %h, %i\n")
+
+// A vector live across a call is in memory while it runs, however few of its bits a callee would keep.
+@test
+vector_values_live_across_a_call()
+    val callee = "func @g(%v: <4 x i32>, %n: i64) -> <4 x i32> {\n    %t = trunc.wrap i32, %n\n    %s = vec.splat <4 x i32>, %t\n    %r = mul.wrap %v, %s\n    ret %r\n}\n"
+    val main = halves("<4 x i32>", "%u = call @g(%x, %a)\n%w = call @g(%y, %b)\n%k = xor %x, %y\n%l = add.wrap %u, %k\n%r = sub.wrap %l, %w\n")
+
+    runs(main + callee, rows(INTS, 4))
+    assert(!final_text(main + callee).contains("d8"))
+
+// Forty vectors at once are more than the registers: some wait in memory, all 128 bits of them.
+@test(timeout: 200000)
+vector_values_are_spilled_whole()
+    var lines = ""
+
+    for k in 0..<40 do lines = lines + s"%v${k} = add.wrap %x, <4 x i32> [${k}, ${k + 1}, ${k * 3}, ${-k}]\n"
+
+    lines = lines + "%w0 = add.wrap %y, %v0\n"
+
+    for k in 1..<40 do lines = lines + s"%z${k} = mul.wrap %w${k - 1}, %v${k}\n%w${k} = xor %z${k}, %y\n"
+
+    ints("<4 x i32>", lines + "%r = add.wrap %w39, %x\n")
+end vector_values_are_spilled_whole
+
+// Vectors through the parameters of a loop's block, two of them trading places each time round.
+@test
+vector_values_go_round_a_loop()
+    ints("<4 x i32>", raw"""
+        br ^h(%x, %y, i32 0)
+        ^h(%p: <4 x i32>, %q: <4 x i32>, %i: i32):
+        %n = add.wrap %p, %q
+        %j = add.wrap %i, i32 1
+        %z = cmp.ult %j, i32 5
+        br.if %z, ^h(%q, %n, %j), ^e
+        ^e:
+        %r = sub.wrap %n, %p
+        """)
+
+// -- as text ----------------------------------------------------------------------------------------
+
+private holds_all(text: string, forms: []const string)
+    val got = body(text)
+
+    for x in forms
+        if !got.contains(x) then panic(s"no `${x}` in:\n${got}")
+
+@test
+vector_operations_are_one_instruction()
+    holds_all(halves("<4 x i32>", "%r = add.wrap %x, %y\n"), ["add.4s"])
+    holds_all(halves("<16 x i8>", "%r = sub.wrap %x, %y\n"), ["sub.16b"])
+    holds_all(halves("<8 x i16>", "%r = mul.wrap %x, %y\n"), ["mul.8h"])
+    holds_all(halves("<2 x i64>", "%r = neg.wrap %x\n"), ["neg.2d"])
+    holds_all(halves("<4 x i32>", "%m = cmp.ugt %x, %y\n%r = ext.s <4 x i32>, %m\n"), ["cmhi.4s"])
+    holds_all(halves("<4 x i32>", "%m = cmp.slt %x, %y\n%r = select %m, %x, %y\n"), ["cmgt.4s", "bsl.16b"])
+    holds_all(halves("<2 x f64>", "%r = fadd %x, %y\n"), ["fadd.2d"])
+    holds_all(halves("<4 x f32>", "%r = fsqrt %x\n"), ["fsqrt.4s"])
+    holds_all(halves("<4 x i32>", "%r = shl.poison %x, <4 x i32> [3, 3, 3, 3]\n"), ["shl.4s"])
+    holds_all(halves("<4 x i32>", "%r = shr.s.poison %x, %y\n"), ["neg.4s", "sshl.4s"])
+    holds_all(halves("<4 x i32>", "%r = add.wrap %x, <4 x i32> [0, 0, 0, 0]\n"), ["movi.16b 0x0"])
+
+    // A conversion of lanes stays in the registers (D2566).
+    val round = halves("<8 x i16>", "%w = ext.u <8 x i32>, %x\n%n = add.wrap %w, %w\n%r = trunc.wrap <8 x i16>, %n\n")
+
+    holds_all(round, ["zip1.8h", "zip2.8h", "uzp1.8h"])
+
+    // `halves` itself puts its values together and takes them apart in halves of 64 bits, and nothing narrower moves.
+    for l in ["ins.8h", "ins.4s", "umov.8h", "umov.4s"]
+        assert(!body(round).contains(l))
+
+    holds_all(halves("<4 x i32>", "%w = ext.s <4 x i64>, %x\n%n = add.wrap %w, %w\n%r = trunc.wrap <4 x i32>, %n\n"), ["zip1.4s", "zip2.4s", "sshr.2d", "uzp1.4s"])
+
+    // No instruction multiplies lanes of 64 bits: each is multiplied apart.
+    assert(!body(halves("<2 x i64>", "%r = mul.wrap %x, %y\n")).contains("mul.2d"))
+end vector_operations_are_one_instruction
+
+private holds_none(text: string, forms: []const string)
+    val got = body(text)
+
+    for x in forms
+        if got.contains(x) then panic(s"`${x}` in:\n${got}")
+
+// `v` in each of `n` lanes, as a constant's lanes are written.
+private alike(n: int, v: string) -> string
+    var parts: Buf[string] = buf()
+
+    for k in 0..<n do parts.push(v)
+
+    parts.join(", ")
+
+// The integer lanes of each width and how many a register has.
+private val COUNTS: []const (string, int) = [("<16 x i8>", 16), ("<8 x i16>", 8), ("<4 x i32>", 4), ("<2 x i64>", 2)]
+
+// -- constants (D2644) ------------------------------------------------------------------------------
+
+// The narrowest lane a constant repeats, a lane nobody gave taking any value.
+@test
+vector_a_constant_repeats_its_narrowest_lane()
+    val all = ~u64(0)
+
+    assert(repeated(Bits128(0, 0, all, all)) == Some((LnB, u64(0))))
+    assert(repeated(Bits128(0x0505050505050505, 0x0505050505050505, all, all)) == Some((LnB, u64(5))))
+    assert(repeated(Bits128(0x0105010501050105, 0x0105010501050105, all, all)) == Some((LnH, u64(0x105))))
+    assert(repeated(Bits128(0x0000000700000007, 0x0000000700000007, all, all)) == Some((LnS, u64(7))))
+    assert(repeated(Bits128(7, 7, all, all)) == Some((LnD, u64(7))))
+    assert(repeated(Bits128(7, 8, all, all)) == None)
+    // The upper half, or every other lane, is poison.
+    assert(repeated(Bits128(0x0000000700000007, 0, all, 0)) == Some((LnS, u64(7))))
+    assert(repeated(Bits128(7, 7, 0xffffffff, 0xffffffff)) == Some((LnS, u64(7))))
+    // Two given lanes that differ are not alike for the poison between them.
+    assert(repeated(Bits128(7, 8, 0xffffffff, 0xffffffff)) == None)
+    assert(repeated(Bits128(0, 0, 0, 0)) == Some((LnB, u64(0))))
+end vector_a_constant_repeats_its_narrowest_lane
+
+// Each instruction that fills a register, at each place of its byte, and the constants one past each.
+@test
+vector_the_one_instruction_for_a_splat()
+    assert(splat_op(LnB, 0) == Some(MVMovI(0)))
+    assert(splat_op(LnB, 255) == Some(MVMovI(255)))
+    assert(splat_op(LnH, 1) == Some(MVMovH(false, 1, 0)))
+    assert(splat_op(LnH, 0xff00) == Some(MVMovH(false, 255, 8)))
+    assert(splat_op(LnH, 0xfffe) == Some(MVMovH(true, 1, 0)))
+    assert(splat_op(LnH, 0xfeff) == Some(MVMovH(true, 1, 8)))
+    assert(splat_op(LnH, 0x0102) == None)
+    assert(splat_op(LnS, 255) == Some(MVMovS(false, 255, 0)))
+    assert(splat_op(LnS, 0x100) == Some(MVMovS(false, 1, 8)))
+    assert(splat_op(LnS, 0x80000) == Some(MVMovS(false, 8, 16)))
+    assert(splat_op(LnS, 0x80000000) == Some(MVMovS(false, 128, 24)))
+    assert(splat_op(LnS, 0xfffffff8) == Some(MVMovS(true, 7, 0)))
+    assert(splat_op(LnS, 0x7fffffff) == Some(MVMovS(true, 128, 24)))
+    assert(splat_op(LnS, 0x3f800000) == Some(MVFMovI(FzS, 0x70)))
+    assert(splat_op(LnS, 0x3f800001) == None)
+    assert(splat_op(LnS, 0x101) == None)
+    assert(splat_op(LnS, 0x00ffff00) == Some(MVMovD(0x66)))
+    assert(splat_op(LnD, 0x3ff0000000000000) == Some(MVFMovI(FzD, 0x70)))
+    assert(splat_op(LnD, 0x00ff00000000ffff) == Some(MVMovD(0x43)))
+    assert(splat_op(LnD, 255) == Some(MVMovD(1)))
+    assert(splat_op(LnD, 1) == None)
+    assert(splat_op(LnD, 0x3ff0000000000001) == None)
+end vector_the_one_instruction_for_a_splat
+
+// A constant is written by one instruction, and is the constant.
+@test(timeout: 2000)
+vector_constant_splats_are_one_instruction()
+    for (n, e, v, word) in [(16, "i8", "7", "movi.16b 0x7\n"), (8, "i16", "7", "movi.8h 0x7\n"), (8, "i16", "1792", "movi.8h 0x7, lsl 8\n"), (8, "i16", "-8", "mvni.8h 0x7\n"),
+            (4, "i32", "7", "movi.4s 0x7\n"), (4, "i32", "458752", "movi.4s 0x7, lsl 16\n"), (4, "i32", "-117440513", "mvni.4s 0x7, lsl 24\n"), (4, "i32", "16776960", "movi.2d 0x66\n"),
+            (4, "i32", "1065353216", "fmov.4s "), (2, "i64", "4607182418800017408", "fmov.2d "), (2, "i64", "255", "movi.2d 0x1\n")]
+        val ty = s"<${n} x ${e}>"
+        val lines = s"%r = xor %x, ${ty} [${alike(n, v)}]\n"
+
+        holds_all(halves(ty, lines), [word])
+        holds_none(halves(ty, lines), ["movz", "dup.4s", "dup.8h"])
+        ints(ty, lines)
+
+        // The same by `vec.splat` of the scalar.
+        holds_all(halves(ty, s"%t = vec.splat ${ty}, ${e} ${v}\n%r = xor %x, %t\n"), [word])
+        ints(ty, s"%t = vec.splat ${ty}, ${e} ${v}\n%r = xor %x, %t\n")
+
+    holds_all(halves("<4 x i32>", "%r = xor %x, <4 x i32> [70000, 70000, 70000, 70000]\n"), ["dup.4s.w"])
+    // A poison lane stands in the way of nothing.
+    holds_all(halves("<4 x i32>", "%r = add.wrap %x, <4 x i32> [1, _, 1, _]\n"), ["movi.4s 0x1\n"])
+    ints("<4 x i32>", "%q = add.wrap %x, <4 x i32> [1, _, 1, _]\n%r = vec.shuffle %q, %q, [0, 2, 0, 2]\n")
+    holds_all(halves("<2 x f64>", "%t = vec.splat <2 x f64>, f64 1.0\n%r = fadd %x, %t\n"), ["fmov.2d "])
+end vector_constant_splats_are_one_instruction
+
+// A shift by a whole lane or more is poison: it is no instruction, and never one that has no encoding.
+@test
+vector_a_shift_past_its_lane_is_nothing()
+    for op in ["shl", "shr.s", "shr.u"]
+        for (ty, n, w) in [("<16 x i8>", 16, "8"), ("<8 x i16>", 8, "16"), ("<4 x i32>", 4, "32"), ("<2 x i64>", 2, "64"), ("<4 x i32>", 4, "300")]
+            holds_none(halves(ty, s"%r = ${op}.poison %x, ${ty} [${alike(n, w)}]\n"), ["shl.", "sshr.", "ushr.", "sshl.", "ushl."])
+
+// -- comparisons with zero (D2645) ------------------------------------------------------------------
+
+@test(timeout: 200000)
+vector_comparisons_with_zero_hold_no_zero()
+    for (ty, n) in COUNTS
+        val none = s"${ty} [${alike(n, "0")}]"
+
+        for (cc, right, left) in [("eq", "cmeq", "cmeq"), ("ne", "cmeq", "cmeq"), ("slt", "cmlt", "cmgt"), ("sle", "cmle", "cmge"), ("sgt", "cmgt", "cmlt"), ("sge", "cmge", "cmle"),
+                ("ult", "", ""), ("ule", "cmeq", ""), ("ugt", "", ""), ("uge", "", "cmeq")]
+            for (word, a, b) in [(right, "%x", none), (left, none, "%x")]
+                val lines = s"%m = cmp.${cc} ${a}, ${b}\n%r = ext.s ${ty}, %m\n"
+
+                if word == ""
+                    holds_all(halves(ty, lines), ["movi.16b 0x0"])
+                else
+                    holds_all(halves(ty, lines), [word + "."])
+                    holds_none(halves(ty, lines), ["movi.16b"])
+
+                ints(ty, lines)
+end vector_comparisons_with_zero_hold_no_zero
+
+// A zero of either sign is the same to a comparison; a constant that is not all zeros is no zero.
+@test(timeout: 200000)
+vector_float_comparisons_with_zero_hold_no_zero()
+    for (ty, n, cases, m) in [("<2 x f64>", 2, F64S, "<2 x i64>"), ("<4 x f32>", 4, F32S, "<4 x i32>")]
+        for (p, right, left) in [("oeq", "fcmeq", "fcmeq"), ("ogt", "fcmgt", "fcmlt"), ("oge", "fcmge", "fcmle"), ("olt", "fcmlt", "fcmgt"), ("ole", "fcmle", "fcmge")]
+            for zero in ["0.0", "-0.0"]
+                val none = s"${ty} [${alike(n, zero)}]"
+
+                for (word, a, b) in [(right, "%x", none), (left, none, "%x")]
+                    val text = halves(ty, s"%m = fcmp.${p} ${a}, ${b}\n%r = ext.s ${m}, %m\n")
+
+                    holds_all(text, [word + "."])
+                    holds_none(text, ["movi."])
+                    runs(text, rows(cases, 4))
+
+    val mixed = halves("<2 x f64>", "%m = fcmp.olt %x, <2 x f64> [0.0, 1.0]\n%r = ext.s <2 x i64>, %m\n")
+
+    holds_none(mixed, ["fcmlt."])
+    runs(mixed, rows(F64S, 4))
+end vector_float_comparisons_with_zero_hold_no_zero
+
+@test
+vector_a_constant_with_one_lane_not_zero_is_compared_in_a_register()
+    val lines = "%m = cmp.slt %x, <4 x i32> [0, 0, 0, 1]\n%r = ext.s <4 x i32>, %m\n"
+
+    holds_none(halves("<4 x i32>", lines), ["cmlt."])
+    ints("<4 x i32>", lines)
+
+// -- products by an element (D2646) -----------------------------------------------------------------
+
+@test(timeout: 2000)
+vector_a_product_by_a_lane_reads_it_where_it_is()
+    for k in 0..<4
+        for (a, b) in [("%x", "%t"), ("%t", "%x")]
+            val lines = s"%e = vec.extract %y, i32 ${k}\n%t = vec.splat <4 x i32>, %e\n%r = mul.wrap ${a}, ${b}\n"
+
+            holds_all(halves("<4 x i32>", lines), ["mul.4s", s"[${k}]"])
+            holds_none(halves("<4 x i32>", lines), ["dup.4s", "umov.4s"])
+            ints("<4 x i32>", lines)
+
+    // A splat two products read is made for neither.
+    val twice = "%e = vec.extract %y, i32 1\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %x, %t\n%r = mul.wrap %p, %t\n"
+
+    holds_all(halves("<4 x i32>", twice), ["mul.4s", "[1]"])
+    holds_none(halves("<4 x i32>", twice), ["dup.4s", "umov.4s"])
+    ints("<4 x i32>", twice)
+
+    // Lanes of 16 bits reach only half the registers, and a sum has no such form: the lane fills a register.
+    holds_all(halves("<8 x i16>", "%e = vec.extract %y, i32 1\n%t = vec.splat <8 x i16>, %e\n%r = mul.wrap %x, %t\n"), ["dup.8h %", "mul.8h"])
+    holds_all(halves("<4 x i32>", "%e = vec.extract %y, i32 1\n%t = vec.splat <4 x i32>, %e\n%r = add.wrap %x, %t\n"), ["dup.4s %", "add.4s"])
+    // A splat of an integer that is no lane is in a general register, which no such product reads.
+    holds_all(halves("<4 x i32>", "%e = trunc.wrap i32, %a\n%t = vec.splat <4 x i32>, %e\n%r = mul.wrap %x, %t\n"), ["dup.4s.w", "mul.4s"])
+end vector_a_product_by_a_lane_reads_it_where_it_is
+
+@test(timeout: 200000)
+vector_a_float_product_by_a_lane_or_a_scalar()
+    for (ty, e, n, cases) in [("<2 x f64>", "f64", 2, F64S), ("<4 x f32>", "f32", 4, F32S)]
+        for k in 0..<n
+            val t = halves(ty, s"%e = vec.extract %y, i32 ${k}\n%t = vec.splat ${ty}, %e\n%q = fmul %x, %t\n%z = vec.extract %q, i32 ${n - 1}\n%r = add.wrap %x1, %x1\n")
+            val text = t.split("(i64, i64)").join(s"(${e}, i64)").split("ret %s0").join("ret %z")
+
+            holds_all(text, ["fmul.", s"[${k}]"])
+            runs(text, rows(cases, 4))
+
+    // A scalar is lane 0 of its own register; a sum of two such has no form.
+    val scalar = "%f = bitcast f64, %c\n%g = fadd %f, %f\n%t = vec.splat <2 x f64>, %g\n"
+
+    holds_all(halves("<2 x f64>", scalar + "%r = fmul %t, %x\n"), ["fmul.2d", "[0]"])
+    holds_none(halves("<2 x f64>", scalar + "%r = fmul %t, %x\n"), ["dup.2d.d"])
+    holds_all(halves("<2 x f64>", scalar + "%r = fadd %t, %x\n"), ["dup.2d.d"])
+    // By a constant, the constant in every lane.
+    holds_all(halves("<2 x f64>", "%t = vec.splat <2 x f64>, f64 2.0\n%r = fmul %x, %t\n"), ["fmov.2d ", "fmul.2d"])
+end vector_a_float_product_by_a_lane_or_a_scalar
+
+// -- a lane in every lane, and splats that are not made (D2730) --------------------------------------
+
+// Every lane of every width fills a register by one instruction, with no general register between.
+@test(timeout: 200000)
+vector_a_lane_fills_a_register()
+    for (n, ty, l) in [(16, "<16 x i8>", "16b"), (8, "<8 x i16>", "8h"), (4, "<4 x i32>", "4s"), (2, "<2 x i64>", "2d")]
+        for k in 0..<n
+            val lines = s"%e = vec.extract %y, i32 ${k}\n%t = vec.splat ${ty}, %e\n%r = add.wrap %x, %t\n"
+
+            holds_all(halves(ty, lines), [s"dup.${l} %", s"[${k}]"])
+            // The halves are put together from general registers and taken apart into them: `dup.2d.x`, `umov.2d.x`.
+            holds_none(halves(ty, lines), if n == 2 then ["umov.2d.x %y"] else ["umov.16b", "umov.8h", "umov.4s", s"dup.${l}."])
+            ints(ty, lines)
+
+    // A lane of another width is not one: its low byte in every lane is taken out first.
+    val part = "%w = bitcast <8 x i16>, %y\n%e = vec.extract %w, i32 1\n%n = trunc.wrap i8, %e\n%t = vec.splat <16 x i8>, %n\n%r = add.wrap %x, %t\n"
+
+    holds_all(halves("<16 x i8>", part), ["dup.16b.w"])
+    ints("<16 x i8>", part)
+
+    // A lane something else reads is taken out for that, and the register is filled from the vector all the same.
+    val both = "%e = vec.extract %y, i32 1\n%t = vec.splat <4 x i32>, %e\n%u = add.wrap %x, %t\n%g = add.wrap %e, i32 7\n%r = vec.insert %u, %g, i32 0\n"
+
+    holds_all(halves("<4 x i32>", both), ["dup.4s %", "[1]", "umov.4s.w"])
+    ints("<4 x i32>", both)
+end vector_a_lane_fills_a_register
+
+// The splat is made where one of its readers has no form that reads a lane, or is a product of two splats.
+@test(timeout: 200000)
+vector_a_splat_is_made_once_for_a_reader_that_needs_it()
+    val sum = "%e = vec.extract %y, i32 2\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %x, %t\n%r = add.wrap %p, %t\n"
+    val square = "%e = vec.extract %y, i32 2\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %t, %t\n%q = mul.wrap %x, %t\n%r = xor %p, %q\n"
+    val pair = "%e = vec.extract %y, i32 2\n%t = vec.splat <4 x i32>, %e\n%f = vec.extract %x, i32 1\n%u = vec.splat <4 x i32>, %f\n%p = mul.wrap %t, %u\n%q = mul.wrap %x, %t\n%s9 = mul.wrap %y, %u\n%w = xor %p, %q\n%r = xor %w, %s9\n"
+
+    for lines in [sum, square, pair]
+        holds_all(halves("<4 x i32>", lines), ["dup.4s %"])
+        ints("<4 x i32>", lines)
+
+// A float scalar is lane 0 of its register for each of its readers, and an extracted one the lane it was.
+@test(timeout: 200000)
+vector_a_float_splat_of_two_products_is_not_made()
+    val scalar = "%f = bitcast f64, %c\n%g = fadd %f, %f\n%t = vec.splat <2 x f64>, %g\n%p = fmul %x, %t\n%r = fmul %t, %p\n"
+    val lane = "%e = vec.extract %y, i32 1\n%t = vec.splat <2 x f64>, %e\n%p = fmul %x, %t\n%r = fmul %t, %p\n"
+    val sum = "%f = bitcast f64, %c\n%g = fadd %f, %f\n%t = vec.splat <2 x f64>, %g\n%p = fmul %x, %t\n%r = fadd %t, %p\n"
+
+    holds_all(halves("<2 x f64>", scalar), ["fmul.2d", "[0]"])
+    holds_none(halves("<2 x f64>", scalar), ["dup.2d %", "dup.2d.d"])
+    holds_all(halves("<2 x f64>", lane), ["fmul.2d", "[1]"])
+    holds_none(halves("<2 x f64>", lane), ["dup.2d %", "dup.2d.d", "dup.d.2d"])
+    holds_all(halves("<2 x f64>", sum), ["dup.2d.d"])
+
+    for lines in [scalar, lane, sum]
+        runs(halves("<2 x f64>", lines), rows(FINITE, 4))
+
+// Halves that are finite both as one `f64` and as two `f32`s, whose products are finite too: a NaN's bits are not said.
+private val FINITE: []const u64 = [0x3ff0000000000000, 0x4000000040400000, 0xbff8000000000000, 0x3f800000c0000000,
+    0x8000000000000000, 0x3fe000003f000000, 0x4008000000000000, 0xbf80000040a00000]
+
+// The readers may be in other blocks than the splat, one after another or on two ways.
+@test(timeout: 200000)
+vector_a_splat_read_in_other_blocks_is_not_made()
+    val head = raw"""
+        %x0 = vec.splat <2 x i64>, %a
+        %x = bitcast <4 x i32>, %x0
+        %e = vec.extract %x, i32 1
+        %t = vec.splat <4 x i32>, %e
+        %z = cmp.slt %a, i64 0
+        br.if %z, ^one, ^two
+    ^one:
+        %p = mul.wrap %x, %t
+        br ^end(%p)
+    ^two:
+        %y = add.wrap %x, <4 x i32> [1, 2, 3, 4]
+        %q = mul.wrap %t, %y
+        br ^end(%q)
+    ^end(%v: <4 x i32>):
+        %w = bitcast <2 x i64>, %v
+        %s0 = vec.extract %w, i32 0
+        %s1 = vec.extract %w, i32 1
+        %r = xor %s0, %s1
+        ret %r
+        """
+    val text = func_text("%a: i64", "i64", head)
+
+    holds_all(text, ["mul.4s"])
+    holds_none(text, ["dup.4s", "umov.4s"])
+    runs(text, singles(64))
+
+    // Where one way reads it whole, in a sum or beside another splat, it is made before the two part, for both.
+    for whole in ["%p = add.wrap %x, %t", "%p = mul.wrap %t, %u"]
+        val both = func_text("%a: i64", "i64", raw"""
+            %x0 = vec.splat <2 x i64>, %a
+            %x = bitcast <4 x i32>, %x0
+            %e = vec.extract %x, i32 1
+            %t = vec.splat <4 x i32>, %e
+            %f = vec.extract %x, i32 2
+            %u = vec.splat <4 x i32>, %f
+            %z = cmp.slt %a, i64 0
+            br.if %z, ^one, ^two
+        ^one:
+            """ + whole + raw"""
+
+            br ^end(%p)
+        ^two:
+            %y = mul.wrap %x, %t
+            %q = mul.wrap %y, %t
+            %v = mul.wrap %q, %u
+            br ^end(%v)
+        ^end(%g: <4 x i32>):
+            %w = bitcast <2 x i64>, %g
+            %s0 = vec.extract %w, i32 0
+            %s1 = vec.extract %w, i32 1
+            %r = xor %s0, %s1
+            ret %r
+            """)
+
+        holds_all(both, ["dup.4s %x"])
+        runs(both, singles(64))
+end vector_a_splat_read_in_other_blocks_is_not_made
+
+// A float that only products by a lane read is copied into no second register, and one read whole is spread.
+@test(timeout: 200000)
+vector_a_float_splat_of_many_products_is_one_register()
+    val head = "%f = bitcast f64, %c\n%g = fadd %f, %f\n%t = vec.splat <2 x f64>, %g\n"
+    val many = head + "%p = fmul %x, %t\n%q = fmul %t, %p\n%r = fmul %q, %t\n"
+
+    assert_eq(count(body(halves("<2 x f64>", many)), "= copy %g"), 1)
+
+    for lines in [many, head + "%p = fmul %x, %t\n%q = fmul %t, %p\n%r = fadd %q, %t\n", head + "%p = fmul %t, %t\n%q = fmul %x, %t\n%r = fadd %p, %q\n"]
+        runs(halves("<2 x f64>", lines), rows(FINITE, 4))
+
+        assert_eq(count(body(halves("<2 x f64>", lines)), "dup.2d.d"), if lines == many then 0 else 1)
+end vector_a_float_splat_of_many_products_is_one_register
+
+// A product added to, or taken from, a vector that dies there (D2733).
+@test(timeout: 200000)
+vector_a_product_added_to_a_vector_that_dies()
+    for (ty, l) in [("<16 x i8>", "16b"), ("<8 x i16>", "8h"), ("<4 x i32>", "4s")]
+        for (last, word) in [("add.wrap %n, %p", "mla"), ("add.wrap %p, %n", "mla"), ("sub.wrap %n, %p", "mls")]
+            val lines = s"%n = not %x\n%p = mul.wrap %x, %y\n%r = ${last}\n"
+
+            holds_all(halves(ty, lines), [s"= ${word}.${l} tied(0) %n, "])
+            holds_none(halves(ty, lines), [s"mul.${l}", s"add.${l}", s"sub.${l}"])
+            ints(ty, lines)
+
+        // Nothing takes a vector from a product.
+        val turned = "%n = not %x\n%p = mul.wrap %x, %y\n%r = sub.wrap %p, %n\n"
+
+        holds_all(halves(ty, turned), [s"mul.${l}", s"sub.${l}"])
+        ints(ty, turned)
+
+    // Lanes of 64 bits have no product at all, and other sums stay.
+    holds_all(halves("<2 x i64>", "%n = not %x\n%r = add.wrap %n, %y\n"), ["add.2d"])
+
+    // By a lane, alone and with the product of a lane read twice.
+    for k in 0..<4
+        for (op, word) in [("add.wrap", "mla"), ("sub.wrap", "mls")]
+            val one = s"%n = not %x\n%e = vec.extract %y, i32 ${k}\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %x, %t\n%r = ${op} %n, %p\n"
+
+            holds_all(halves("<4 x i32>", one), [s"${word}.4s", s"[${k}]"])
+            holds_none(halves("<4 x i32>", one), ["dup.4s", "mul.4s"])
+            ints("<4 x i32>", one)
+
+    val twice = "%n = not %x\n%e = vec.extract %y, i32 1\n%t = vec.splat <4 x i32>, %e\n%p = mul.wrap %t, %x\n%q = add.wrap %n, %p\n%w = mul.wrap %q, %t\n%r = xor %w, %x\n"
+
+    holds_all(halves("<4 x i32>", twice), ["mla.4s", "mul.4s"])
+    holds_none(halves("<4 x i32>", twice), ["dup.4s", "umov.4s"])
+    ints("<4 x i32>", twice)
+end vector_a_product_added_to_a_vector_that_dies
+
+// A vector read again, a constant and a product read again each stay a `mul` and an `add`.
+@test(timeout: 200000)
+vector_a_product_added_to_what_lives_is_two_instructions()
+    val again = "%n = not %x\n%p = mul.wrap %x, %y\n%q = add.wrap %n, %p\n%r = xor %q, %n\n"
+    val constant = "%p = mul.wrap %x, <4 x i32> [3, 3, 3, 3]\n%r = add.wrap %p, <4 x i32> [1, 1, 1, 1]\n"
+    val shared = "%n = not %x\n%p = mul.wrap %x, %y\n%q = add.wrap %n, %p\n%r = xor %q, %p\n"
+
+    for lines in [again, constant, shared]
+        holds_all(halves("<4 x i32>", lines), ["mul.4s", "add.4s"])
+        holds_none(halves("<4 x i32>", lines), ["mla.4s"])
+        ints("<4 x i32>", lines)
+
+    // A sum carried round a loop dies in it; a vector from before the loop is read each time round.
+    val round = func_text("%a: i64, %b: i64", "i64", raw"""
+        %x0 = vec.splat <2 x i64>, %a
+        %x = bitcast <4 x i32>, %x0
+        %n = and %b, i64 7
+        br ^loop(%n, %x)
+    ^loop(%i: i64, %s: <4 x i32>):
+        %p = mul.wrap %s, %x
+        %t = add.wrap %SIDE, %p
+        %j = sub.wrap %i, i64 1
+        %z = cmp.sgt %j, i64 0
+        br.if %z, ^loop(%j, %t), ^end
+    ^end:
+        %w = bitcast <2 x i64>, %t
+        %r = vec.extract %w, i32 1
+        ret %r
+        """)
+    val carried = round.split("%p = mul.wrap %s, %x").join("%p = mul.wrap %x, %x").split("%SIDE").join("%s")
+    val before = round.split("%SIDE").join("%y").split("%n = and").join("%y = not %x\n%n = and")
+
+    holds_all(carried, ["mla.4s"])
+    holds_all(before, ["mul.4s", "add.4s"])
+    holds_none(before, ["mla.4s"])
+    runs(carried, pairs(64))
+    runs(before, pairs(64))
+end vector_a_product_added_to_what_lives_is_two_instructions
+
+// Ones below a byte, and the complement of that, in lanes of 32 bits (D2734).
+@test(timeout: 200000)
+vector_a_constant_with_ones_below_its_byte_is_one_instruction()
+    for (v, form) in [("0x7ff", "movi.4s 0x7, msl 8"), ("0xffff", "movi.4s 0xff, msl 8"), ("0x7ffff", "movi.4s 0x7, msl 16"), ("0xfeffff", "movi.4s 0xfe, msl 16"),
+            ("0xfffff800", "mvni.4s 0x7, msl 8"), ("0xfff80000", "mvni.4s 0x7, msl 16")]
+        val lines = s"%r = xor %x, <4 x i32> [${alike(4, v)}]\n"
+
+        holds_all(halves("<4 x i32>", lines), [form])
+        holds_none(halves("<4 x i32>", lines), ["movz", "dup.4s"])
+        ints("<4 x i32>", lines)
+
+    // A hole in the ones, a byte across two places, and lanes of 16 bits, which have no such form.
+    for v in ["0x7fe", "0xfff80", "0x7feff", "0x1ffffff"]
+        holds_none(halves("<4 x i32>", s"%r = xor %x, <4 x i32> [${alike(4, v)}]\n"), ["msl"])
+
+    holds_none(halves("<8 x i16>", s"%r = xor %x, <8 x i16> [${alike(8, "0x7ff")}]\n"), ["msl"])
+end vector_a_constant_with_ones_below_its_byte_is_one_instruction
+
+// A float lane read as a scalar and in every lane is one `dup`, whose lane 0 is the scalar (D2732).
+@test(timeout: 200000)
+vector_a_float_lane_as_a_scalar_and_in_every_lane()
+    for (ty, e, l, n) in [("<2 x f64>", "f64", "2d", 2), ("<4 x f32>", "f32", "4s", 4)]
+        for k in 0..<n
+            val lines = s"%e = vec.extract %y, i32 ${k}\n%t = vec.splat ${ty}, %e\n%u = fadd %x, %t\n%g = fadd %e, %e\n%r = vec.insert %u, %g, i32 0\n"
+            val got = body(halves(ty, lines))
+
+            assert_eq((count(got, s"dup.${l} %"), count(got, s"dup.${if n == 2 then "d" else "s"}.${l}"), count(got, s"dup.${l}.${if n == 2 then "d" else "s"}")), (1, 0, 0))
+            runs(halves(ty, lines), rows(FINITE, 4))
+
+    // One scalar reader copies it out where it reads it, after the vector's last read; more than one share a copy made
+    // with the vector.
+    val one = "%e = vec.extract %y, i32 1\n%t = vec.splat <2 x f64>, %e\n%u = fadd %x, %t\n%z = vec.extract %u, i32 1\n%g = fadd %e, %z\n%r = vec.insert %u, %g, i32 0\n"
+    val first = "%e = vec.extract %y, i32 1\n%g = fadd %e, f64 2.0\n%h = vec.insert %x, %g, i32 0\n%t = vec.splat <2 x f64>, %e\n%r = fadd %h, %t\n"
+    val more = one.split("%r = ").join("%k = fmul %g, %e\n%r = ").split("%g, i32 0").join("%k, i32 0")
+
+    for (lines, late) in [(one, true), (more, false)]
+        val got = body(halves("<2 x f64>", lines))
+
+        assert_eq((count(got, "dup.2d %"), count(got, "= copy ")), (1, 1))
+        assert_eq(got.index_of("= copy ").unwrap() > got.index_of("fadd.2d").unwrap(), late)
+
+    // Whichever operand it is, and though the other waits to be selected: it is copied out after that.
+    val low = one.split("%u, i32 1").join("%u, i32 0").split("insert %u").join("insert %x")
+    val swapped = low.split("fadd %e, %z").join("fadd %z, %e")
+
+    for lines in [low, swapped]
+        val got = body(halves("<2 x f64>", lines))
+        val before = got.split(":fpr128 = dup.2d %")[0].split("%")
+        val copied = got.split(s"= copy %${before[before.len - 1]}\n")
+
+        assert_eq((count(got, "dup.2d %"), copied.len), (1, 2))
+        assert_eq((count(copied[0], "fadd.2d"), count(copied[1], "fadd.2d")), (1, 0))
+
+    for lines in [one, low, swapped, first, more]
+        runs(halves("<2 x f64>", lines), rows(FINITE, 4))
+
+    // Two scalar reads and no vector: taken out alone, once.
+    val none = "%e = vec.extract %y, i32 1\n%g = fadd %e, %e\n%r = vec.insert %x, %g, i32 0\n"
+
+    assert_eq((count(body(halves("<2 x f64>", none)), "dup.d.2d"), count(body(halves("<2 x f64>", none)), "dup.2d %")), (1, 0))
+    runs(halves("<2 x f64>", none), rows(FINITE, 4))
+
+    // Past a call only the low half of a register is kept: the scalar is taken out alone.
+    val over = body(func_text("%a: i64, %b: i64", "f64", raw"""
+        %x0 = vec.splat <2 x i64>, %a
+        %x = bitcast <2 x f64>, %x0
+        %e = vec.extract %x, i32 1
+        %g = call @main(%a, %b)
+        %t = vec.splat <2 x f64>, %e
+        %u = fadd %t, %x
+        %v = vec.extract %u, i32 1
+        %w = fadd %v, %e
+        %r = fadd %w, %g
+        ret %r
+        """))
+
+    assert_eq((count(over, "dup.d.2d %x"), count(over, "dup.2d %x")), (1, 1))
+
+    // In another block the splat is made there, where it may not be reached.
+    val apart = body(func_text("%a: i64, %b: i64", "f64", raw"""
+        %x0 = vec.splat <2 x i64>, %a
+        %x = bitcast <2 x f64>, %x0
+        %e = vec.extract %x, i32 1
+        %z = cmp.eq %b, i64 0
+        br.if %z, ^one, ^two(%e)
+    ^one:
+        %t = vec.splat <2 x f64>, %e
+        %u = fadd %t, %x
+        %v = vec.extract %u, i32 1
+        br ^two(%v)
+    ^two(%r: f64):
+        ret %r
+        """))
+
+    assert_eq(count(apart, "dup.2d %x"), 1)
+    assert(apart.index_of("dup.2d %x").unwrap() > apart.index_of("^one:").unwrap())
+end vector_a_float_lane_as_a_scalar_and_in_every_lane
+
+// -- a float constant as a scalar and in every lane (D2731) ------------------------------------------
+
+private count(text: string, what: string) -> usize = text.split(what).len - 1
+
+// `0.1f` takes a `movz` and a `movk`: once, whichever of the two comes first. After a call it is made again, and a
+// constant of one instruction always is.
+@test(timeout: 200000)
+vector_a_constant_is_made_once_for_a_scalar_and_a_vector()
+    val first = "%g = bitcast f32, %i\n%k = fmul %g, f32 0x3dcccccd\n"
+    val every = "%t = fmul %x, <4 x f32> [0x3dcccccd, 0x3dcccccd, 0x3dcccccd, 0x3dcccccd]\n"
+    val given = "%i = trunc.wrap i32, %d\n"
+    val last = "%r = vec.insert %t, %k, i32 1\n"
+    // The product of scalars is an operand of the product of vectors, so its constant comes first.
+    val scalar_first = given + first + "%u = vec.insert %x, %k, i32 1\n%r = fmul %u, <4 x f32> [0x3dcccccd, 0x3dcccccd, 0x3dcccccd, 0x3dcccccd]\n"
+    val vector_first = given + every + first + last
+    val a = body(halves("<4 x f32>", scalar_first))
+    val b = body(halves("<4 x f32>", vector_first))
+
+    assert_eq((count(a, "movk.w"), count(a, "dup.4s.s"), count(a, "dup.4s.w")), (1, 1, 0))
+    assert_eq((count(b, "movk.w"), count(b, "dup.4s.s"), count(b, "dup.4s.w")), (1, 0, 1))
+
+    for lines in [scalar_first, vector_first]
+        runs(halves("<4 x f32>", lines), rows(FINITE, 4))
+
+    // A second vector of it is filled from a general register or a scalar, never from the first as if that were one.
+    runs(halves("<4 x f32>", every + "%r = fadd %t, <4 x f32> [0x3dcccccd, 0x3dcccccd, 0x3dcccccd, 0x3dcccccd]\n"), rows(FINITE, 4))
+
+    // Another constant is not it.
+    val other = body(halves("<4 x f32>", given + first + "%t = fmul %x, <4 x f32> [0x3dccccce, 0x3dccccce, 0x3dccccce, 0x3dccccce]\n" + last))
+
+    assert_eq((count(other, "movk.w"), count(other, "dup.4s.w")), (2, 1))
+
+    // Nor is one made before a call, which keeps no whole vector register.
+    val over = body(func_text("%a: f32", "f32", raw"""
+        %k = fmul %a, f32 0x3dcccccd
+        %g = call @main(%k)
+        %v = vec.splat <4 x f32>, %g
+        %t = fmul %v, <4 x f32> [0x3dcccccd, 0x3dcccccd, 0x3dcccccd, 0x3dcccccd]
+        %r = vec.extract %t, i32 1
+        ret %r
+        """))
+
+    assert_eq((count(over, "movk.w"), count(over, "dup.4s.w")), (2, 1))
+
+    // Nor one made in another block: it may not have run.
+    val apart = body(func_text("%a: f32, %z: i64", "f32", raw"""
+        %q = cmp.eq %z, i64 0
+        br.if %q, ^one, ^two
+    ^one:
+        %k = fmul %a, f32 0x3dcccccd
+        br ^two
+    ^two:
+        %v = vec.splat <4 x f32>, %a
+        %t = fadd %v, <4 x f32> [0x3dcccccd, 0x3dcccccd, 0x3dcccccd, 0x3dcccccd]
+        %r = vec.extract %t, i32 1
+        ret %r
+        """))
+
+    assert_eq(count(apart, "dup.4s.w"), 1)
+end vector_a_constant_is_made_once_for_a_scalar_and_a_vector
+
+// -- choices by a mask (D2647) ----------------------------------------------------------------------
+
+// The operand written over is one nothing else reads: the mask, the last arm, the first arm, and where each is
+// read again, the mask, which is copied.
+@test(timeout: 200000)
+vector_a_choice_writes_over_what_dies()
+    val again = "%i = ext.s <4 x i32>, %m\n"
+    val made = "%m = cmp.slt %x, %y\n%n = neg.wrap %y\n%o = not %x\n"
+
+    for (lines, word) in [(made + "%r = select %m, %n, %o\n", "bsl.16b"),
+            (made + again + "%q = select %m, %n, %o\n%r = xor %q, %i\n", "bit.16b"),
+            (made + again + "%q = select %m, %n, %x\n%r = xor %q, %i\n", "bif.16b"),
+            (made + again + "%q = select %m, %y, %x\n%r = xor %q, %i\n", "bsl.16b"),
+            (made + again + "%q = select %m, %x, <4 x i32> [1, 1, 1, 1]\n%r = xor %q, %i\n", "bit.16b"),
+            (made + again + "%q = select %m, <4 x i32> [1, 1, 1, 1], %x\n%r = xor %q, %i\n", "bif.16b")]
+        holds_all(halves("<4 x i32>", lines), [word])
+
+        for other in ["bsl.16b", "bit.16b", "bif.16b"]
+            if other != word then holds_none(halves("<4 x i32>", lines), [other])
+
+        ints("<4 x i32>", lines)
+end vector_a_choice_writes_over_what_dies
+
+// `(m & a) | (~m & b)` in every order, over bits that are no comparison's.
+@test(timeout: 200000)
+vector_a_choice_of_bits_is_a_blend()
+    for (ty, _) in COUNTS
+        for op in ["or", "xor"]
+            for (p, q) in [("%g, %x", "%h, %y"), ("%x, %g", "%h, %y"), ("%g, %x", "%y, %h"), ("%x, %g", "%y, %h")]
+                for (s, t) in [("%p", "%q"), ("%q", "%p")]
+                    val lines = s"%g = add.wrap %x, %y\n%h = not %g\n%p = and ${p}\n%q = and ${q}\n%r = ${op} ${s}, ${t}\n"
+
+                    holds_all(halves(ty, lines), ["bsl.16b"])
+                    holds_none(halves(ty, lines), ["and.16b", "mvn.16b"])
+                    ints(ty, lines)
+
+    val head = "%g = add.wrap %x, %y\n%h = not %g\n%p = and %g, %x\n"
+
+    // The bits read once more are kept; other bits, one `and` wanted elsewhere, and another operation, are no choice.
+    holds_all(halves("<4 x i32>", head + "%n = neg.wrap %y\n%q = and %h, %n\n%o = or %p, %q\n%r = sub.wrap %o, %g\n"), ["bit.16b"])
+
+    for lines in [head + "%i = not %y\n%q = and %i, %y\n%o = or %p, %q\n%r = xor %o, %h\n", head + "%q = and %h, %y\n%o = or %p, %q\n%r = add.wrap %o, %p\n",
+            head + "%q = and %h, %y\n%r = and %p, %q\n", head + "%q = and %h, %y\n%o = or %p, %q\n%r = add.wrap %o, %h\n"]
+        holds_all(halves("<4 x i32>", lines), ["and.16b"])
+        holds_none(halves("<4 x i32>", lines), ["bsl.16b", "bit.16b", "bif.16b"])
+        ints("<4 x i32>", lines)
+end vector_a_choice_of_bits_is_a_blend
+
+// A sign-extended lane is read by `smov`, once.
+@test
+vector_a_signed_lane_is_one_instruction()
+    val text = halves("<8 x i16>", "%v = vec.extract %x, i32 5\n%w = ext.s i32, %v\n%r = vec.splat <4 x i32>, %w\n")
+    val got = body(text)
+
+    holds_all(text, ["smov.8h.w"])
+    assert(!got.contains("sxth") && !got.contains("umov.8h"))

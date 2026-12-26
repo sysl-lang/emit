@@ -1,0 +1,445 @@
+module org.emitcode.ir
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// A module: its interned types, constants and signatures, its globals and its functions
+// (`docs/ir.md § Storage`). A module is a value with no global state behind it; two modules share
+// nothing.
+
+// A global, a function, or a label of a function, as a constant address names it.
+enum Sym derives Eq, Hash
+    SymGlobal(g: GlobalId)
+    SymFunc(f: FuncId)
+    // Label `k` of function `f`: where its `br.label` goes by target `k` (D2455). It names no block, so
+    // a pass may split, merge or replace the block without looking for the addresses of it.
+    SymLabel(f: FuncId, k: u32)
+
+enum Const derives Eq, Hash
+    // An integer: its bits in 64-bit words, least significant first, with the bits above the type's
+    // width zero. A constant has no sign; `i8 -1` and `i8 255` are one constant.
+    CInt(ty: TypeId, words: Buf[u64])
+    // A float, as its IEEE bit pattern in the same words.
+    CFloat(ty: TypeId, words: Buf[u64])
+    CNull(ty: TypeId)
+    CPoison(ty: TypeId)
+    // The address of a global, a function or a label, plus a byte offset.
+    CAddr(ty: TypeId, sym: Sym, offset: i64)
+    // The address of label `to` of function `f` less that of its label `from`, an integer of type `ty`
+    // (D2457). Only a global's initialiser holds one.
+    CLabelDiff(ty: TypeId, f: FuncId, to: u32, from: u32)
+    // A vector: a constant for each lane, lane 0 first, each an integer, a float, `null` or poison of the
+    // lanes' type (D2500). One whose every lane is poison is `CPoison` instead (`Module.vector`), so equal
+    // vectors are one constant.
+    CVec(ty: TypeId, lanes: Buf[ConstId])
+
+const_type(c: Const) -> TypeId = c match
+    CInt(t, _) -> t
+    CFloat(t, _) -> t
+    CNull(t) -> t
+    CPoison(t) -> t
+    CAddr(t, _, _) -> t
+    CLabelDiff(t, _, _, _) -> t
+    CVec(t, _) -> t
+
+// A calling convention (`docs/ir.md § Calls`).
+enum Conv derives Hash
+    // The platform's C convention.
+    CvC
+    // EMIT's own, free to change between versions.
+    CvFast
+    CvCold
+    CvPreserveAll
+
+conv_name(c: Conv) -> string = c match
+    CvC -> "c"
+    CvFast -> "fast"
+    CvCold -> "cold"
+    CvPreserveAll -> "preserve_all"
+
+// A signature in C terms (`docs/ir.md § Calls`). `params` are the types the call passes: a `byval`
+// parameter is a `ptr`, and a struct result is a first `ptr` parameter marked `sret`, with no result.
+// `attrs` holds each parameter's attribute and `rattrs` each result's, both empty when every one is
+// `PaNone`, so equal signatures are one.
+//
+// The signature a call is made at may list arguments after its `...` (`(i32, ..., byval %pt, i32)`):
+// the last `extras` of `params` are those, each with its attribute, which is how a struct reaches a
+// variadic function by value (D420). A function's own signature lists none.
+struct Sig derives Eq, Hash
+    params: Buf[TypeId]
+    results: Buf[TypeId]
+    variadic: bool
+    cc: Conv
+    attrs: Buf[PAttr] = buf()
+    rattrs: Buf[PAttr] = buf()
+    extras: u32 = 0
+
+    // How many of `params` are the function's parameters: those before the `...`.
+    named(self) -> usize = self.params.len() - usize(self.extras)
+
+    // Parameter `i`'s attribute.
+    attr(self, i: usize) -> PAttr = if i < self.attrs.len() then self.attrs[i] else PaNone
+
+    // Result `i`'s attribute.
+    rattr(self, i: usize) -> PAttr = if i < self.rattrs.len() then self.rattrs[i] else PaNone
+
+    // The layout of the struct it returns through its first parameter, if it does.
+    sret(self) -> Option[LayoutId] = self.attr(0) match
+        PaSret(l) -> Some(l)
+        _ -> None
+
+    // What passing the arguments and the results of a call at this signature does to memory, whatever the
+    // function called does (D2541): a struct passed by value is read, and one returned through memory is written.
+    passing(self) -> Effects
+        var e: Effects = 0
+
+        for a in self.attrs
+            a match
+                PaByval(_) -> e = e | EFF_READS
+                PaSret(_) -> e = e | EFF_WRITES
+                _ -> ()
+
+        e
+end Sig
+
+enum Linkage derives Hash
+    LkInternal
+    LkExport
+    LkWeak
+    LkCommon
+
+linkage_name(l: Linkage) -> string = l match
+    LkInternal -> "internal"
+    LkExport -> "export"
+    LkWeak -> "weak"
+    LkCommon -> "common"
+
+// What a function asks of the inliner (`docs/ir.md § Functions, globals and attributes`, D871): nothing,
+// to be inlined wherever the inliner may (`inline.always`), or never (`inline.never`).
+enum Inlining derives Hash
+    InlDefault
+    InlAlways
+    InlNever
+
+// The attribute's text, "" for the default.
+inlining_name(i: Inlining) -> string = i match
+    InlDefault -> ""
+    InlAlways -> "inline.always"
+    InlNever -> "inline.never"
+
+struct Global
+    name: string
+    // Its value type; for a layout global `i8`, which nothing reads.
+    ty: TypeId
+    // Its constant; absent for a layout global and for a global defined elsewhere.
+    init: Option[ConstId]
+    align: u32
+    constant: bool
+    linkage: Linkage
+    // A layout global: its layout, and, when it is defined here, its initialiser as pieces in ascending
+    // order, every byte no piece gives zero.
+    layout: Option[LayoutId] = None
+    pieces: Option[Buf[Piece]] = None
+    // Each thread has its own copy (D610): its address is the running thread's, so it is no constant
+    // a global's initialiser may hold.
+    thread_local: bool = false
+    // Kept by the module phase though nothing in the module names it (D671).
+    used: bool = false
+    // The object-format section it is placed in, as the target's object writer spells one (Mach-O:
+    // `segment,section[,type]`); `""` for the one its contents choose (D834).
+    section: string = ""
+    // A second name for a global defined here: that global (`docs/ir.md § Aliases`, D2520).
+    alias: Option[GlobalId] = None
+
+    // It has no contents of its own, no constant and no pieces: it is defined elsewhere, or is an alias.
+    // A pass that knows nothing of aliases takes one for the other.
+    is_extern(self) -> bool = self.init.is_none() && self.pieces.is_none()
+
+    // What it holds: its value type or its layout.
+    object(self) -> LElem = self.layout match
+        Some(l) -> LeLayout(l)
+        None -> LeType(self.ty)
+end Global
+
+// When the platform runs a function no code of the program calls (`docs/ir.md § Functions run around the
+// program`, D2519).
+enum HookTime derives Hash
+    // Before the program's entry function: `init`.
+    HkInit
+    // As the program ends: `fini`.
+    HkFini
+
+hook_name(t: HookTime) -> string = t match
+    HkInit -> "init"
+    HkFini -> "fini"
+
+// The priority of a hook that names none, and the greatest there is.
+val HOOK_LAST: u32 = 65535
+
+// Function `f`, run at `time`. An `init` of a lower priority runs before one of a higher, and of one
+// priority in the module's order; a `fini` runs in just the opposite order.
+struct Hook derives Eq
+    time: HookTime
+    f: FuncId
+    priority: u32 = HOOK_LAST
+
+struct Module
+    // The target's pointer width in bits: the type `ptr.addr` and `ptr.expose` give.
+    ptr_bits: u32
+    types: Buf[Ty]
+    type_ids: Map[Ty, TypeId]
+    consts: Buf[Const]
+    const_ids: Map[Const, ConstId]
+    sigs: Buf[Sig]
+    sig_ids: Map[Sig, SigId]
+    layouts: Buf[Layout]
+    globals: Buf[Global]
+    funcs: Buf[&Function]
+    // The source files locations name, by index.
+    files: Buf[string]
+    // The functions run around the program, in the order they were written.
+    hooks: Buf[Hook] = buf()
+
+    // The hooks of time `t` by ascending priority, those of one priority in the module's order: the order
+    // `init`s run in, and the reverse of the order `fini`s do.
+    hooks_at(self, t: HookTime) -> Buf[Hook]
+        var out: Buf[Hook] = buf()
+
+        for h in self.hooks
+            if h.time == t then out.push(h)
+
+        out.sort_stable_by((a, b) -> a.priority < b.priority)
+        out
+
+    // The function `f` is another name for, or `f` itself.
+    aliased_func(self, f: FuncId) -> FuncId = self.funcs[f.ix()].alias.unwrap_or(f)
+
+    // The function a call of `f` runs where this module is the whole program: no other object defines a name
+    // again.
+    func_called(self, f: FuncId) -> &Function = self.funcs[self.aliased_func(f).ix()]
+
+    // The global `g` is another name for, or `g` itself.
+    aliased_global(self, g: GlobalId) -> GlobalId = self.globals[g.ix()].alias.unwrap_or(g)
+
+    // The id of `t`, interned.
+    ty(*self, t: Ty) -> TypeId = self.type_ids.get(t) match
+        Some(id) -> id
+        None ->
+            val id = TypeId(u32(self.types.len()))
+
+            self.types.push(t)
+            self.type_ids.put(t, id)
+            id
+
+    type_at(self, id: TypeId) -> Ty = self.types[id.ix()]
+
+    int(*self, bits: u32) -> TypeId = self.ty(TInt(bits))
+    float(*self, f: FloatFormat) -> TypeId = self.ty(TFloat(f))
+    ptr(*self) -> TypeId = self.ty(TPtr(0))
+    bool_type(*self) -> TypeId = self.int(1)
+
+    // The width of an integer type, or 0 for any other.
+    int_bits(self, t: TypeId) -> u32 = self.type_at(t) match
+        TInt(n) -> n
+        _ -> 0
+
+    // The id of `c`, interned.
+    constant(*self, c: Const) -> ConstId = self.const_ids.get(c) match
+        Some(id) -> id
+        None ->
+            val id = ConstId(u32(self.consts.len()))
+
+            self.consts.push(c)
+            self.const_ids.put(c, id)
+            id
+
+    const_at(self, id: ConstId) -> Const = self.consts[id.ix()]
+
+    // `v` as an integer constant of type `t`, wrapped to its width: `-1` is all ones.
+    const_int(*self, t: TypeId, v: i64) -> ConstId = self.constant(CInt(t, int_words(self.int_bits(t), v)))
+
+    poison(*self, t: TypeId) -> ConstId = self.constant(CPoison(t))
+    null_ptr(*self, t: TypeId) -> ConstId = self.constant(CNull(t))
+
+    // The vector of type `t` whose lanes are the constants `lanes`: poison when every one of them is.
+    vector(*self, t: TypeId, lanes: Buf[ConstId]) -> ConstId
+        for c in lanes
+            if !(self.const_at(c) is CPoison(_)) then return self.constant(CVec(t, lanes))
+
+        self.poison(t)
+
+    // The lanes of `t` and their type: one of itself for a scalar.
+    lanes(self, t: TypeId) -> (u32, TypeId) = self.type_at(t) match
+        TVec(n, e) -> (n, e)
+        _ -> (1, t)
+
+    // Whether `t` is a vector.
+    is_vec(self, t: TypeId) -> bool = self.type_at(t) is TVec(_, _)
+
+    // The address of `s` plus `offset`, a `ptr`.
+    address(*self, s: Sym, offset: i64) -> ConstId = self.constant(CAddr(self.ptr(), s, offset))
+
+    sig(*self, params: []const TypeId, results: []const TypeId, variadic: bool, cc: Conv) -> SigId =
+        self.sig_with(params, [], results, [], variadic, cc)
+
+    // The same with each parameter's attribute (`attrs`, one per parameter or none) and each result's
+    // (`rattrs`, likewise).
+    sig_with(*self, params: []const TypeId, attrs: []const PAttr, results: []const TypeId, rattrs: []const PAttr, variadic: bool,
+            cc: Conv) -> SigId = self.sig_at_call(params, attrs, results, rattrs, variadic, cc, 0)
+
+    // The signature a call is made at: the same, the last `extras` of `params` being the arguments it
+    // lists after the `...` of a variadic signature.
+    sig_at_call(*self, params: []const TypeId, attrs: []const PAttr, results: []const TypeId, rattrs: []const PAttr, variadic: bool,
+            cc: Conv, extras: u32) -> SigId
+        var ps: Buf[TypeId] = buf()
+        var rs: Buf[TypeId] = buf()
+
+        ps.extend(params)
+        rs.extend(results)
+
+        val s = Sig(ps, rs, variadic, cc, attrs_of(attrs), attrs_of(rattrs), extras)
+
+        self.sig_ids.get(s) match
+            Some(id) -> id
+            None ->
+                val id = SigId(u32(self.sigs.len()))
+
+                self.sigs.push(s)
+                self.sig_ids.put(s, id)
+                id
+    end sig_at_call
+
+    // Whether a call made at signature `at` may reach a function whose signature is `own`: the two are
+    // one, or `at` is `own` with arguments listed after its `...`.
+    sig_reaches(self, at: SigId, own: SigId) -> bool
+        if at == own then return true
+
+        val a = self.sig_at(at)
+        val o = self.sig_at(own)
+
+        if a.extras == 0 || o.extras != 0 || a.named() != o.params.len() || a.variadic != o.variadic || a.cc != o.cc then return false
+
+        if a.results != o.results || a.rattrs != o.rattrs then return false
+
+        for k in 0..<o.params.len()
+            if a.params[k] != o.params[k] || a.attr(k) != o.attr(k) then return false
+
+        true
+    end sig_reaches
+
+    sig_at(self, id: SigId) -> Sig = self.sigs[id.ix()]
+
+    layout(*self, l: Layout) -> LayoutId
+        val id = LayoutId(u32(self.layouts.len()))
+
+        self.layouts.push(l)
+        id
+
+    layout_at(self, id: LayoutId) -> Layout = self.layouts[id.ix()]
+
+    // A global holding layout `l`, initialised by `pieces` unless it is defined elsewhere.
+    layout_global(*self, name: string, l: LayoutId, pieces: Option[Buf[Piece]], align: u32, constant: bool, linkage: Linkage) -> GlobalId =
+        self.global(Global(name, self.int(8), None, align, constant, linkage, Some(l), pieces))
+
+    // The bytes a value of type `t` takes in memory: an integer's bits rounded up to whole bytes, a
+    // pointer's the target's, a vector's its lanes'.
+    store_size(self, t: TypeId) -> u64 = self.type_at(t) match
+        TInt(n) -> (u64(n) + 7) / 8
+        TFloat(f) -> u64(float_bits(f)) / 8
+        TPtr(_) -> u64(self.ptr_bits) / 8
+        TVec(n, e) -> u64(n) * self.store_size(e)
+
+    // The bytes `e` takes: a type's store size, a layout's size.
+    elem_size(self, e: LElem) -> u64 = e match
+        LeType(t) -> self.store_size(t)
+        LeLayout(l) -> if l.ix() < self.layouts.len() then self.layouts[l.ix()].size else 0
+
+    global(*self, g: Global) -> GlobalId
+        val id = GlobalId(u32(self.globals.len()))
+
+        self.globals.push(g)
+        id
+
+    // A function of signature `s`. It is a declaration until its body gets an operation; its body's
+    // entry block has the signature's parameters as its own.
+    func(*self, name: string, s: SigId, linkage: Linkage) -> FuncId
+        val id = FuncId(u32(self.funcs.len()))
+
+        self.funcs.push(new_function(name, s, linkage, self.sig_at(s).params.view()))
+        id
+
+    func_at(self, id: FuncId) -> &Function = self.funcs[id.ix()]
+
+    // The index of `file` among the files locations name, added if new.
+    file(*self, name: string) -> u32
+        for i in 0..<self.files.len()
+            if self.files[i] == name then return u32(i)
+
+        self.files.push(name)
+        u32(self.files.len() - 1)
+
+    // The effects of operation `i` of function `f`: its opcode's, or for a call its callee's, where no
+    // `control` says that it returns or traps (D2541); a `tail call` ends its block whatever its callee does.
+    // A load of pointers (or a vector of them) exposes nothing, which only the module's types tell.
+    inst_effects(self, f: &Function, i: InstId) -> Effects = f.insts[i.ix()].op match
+        OpCall(callee) -> self.func_at(callee).effects | self.sig_at(self.func_at(callee).sig).passing()
+        OpTailCall(callee) -> self.func_at(callee).effects | self.sig_at(self.func_at(callee).sig).passing() | EFF_CONTROL
+        OpLoad(t, a, v, d) -> if self.holds_ptrs(t) then desc(OpLoad(t, a, v, d)).effects & ~EFF_EXPOSES else desc(OpLoad(t, a, v, d)).effects
+        OpLoadAtomic(t, o, a, v) -> if self.holds_ptrs(t) then desc(OpLoadAtomic(t, o, a, v)).effects & ~EFF_EXPOSES else desc(OpLoadAtomic(t, o, a, v)).effects
+        OpRmw(k, o, a, v) -> if self.exchanges_ptrs(f, i) then desc(OpRmw(k, o, a, v)).effects & ~EFF_EXPOSES else desc(OpRmw(k, o, a, v)).effects
+        OpCmpxchg(ok, fail, w, a, v) ->
+            if self.exchanges_ptrs(f, i) then desc(OpCmpxchg(ok, fail, w, a, v)).effects & ~EFF_EXPOSES
+            else desc(OpCmpxchg(ok, fail, w, a, v)).effects
+        op -> desc(op).effects
+
+    // Whether operation `i` of `f`, an `rmw` or a `cmpxchg`, exchanges pointers: its second operand is one.
+    private exchanges_ptrs(self, f: &Function, i: InstId) -> bool = f.insts[i.ix()].args_len > 1 && self.holds_ptrs(f.type_of(f.arg(i, 1)))
+
+    // Whether `t` is a pointer or a vector of pointers.
+    holds_ptrs(self, t: TypeId) -> bool = self.type_at(t) match
+        TPtr(_) -> true
+        TVec(_, e) -> self.type_at(e) is TPtr(_)
+        _ -> false
+end Module
+
+// A global of value type `ty`, initialised by the constant `init` unless it is defined elsewhere.
+scalar_global(name: string, ty: TypeId, init: Option[ConstId], align: u32, constant: bool, linkage: Linkage) -> Global =
+    Global(name, ty, init, align, constant, linkage)
+
+// A module for a target whose pointers are `ptr_bits` wide.
+new_module(ptr_bits: u32) -> &Module = Module(ptr_bits, buf(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), buf())
+
+// `xs`, or nothing when every one is `PaNone`.
+private attrs_of(xs: []const PAttr) -> Buf[PAttr]
+    var out: Buf[PAttr] = buf()
+
+    for a in xs
+        if a != PaNone
+            out.extend(xs)
+            break
+
+    out
+
+// `v` as the words of a `bits`-wide integer: sign-extended across the words, then cut to the width.
+int_words(bits: u32, v: i64) -> Buf[u64]
+    var w: Buf[u64] = buf()
+    val n = (usize(bits) + 63) / 64
+    val fill: u64 = if v < 0 then ~u64(0) else 0
+
+    w.push(u64.wrap(v))
+
+    for _ in 1..<n
+        w.push(fill)
+
+    mask_top(w, bits)
+    w
+end int_words
+
+// `w` with the bits above `bits` cleared.
+mask_top(w: Buf[u64], bits: u32)
+    val rest = bits % 64
+
+    if rest != 0
+        val top = w.len() - 1
+
+        w[top] = w[top] & ((u64(1) << u64(rest)) - 1)

@@ -1,0 +1,813 @@
+module org.emitcode.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{replace_all, split}
+import org.emitcode.ir.*
+
+// Judgments (`judge.sysl`, D971, D1150–D1156): every rewrite that is no rule of the table records what it
+// relied on and where; the audit takes each against its premise and finds every rewrite with none; the
+// samples evaluate each where its premise holds.
+
+private val HEAD = "emit 1\n\ndecl @k(i8) -> i8\n\ndecl @t(i1)\n\n"
+
+// The session of `@main(params) -> result` with `text`.
+private sess(params: string, result: string, text: string) -> &Session = session_of(parsed(s"${HEAD}func @main(${params}) -> ${result} {\n${text}}\n"))
+
+// `@main(params) -> result` with `text`, rewritten (audited and sampled): its body's lines joined by `; `.
+private body(params: string, result: string, text: string) -> string
+    val out = rewritten(s"${HEAD}func @main(${params}) -> ${result} {\n${text}}\n")
+    val lines = replace_all(replace_all(replace_all(out, HEAD, ""), "\n", "; "), "    ", "")
+    val inner = replace_all(lines, s"func @main(${params}) -> ${result} {; ", "")
+
+    if inner.ends_with("; }; ") then inner[0..<inner.len - 5] else inner
+
+// The index of the first judgment of kind `kind` in `s`.
+private first(s: &Session, kind: u8) -> usize
+    for k in 0..<s.x.claims.len()
+        if s.x.claims[k].kind == kind then return k
+
+    panic(s"no judgment of kind ${claim_kind_name(kind)}")
+
+// How many judgments of kind `kind` `s` holds.
+private count(s: &Session, kind: u8) -> usize
+    var n: usize = 0
+
+    for c in s.x.claims
+        if c.kind == kind then n += 1
+
+    n
+
+// A sum over `%p[0..n)`: one parameter added, the test moved to it.
+private val SUM = "emit 1\n\nfunc @main(%p: ptr, %n: i32) -> i32 {\n    %r = loop 'l (%i = i32 0, %acc = i32 0) -> i32 {\n        %done = cmp.sge %i, %n\n        if %done {\n            break 'l %acc\n        }\n        %w = ext.s i64, %i\n        %off = shl.mod %w, i64 2\n        %q = ptr.add.inbounds %p, %off\n        %x = load i32, %q, align 4\n        %acc2 = add.wrap %acc, %x\n        %i2 = add.poison.s %i, i32 1\n        continue 'l %i2, %acc2\n    }\n    ret %r\n}\n"
+
+// `SUM` rotated, and its session.
+private looped() -> &Session
+    val m = parsed(SUM)
+
+    rotate(m)
+    session_of(m)
+
+// Two stores per trip at `%p + 12i` and `%p + 12i + 4`: on AArch64's costs one is the other's parameter
+// plus 4.
+private val PAIR = "emit 1\n\nfunc @main(%p: ptr, %n: i64) -> i64 {\n    %r = loop 'l (%i = i64 0) -> i64 {\n        %c = cmp.eq %i, %n\n        if %c {\n            break 'l %i\n        }\n        %o = mul.wrap %i, i64 12\n        %q0 = ptr.add %p, %o\n        store i32 1, %q0, align 1\n        %o1 = add.wrap %o, i64 4\n        %q1 = ptr.add %p, %o1\n        store i32 2, %q1, align 1\n        %i2 = add.wrap %i, i64 1\n        continue 'l %i2\n    }\n    ret %r\n}\n"
+
+private shared() -> &Session
+    val m = parsed(PAIR)
+
+    rotate(m)
+    session_costing(m, folding(true, true))
+
+// A value its facts pin to 0, which no rule of the table folds.
+private known() -> &Session = sess("%a: i8", "i8", "%y = and %a, i8 3\n%z = shr.u.mod %y, i8 2\n%w = add.wrap %z, %a\nret %w\n")
+
+// A `freeze` of a `freeze`, a division whose divisor is never 0, and a comparison read after an
+// `assume` of its opposite.
+private val SCOPED = "%f = freeze %a\n%g = freeze %f\n%y = or %b, i8 1\n%x = div.u.trap %g, %y\n%c = cmp.ult %a, %b\nassume %c\n%d = cmp.uge %a, %b\ncall @t(%d)\nret %x\n"
+
+private scoped() -> &Session = sess("%a: i8, %b: i8", "i8", SCOPED)
+
+// A subtraction of 1 in the arm where its operand is above another: it cannot trap there.
+private untrapped() -> &Session = sess("%a: i8, %b: i8", "i8", "%c = cmp.sgt %a, %b\nif %c {\n%x = sub.trap.s %a, i8 1\nret %x\n}\nret i8 0\n")
+
+// A branch on a constant, and a branch on a condition a dominating branch settled.
+private val BRANCHES = "%c = cmp.ult %a, %b\nif %c {\nif %c {\n%u = call @k(%a)\nyield\n} else {\n%v = call @k(%b)\nyield\n}\nyield\n}\nif i1 0 {\n%w = call @k(%a)\nyield\n}\nret %a\n"
+
+private branches() -> &Session = sess("%a: i8, %b: i8", "i8", BRANCHES)
+
+// -- what is recorded --------------------------------------------------------------------------------
+
+@test
+judge_a_loop_records_its_recurrence_and_its_exit()
+    val s = looped()
+
+    assert_eq(count(s, J_REC), 1)
+    assert_eq(count(s, J_EXIT), 1)
+    assert_eq(s.claims(), "recurrence g9 g50 by recurrence 3 union g52 in loop 0\nexit g15 g53 by exit 0 union g54 in loop 0 op 50")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+@test
+judge_a_share_records_its_constant()
+    val s = shared()
+
+    assert_eq(count(s, J_SHARE), 1)
+    assert_eq(s.claims(), "recurrence g15 g34 by recurrence 4 union g36 in loop 0\nshare g11 g38 by recurrence 2 union g39 in loop 0 op 15 k -4")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+@test
+judge_a_known_number_records_the_facts_it_read()
+    val s = known()
+
+    assert_eq(s.claims(), "known g5 g6 by facts 5 union g7 k 0")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+@test
+judge_scoped_rewrites_record_their_place_and_premise()
+    val s = scoped()
+
+    assert_eq(count(s, J_UNFREEZE), 1)
+    assert_eq(count(s, J_UNTRAP), 1)
+    assert_eq(count(s, J_CONST), 1)
+    assert_eq(s.claims(), "unfreeze g1 g1 by facts at 0:1 op 1\nuntrap g6 g6 by scope at 0:3 op 3\nconstant g8 g9 by truth 0 at 0:7 op 7 k 0")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+@test
+judge_a_trap_made_poison_in_an_arm_records_its_place()
+    val s = untrapped()
+
+    assert_eq(s.claims(), "untrap g4 g4 by scope at 2:0 op 2")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+// A branch on a constant is settled by the class its condition is in; one whose condition a use
+// reads as a constant, by that use's judgment. The judgments of the round that settled them are kept
+// with the session after it (D1154).
+@test
+judge_settled_branches_record_their_side_in_the_round_that_settled_them()
+    val s = branches()
+
+    assert_eq(s.before.len(), 1)
+    assert_eq(count(s.before[0], J_SETTLED), 2)
+    assert_eq(s.before[0].claims(), "constant g2 g3 by truth 0 at 3:0 op 2 k 1\nsettled g3 g3 by use at 3:0 op 2 k 0\nsettled g4 g4 by class at 1:2 op 8 k 1")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+// An unchecked compile keeps no earlier round: only a checked one reads them.
+@test
+judge_an_unchecked_compile_keeps_no_earlier_round()
+    val m = parsed(s"${HEAD}func @main(%a: i8, %b: i8) -> i8 {\n${BRANCHES}}\n")
+    val f = subject(m)
+    val g = flow_of(f)
+    val d = dominators(g)
+    val s = session_in(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), false)
+
+    assert_eq(s.before.len(), 0)
+
+// Each use-site premise kind: a truth on the condition itself, a truth on the comparison the other way
+// round, the facts of the operands, an access through the pointer compared with `null`.
+@test
+judge_each_premise_of_a_use_site_constant()
+    val truth = sess("%a: i8, %b: i8", "i8", "%c = cmp.ult %a, %b\nif %c {\ncall @t(%c)\nyield\n}\nret %a\n")
+    val swapped = sess("%a: i8, %b: i8", "i8", "%c = cmp.ult %a, %b\nassume %c\n%d = cmp.ugt %b, %a\ncall @t(%d)\nret %a\n")
+    val facts = sess("%a: i8, %b: i8", "i8", "%x = and %a, i8 15\n%y = or %b, i8 16\n%c = cmp.ult %x, %y\ncall @t(%c)\nret %a\n")
+    val access = sess("%p: ptr", "i8", "%v = load i8, %p, align 1\n%c = cmp.ne %p, ptr null\ncall @t(%c)\nret %v\n")
+
+    // The facts decide `%c` wherever it stands, so it is folded where it is made and no use reads it.
+    assert_eq(s"${truth.claims()} | ${swapped.claims()} | ${facts.claims()} | ${access.claims()}", "constant g2 g3 by truth 0 at 2:0 op 2 k 1 | constant g3 g4 by truth 0 at 0:3 op 3 k 1 |  | constant g3 g4 by access 0 at 0:2 op 2 k 1")
+
+    for s in [truth, swapped, facts, access]
+        assert_eq(s.audit(), "")
+        assert_eq(s.consistent(24), "")
+
+// A premise of another kind than the one that held: the facts do not say `%a < %b`, nor does an
+// access, nor does the comparison fold.
+@test
+judge_a_use_site_constant_on_a_premise_that_does_not_say_it_is_refused()
+    for by in [P_FACTS, P_ACCESS, P_FOLD, P_NONE]
+        val s = sess("%a: i8, %b: i8", "i8", "%c = cmp.ult %a, %b\nif %c {\ncall @t(%c)\nyield\n}\nret %a\n")
+        val j = first(s, J_CONST)
+        var c = s.x.claims[j]
+
+        c.by = by
+        c.why = 0
+        s.x.claims[j] = c
+        assert_eq(s.audit(), s"operation ${c.inst}: g${c.a} is not 1 by its premise where it is read")
+
+    // The access the judgment names is said to come after the use.
+    val s = sess("%p: ptr", "i8", "%v = load i8, %p, align 1\n%c = cmp.ne %p, ptr null\ncall @t(%c)\nret %v\n")
+    val c = s.x.claims[first(s, J_CONST)]
+    var acc = s.x.accessed
+    val (p, since, from) = acc[usize(c.why)]
+
+    acc[usize(c.why)] = (p, since, c.pos + 1)
+    s.x.accessed = acc
+    assert_eq(s.audit(), s"operation ${c.inst}: access ${c.why} does not come before where it reads g${c.a}")
+
+@test
+judge_the_kind_and_premise_names()
+    assert_eq(claim_kind_name(J_REC), "recurrence")
+    assert_eq(claim_kind_name(J_SHARE), "share")
+    assert_eq(claim_kind_name(J_EXIT), "exit")
+    assert_eq(claim_kind_name(J_KNOWN), "known")
+    assert_eq(claim_kind_name(J_UNTRAP), "untrap")
+    assert_eq(claim_kind_name(J_UNFREEZE), "unfreeze")
+    assert_eq(claim_kind_name(J_CONST), "constant")
+    assert_eq(claim_kind_name(J_SETTLED), "settled")
+    assert_eq(claim_kind_name(0), "none")
+    assert_eq(premise_name(P_NONE), "none")
+    assert_eq(premise_name(P_TRUTH), "truth")
+    assert_eq(premise_name(P_FACTS), "facts")
+    assert_eq(premise_name(P_ACCESS), "access")
+    assert_eq(premise_name(P_FOLD), "fold")
+    assert_eq(premise_name(P_SCOPE), "scope")
+    assert_eq(premise_name(P_REC), "recurrence")
+    assert_eq(premise_name(P_EXIT), "exit")
+    assert_eq(premise_name(P_CLASS), "class")
+    assert_eq(premise_name(P_USE), "use")
+
+@test
+judge_no_judgment_for_a_session_with_nothing_to_judge()
+    val s = sess("%a: i8", "i8", "ret %a\n")
+
+    assert_eq(s.claims(), "")
+    assert_eq(s.audit(), "")
+
+// -- a rewrite with no judgment ---------------------------------------------------------------------
+
+@test
+judge_a_loop_union_with_no_judgment_is_refused()
+    val s = looped()
+    val rec = s.x.claims[first(s, J_REC)]
+    val ex = s.x.claims[first(s, J_EXIT)]
+    var others: Buf[Claim] = buf()
+
+    for c in s.x.claims
+        if c.kind != J_REC then others.push(c)
+
+    s.x.claims = others
+    assert_eq(s.audit(), s"g${rec.u}: its union by 'recurrence' has no judgment")
+
+    var rest: Buf[Claim] = buf()
+
+    for c in others
+        if c.kind != J_EXIT then rest.push(c)
+
+    // A judgment of another kind for the union is none.
+    var wrong = ex
+    wrong.kind = J_REC
+    rest.push(wrong)
+    s.x.claims = rest
+    assert_eq(s.audit(), s"g${ex.u} is not the union by 'recurrence' its judgment records")
+
+@test
+judge_a_share_or_a_known_number_with_no_judgment_is_refused()
+    val s = shared()
+    val sh = s.x.claims[first(s, J_SHARE)]
+
+    s.x.claims.remove(first(s, J_SHARE))
+    assert_eq(s.audit(), s"g${sh.u}: its union by 'share' has no judgment")
+
+    val k = known()
+    val kn = k.x.claims[first(k, J_KNOWN)]
+
+    k.x.claims.remove(first(k, J_KNOWN))
+    assert_eq(k.audit(), s"g${kn.u}: its union by 'known' has no judgment")
+
+@test
+judge_a_scoped_rewrite_with_no_judgment_is_refused()
+    val a = scoped()
+    val fr = a.x.claims[first(a, J_UNFREEZE)]
+
+    a.x.claims.remove(first(a, J_UNFREEZE))
+    assert_eq(a.audit(), s"operation ${fr.inst}: its freeze was dropped with no judgment")
+
+    val b = scoped()
+    val tr = b.x.claims[first(b, J_UNTRAP)]
+
+    b.x.claims.remove(first(b, J_UNTRAP))
+    assert_eq(b.audit(), s"operation ${tr.inst}: its trap was made poison with no judgment")
+
+    val c = scoped()
+    val co = c.x.claims[first(c, J_CONST)]
+
+    c.x.claims.remove(first(c, J_CONST))
+    assert_eq(c.audit(), s"operation ${co.inst}: operand ${co.c} is read as a constant with no judgment")
+
+@test
+judge_a_settled_branch_with_no_judgment_is_refused()
+    val s = branches()
+    val r = s.before[0]
+    val st = r.x.claims[first(r, J_SETTLED)]
+
+    r.x.claims.remove(first(r, J_SETTLED))
+    assert_eq(s.audit(), s"round 1: operation ${st.inst}: its branch was settled with no judgment")
+
+// -- planted wrong judgments -------------------------------------------------------------------------
+
+// The test moved to the parameter compares it with the arrival past the exit's: the audit finds the
+// far side is not the trip count's, and the samples find the two tests differ on an arrival the loop
+// reaches.
+@test
+judge_an_exit_value_off_by_one_is_caught()
+    val s = looped()
+    val c = off_by_one(s)
+
+    assert_eq(s.audit(), s"g${c.u}: the trip count of the loop's exit does not make g${c.b} of its test")
+
+    // `%n` is a parameter, and none of the 24 samples puts an arrival (the sample's number mod 4) at or
+    // below the trip count it gives where the loop's entry holds: here it is the audit that finds it.
+    assert_eq(s.consistent(24), "")
+
+// With 2 trips the samples reach the exit's arrival, and find the two tests differ there.
+@test
+judge_an_exit_value_off_by_one_is_caught_by_the_samples_where_the_arrival_is_reached()
+    val m = parsed(replace_all(SUM, "cmp.sge %i, %n", "cmp.sge %i, i32 2"))
+
+    rotate(m)
+
+    val s = session_of(m)
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+    val c = off_by_one(s)
+
+    assert_eq(s.consistent(24), s"g${c.u}: g${c.b} does not refine g${c.a} by 'exit' on sample 1, arrival 1 of 1")
+
+// The exit judgment of `s` planted to compare its parameter with the arrival past the exit's, as the
+// move would have made it: a union of the old test with the wrong one.
+private off_by_one(s: &Session) -> Claim
+    val j = first(s, J_EXIT)
+    var c = s.x.claims[j]
+    val cmp = s.vals[usize(s.root_value(c.c))]
+    val last = if cmp.a == c.inst then cmp.b else cmp.a
+    var args: Buf[u32] = buf()
+
+    args.push(last)
+    args.push(s.const_int(s.m.int(64), 4))
+
+    val past = s.node(OpPtrAdd(false), args, s.type_of(last))
+    var two: Buf[u32] = buf()
+
+    two.push(c.inst)
+    two.push(past)
+
+    val test = s.node(cmp.op, two, s.m.bool_type())
+    val old = c.u
+
+    c.b = s.newest_value(test)
+    c.u = s.union(c.a, c.b, RULE_EXIT)
+    c.c = test
+
+    for k in 0..<s.x.moved.len()
+        if s.x.moved[k].joined == old
+            var mv = s.x.moved[k]
+
+            mv.joined = c.u
+            s.x.moved[k] = mv
+
+    s.x.claims[j] = c
+    c
+
+// The recurrence the judgment names steps by another amount than the parameter does.
+@test
+judge_a_recurrence_step_wrong_is_caught()
+    val s = looped()
+    val c = s.x.claims[first(s, J_REC)]
+    var r = s.x.recs[usize(c.why)]
+
+    r.b = s.const_int(s.m.int(64), 8)
+    s.x.recs[usize(c.why)] = r
+    assert_eq(s.audit(), s"g${c.u}: parameter g${c.b} does not start as and step by the recurrence of g${c.a}")
+
+    // The samples step the parameter as elaboration writes it; stepped by 8, it is caught there.
+    val t = looped()
+    val d = t.x.claims[first(t, J_REC)]
+
+    for k in 0..<t.x.steps.len()
+        val (leaf, op, by) = t.x.steps[k]
+
+        if leaf == d.b then t.x.steps[k] = (leaf, op, t.const_int(t.m.int(64), 8))
+
+    assert_eq(t.consistent(24), s"g${d.u}: g${d.b} does not refine g${d.a} by 'recurrence' on sample 1")
+
+@test
+judge_a_known_number_wrong_is_caught()
+    val s = known()
+    val j = first(s, J_KNOWN)
+    var c = s.x.claims[j]
+    var u = s.vals[usize(c.u)]
+    // `i8 3` is a constant older than the union, so the graph stays well formed.
+    val one = s.const_int(s.type_of(c.a), 3)
+
+    u.b = one
+    s.vals[usize(c.u)] = u
+    assert_eq(s.audit(), s"g${c.u}: g${one} is not the one number the facts of g${c.a} allow")
+    assert_eq(s.consistent(24), s"g${c.u}: g${one} does not refine g${c.a} by 'known' on sample 0")
+
+    // The judgment says another number than the constant joined.
+    c.k = 1
+    s.vals[usize(c.u)] = GVal(u.kind, u.ty, u.op, u.a, c.b, u.c, u.n, u.loc)
+    s.x.claims[j] = c
+    assert_eq(s.audit(), s"g${c.u}: g${c.b} is not the one number the facts of g${c.a} allow")
+
+@test
+judge_a_use_site_constant_flipped_is_caught()
+    val s = scoped()
+    val j = first(s, J_CONST)
+    var c = s.x.claims[j]
+    val flipped = s.const_int(s.m.bool_type(), 1 - c.k)
+
+    c.b = flipped
+    c.k = 1 - c.k
+    s.x.claims[j] = c
+    s.x.settled_args.put((u64(c.inst) << 16) | u64(c.c), flipped)
+    assert_eq(s.audit(), s"operation ${c.inst}: g${c.a} is not ${c.k} by its premise where it is read")
+    assert_eq(s.consistent(24), s"operation ${c.inst} reads g${c.a} as 1, but it is 0 on sample 0, where what it relies on holds")
+
+// A judgment whose truth does not hold where the use stands, or whose recorded constant is not what
+// the use reads.
+@test
+judge_a_use_site_constant_out_of_its_truth_or_not_read_is_caught()
+    val s = scoped()
+    val j = first(s, J_CONST)
+    var c = s.x.claims[j]
+    var t = s.x.known_from
+
+    t[usize(c.why)] = c.pos + 1
+    s.x.known_from = t
+    assert_eq(s.audit(), s"operation ${c.inst}: truth ${c.why} does not hold where it reads g${c.a}")
+
+    val r = scoped()
+    var d = r.x.claims[j]
+
+    d.c = d.c + 1
+    r.x.claims[j] = d
+    assert_eq(r.audit(), s"operation ${d.inst}: operand ${d.c} is not read as the constant its judgment records")
+
+@test
+judge_a_branch_settled_the_wrong_way_is_caught()
+    val s = branches()
+    val r = s.before[0]
+    val j = first(r, J_SETTLED)
+    var c = r.x.claims[j]
+
+    c.k = 1 - c.k
+    r.x.claims[j] = c
+    r.found[usize(c.inst)] = u32(c.k)
+    assert_eq(s.audit(), s"round 1: branch ${c.inst} is settled to side ${c.k}, but its condition reads as side ${1 - c.k}")
+    assert_eq(s.consistent(24), s"round 1: branch ${c.inst} takes side ${1 - c.k} on sample 0, not side ${c.k}, which it was settled to")
+
+    // Settled to one side, recorded as the other.
+    val t = branches()
+    val q = t.before[0]
+    var e = q.x.claims[j]
+
+    e.k = 1 - e.k
+    q.x.claims[j] = e
+    assert_eq(t.audit(), s"round 1: branch ${e.inst} is not settled to side ${e.k} as its judgment says")
+
+// The truth that bounds the operand is moved out of the arm, so the operation is poison where nothing
+// says it cannot trap: the samples find it traps there.
+@test
+judge_a_trap_made_poison_outside_its_scope_is_caught()
+    val s = untrapped()
+    val c = s.x.claims[first(s, J_UNTRAP)]
+
+    assert_eq(s.consistent(24), "")
+
+    // Each truth is said to hold from the node of `ret i8 0`, which does not dominate the arm.
+    val after = s.inst_node[s.f.insts.len() - 1]
+    var known: Buf[(u32, u32, bool)] = buf()
+
+    for (v, since, what) in s.x.known
+        known.push((v, after, what))
+
+    s.x.known = known
+    assert_eq(s.consistent(24), s"operation ${c.inst} traps (overflow) on sample 3, where it was made poison")
+
+    // The judgment says another place than the operation's.
+    val t = untrapped()
+    val j = first(t, J_UNTRAP)
+    var d = t.x.claims[j]
+
+    d.pos = d.pos + 1
+    t.x.claims[j] = d
+    assert_eq(t.audit(), s"operation ${d.inst}: its judgment is not where the operation stands")
+
+@test
+judge_a_freeze_dropped_of_a_value_that_may_be_poison_is_caught()
+    val s = scoped()
+    val c = s.x.claims[first(s, J_UNFREEZE)]
+    var sound = s.x.sound
+
+    sound[usize(c.a)] = false
+    s.x.sound = sound
+    assert_eq(s.audit(), s"operation ${c.inst}: g${c.a} may be poison, so the freeze of it is not the value")
+
+// -- the premise of a moved test (D1152) -------------------------------------------------------------
+
+// `%v` is `%i + %n`, poison wherever `%n` is, and nothing goes through it: the test stays on the
+// counter, since a test on `%v` would branch on poison where the program as written does not.
+private val THROUGH = "emit 1\n\nfunc @main(%n: i32, %p: ptr) {\n    loop 'l (%i = i32 0) {\n        %c = cmp.sge %i, i32 16\n        if %c {\n            break 'l\n        }\n        %v = add.wrap %i, %n\n        %w = ext.s i64, %i\n        %q = ptr.add.inbounds %p, %w\n        STORE\n        %i2 = add.poison.s %i, i32 1\n        continue 'l %i2\n    }\n    ret\n}\n"
+
+@test
+judge_a_test_is_not_moved_to_a_value_that_may_be_poison()
+    val m = parsed(replace_all(THROUGH, "STORE", "store %v, %q, align 4"))
+
+    rotate(m)
+
+    val s = session_of(m)
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+    assert_eq(count(s, J_EXIT), 0)
+
+// The planted move of the test to a value that may be poison: the audit names it.
+@test
+judge_a_moved_test_on_a_value_that_may_be_poison_is_refused()
+    val s = looped()
+    val c = s.x.claims[first(s, J_EXIT)]
+
+    assert(s.never_poison_at(c.inst, s.x.exits[usize(c.why)]))
+
+    // With no access before the test, the parameter's start, `%p`, may be poison.
+    s.x.accessed = buf()
+    assert_eq(s.audit(), s"g${c.u}: g${c.inst} may be poison where the exit's test stands, and the exit's condition is not")
+
+// -- seeds of the checked -O1 campaign ---------------------------------------------------------------
+
+// Each program optimised at `-O1` with the checks on, for unit costs and for AArch64's: "" twice when
+// both are accepted.
+private checked(text: string) -> string
+    val a = parsed(text)
+    val b = parsed(text)
+
+    s"${optimise_for(a, O1, true, unit_costs(), (name: string) -> verify_text(a))} | ${optimise_for(b, O1, true, folding(true, true), (name: string) -> verify_text(b))}"
+
+// Seeds 4556 and 16183: a parameter shared as another plus a constant the loop phase works out as a
+// 64-bit difference, -65 for an `i7` constant of 63 and -27 for an `i5` constant of 5. The audit takes
+// the constant modulo the width.
+@test
+judge_regress_seed_4556_a_share_of_an_i7_parameter_is_taken_modulo_its_width()
+    assert_eq(checked("emit 1\n\nfunc @f1(%v0: i7, %v1: i1) -> (i1, i1) {\n    %v21 = loop 'l0 (%v7 = i7 0, %v8 = i7 63, %v9 = i7 61) -> i7 {\n        %v10 = cmp.uge %v7, i7 5\n        if i1 0 {\n            br ^b2\n        ^b2:\n            br ^b3(%v10)\n        ^b3(%v17: i1):\n            break 'l0 %v8\n        }\n        %v18 = add.wrap %v7, i7 1\n        %v19 = add.wrap %v8, i7 1\n        continue 'l0 %v18, %v19, i7 0\n    }\n    ret i1 0, i1 0\n}\n"), " | ")
+
+@test
+judge_regress_seed_16183_a_share_of_an_i5_parameter_is_taken_modulo_its_width()
+    assert_eq(checked("emit 1\n\nfunc @f1(%v0: i64, %v1: i5) -> i1 {\n    %v13, %v14 = loop 'l0 (%v5 = i5 0, %v6 = i5 4, %v7 = i5 9) -> (i5, i5) {\n        %v8 = cmp.uge %v5, i5 5\n        if %v8 {\n            break 'l0 %v6, %v7\n        }\n        %v10 = add.wrap %v5, i5 1\n        %v11 = add.wrap %v6, i5 8\n        %v12 = add.wrap %v7, i5 8\n        continue 'l0 %v10, %v11, %v12\n    }\n    ret i1 0\n}\n"), " | ")
+
+private val SEED_2692 = "emit 1\n\nlayout %a64 = array 64 x i8 size 64 align 1\n\nglobal @g0 : %a64 = { 0: i64 4727994125478790716 }, align 16\n\nfunc @fuzz() -> i64 {\n    slot $pt : 8 align 8\n    %v30 = loop 'l0 (%v8 = i5 0, %v9 = i1 0, %v10 = i64 18446744073709551615, %v11 = i5 23, %v12 = i5 0) -> i5 {\n        %v13 = cmp.uge %v8, i5 1\n        if %v13 {\n            break 'l0 i5 0\n        }\n        %v17 = ext.u i64, %v8\n        %v18 = and %v17, i64 63\n        %v19 = shl.mod %v18, i64 0\n        %v20 = ptr.add.inbounds @g0, %v19\n        %v21 = addr $pt\n        store %v20, %v21, align 8\n        %v22 = load ptr, %v21, align 8\n        %v23 = load i5, %v22, align 1\n        %v27 = add.wrap %v8, i5 1\n        continue 'l0 %v27, i1 0, i64 0, i5 0, i5 0\n    }\n    ret i64 0\n}\n"
+
+// Seed 2692: the exit is taken after 0 trips, so the test moved to the pointer compares it with its
+// own start, `@g0`, a constant with no number. With no distance the audit takes the start as it is.
+@test
+judge_regress_seed_2692_an_exit_after_no_trips_moved_to_a_pointer_compares_it_with_its_start()
+    assert_eq(checked(SEED_2692), " | ")
+
+
+// -- each check of the audit, planted ----------------------------------------------------------------
+
+@test
+judge_a_judgment_naming_no_union_is_refused()
+    val s = looped()
+    val j = first(s, J_REC)
+    var c = s.x.claims[j]
+
+    c.u = NONE
+    s.x.claims[j] = c
+    assert_eq(s.audit(), "a judgment by 'recurrence' names no union")
+
+// The steps the samples apply and the values carried round are each held to the recurrence.
+@test
+judge_a_parameter_stepped_or_carried_otherwise_than_its_recurrence_is_refused()
+    val s = looped()
+    val c = s.x.claims[first(s, J_REC)]
+
+    for k in 0..<s.x.steps.len()
+        val (leaf, op, by) = s.x.steps[k]
+
+        if leaf == c.b then s.x.steps[k] = (leaf, OpArith(ArMul, OvWrap), by)
+
+    assert_eq(s.audit(), s"g${c.u}: the samples do not step parameter g${c.b} by the recurrence of g${c.a}")
+
+    val t = looped()
+    val d = t.x.claims[first(t, J_REC)]
+
+    for k in 0..<t.x.carried.len()
+        val (cv, node, owner) = t.x.carried[k]
+
+        if owner == d.b then t.x.carried[k] = (d.b, node, owner)
+
+    assert_eq(t.audit(), s"g${d.u}: parameter g${d.b} is not carried round as the recurrence of g${d.a} says")
+
+    // One way round not carried at all.
+    val r = looped()
+    val e = r.x.claims[first(r, J_REC)]
+    var kept: Buf[(u32, u32, u32)] = buf()
+    var dropped = false
+
+    for (cv, node, owner) in r.x.carried
+        if owner == e.b && !dropped then dropped = true else kept.push((cv, node, owner))
+
+    r.x.carried = kept
+    assert_eq(r.audit(), s"g${e.u}: parameter g${e.b} is not carried round as the recurrence of g${e.a} says")
+
+    // A recurrence of a loop the function does not have.
+    val q = looped()
+    val f = q.x.claims[first(q, J_REC)]
+    var rec = q.x.recs[usize(f.why)]
+
+    rec.lp = 7
+    q.x.recs[usize(f.why)] = rec
+    assert_eq(q.audit(), s"g${f.u}: parameter g${f.b} does not start as and step by the recurrence of g${f.a}")
+
+// A judgment whose old value is not the union's, for each union kind.
+@test
+judge_a_judgment_of_another_union_is_refused_for_each_kind()
+    for kind in [J_SHARE, J_EXIT, J_KNOWN]
+        val s = if kind == J_SHARE then shared() else if kind == J_EXIT then looped() else known()
+        val j = first(s, kind)
+        var c = s.x.claims[j]
+
+        c.a = c.b
+        s.x.claims[j] = c
+
+        val rule = if kind == J_SHARE then "share" else if kind == J_EXIT then "exit" else "known"
+
+        assert_eq(s.audit(), s"g${c.u} is not the union by '${rule}' its judgment records")
+
+// The shared recurrence in another loop.
+@test
+judge_a_share_of_a_recurrence_in_another_loop_is_refused()
+    val s = shared()
+    val c = s.x.claims[first(s, J_SHARE)]
+    var r = s.x.recs[usize(c.why)]
+
+    r.lp = 7
+    s.x.recs[usize(c.why)] = r
+    assert_eq(s.audit(), s"g${c.u}: g${c.a} is not parameter g${c.c} plus ${c.k}")
+
+// Two `i5` counters 5 apart, both stepping by 8: one is the other plus 5. The starts are constants, so
+// the audit holds them to the constant too.
+private val FIVE_APART = "emit 1\n\nfunc @main(%x: i64) -> i5 {\n    %a, %b = loop 'l (%i = i5 0, %u = i5 4, %v = i5 9) -> (i5, i5) {\n        %c = cmp.uge %i, i5 5\n        if %c {\n            break 'l %u, %v\n        }\n        %i2 = add.wrap %i, i5 1\n        %u2 = add.wrap %u, i5 8\n        %v2 = add.wrap %v, i5 8\n        continue 'l %i2, %u2, %v2\n    }\n    %s = add.wrap %a, %b\n    ret %s\n}\n"
+
+@test
+judge_a_share_whose_starts_are_not_the_constant_apart_is_refused()
+    val m = parsed(FIVE_APART)
+
+    rotate(m)
+
+    val s = session_of(m)
+    val c = s.x.claims[first(s, J_SHARE)]
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+    var r = s.x.recs[usize(c.why)]
+
+    r.a = s.const_int(s.m.int(5), 3)
+    s.x.recs[usize(c.why)] = r
+    assert_eq(s.audit(), s"g${c.u}: g${c.a} is not parameter g${c.c} plus ${c.k}")
+
+// Each condition on an exit's move: the loop of the parameter's recurrence, the width the arrivals
+// fit, the most the exit allows, and the comparison's sense.
+@test
+judge_an_exit_off_its_loop_width_bound_or_sense_is_refused()
+    for plant in 0..<4
+        val s = looped()
+        val c = s.x.claims[first(s, J_EXIT)]
+        var ex = s.x.exits[usize(c.why)]
+
+        if plant == 0
+            ex.lp = 7
+        else if plant == 1
+            ex.bits = 65
+        else if plant == 2
+            ex.most = u128(1) << u128(70)
+        else
+            ex.on_true = !ex.on_true
+
+        s.x.exits[usize(c.why)] = ex
+        assert_eq(s.audit(), s"g${c.u}: the trip count of the loop's exit does not make g${c.b} of its test")
+
+// A parameter the facts say is never poison needs no access before the test.
+@test
+judge_a_moved_test_on_a_sound_value_needs_no_access()
+    val s = looped()
+    val c = s.x.claims[first(s, J_EXIT)]
+    var sound = s.x.sound
+
+    s.x.accessed = buf()
+    sound[usize(c.inst)] = true
+    s.x.sound = sound
+    assert_eq(s.audit(), "")
+
+// An untrapped operation whose result is still written, or a judgment of the other kind, or by another
+// premise than its scope.
+@test
+judge_an_untrap_not_dropped_of_the_wrong_kind_or_premise_is_refused()
+    val s = scoped()
+    val c = s.x.claims[first(s, J_UNTRAP)]
+    var dropped = s.dropped
+
+    dropped[usize(c.inst)] = false
+    s.dropped = dropped
+    assert_eq(s.audit(), s"operation ${c.inst}: its judgment is not what the operation became")
+
+    val t = scoped()
+    val j = first(t, J_UNTRAP)
+    var d = t.x.claims[j]
+
+    d.kind = J_UNFREEZE
+    t.x.claims[j] = d
+    assert_eq(t.audit(), s"operation ${d.inst}: its judgment is not what the operation became")
+
+    val r = scoped()
+    var e = r.x.claims[j]
+
+    e.by = P_FACTS
+    r.x.claims[j] = e
+    assert_eq(r.audit(), s"operation ${e.inst}: g${e.a} is not div.u.poison of its operands")
+
+// A use-site constant's judgment at another place, on a truth that does not exist, or on the facts of
+// a condition that is no comparison.
+@test
+judge_a_use_site_constant_misplaced_or_on_no_truth_is_refused()
+    val s = scoped()
+    val j = first(s, J_CONST)
+    var c = s.x.claims[j]
+
+    c.pos = c.pos + 1
+    s.x.claims[j] = c
+    assert_eq(s.audit(), s"operation ${c.inst}: its judgment is not where the operation stands")
+
+    val t = scoped()
+    var d = t.x.claims[j]
+
+    d.why = 99
+    t.x.claims[j] = d
+    assert_eq(t.audit(), s"operation ${d.inst}: g${d.a} is not ${d.k} by its premise where it is read")
+
+// A condition that is a parameter, not a comparison, read under its own truth: the truth names it, so
+// no relation is needed; on any other premise there is none to check.
+private flag() -> &Session = sess("%a: i8, %f: i1", "i8", "if %f {\ncall @t(%f)\nyield\n}\nret %a\n")
+
+@test
+judge_a_condition_that_is_no_comparison_is_read_by_its_own_truth()
+    val s = flag()
+
+    assert_eq(s.claims(), "constant g0 g1 by truth 0 at 2:0 op 1 k 1")
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")
+
+    val j = first(s, J_CONST)
+    var c = s.x.claims[j]
+
+    c.by = P_FACTS
+    s.x.claims[j] = c
+    assert_eq(s.audit(), s"operation ${c.inst}: g${c.a} is not 1 by its premise where it is read")
+
+// An access through another pointer than the one compared with `null`.
+@test
+judge_a_use_site_constant_on_an_access_through_another_pointer_is_refused()
+    val s = sess("%p: ptr, %q: ptr", "i8", "%v = load i8, %q, align 1\n%c = cmp.ne %p, ptr null\nassume %c\n%d = cmp.ne %q, ptr null\ncall @t(%d)\nret %v\n")
+    val j = first(s, J_CONST)
+    var c = s.x.claims[j]
+
+    assert_eq(premise_name(c.by), "access")
+
+    var acc = s.x.accessed
+    val (p, since, from) = acc[usize(c.why)]
+
+    acc[usize(c.why)] = (s.of[named(s.m, "p").ix()], since, from)
+    s.x.accessed = acc
+    assert_eq(s.audit(), s"operation ${c.inst}: g${c.a} is not 1 by its premise where it is read")
+
+// A settled branch's judgment at another place, or naming another condition.
+@test
+judge_a_settled_branch_misplaced_or_on_another_condition_is_refused()
+    val s = branches()
+    val r = s.before[0]
+    val j = first(r, J_SETTLED)
+    var c = r.x.claims[j]
+
+    c.pos = c.pos + 1
+    r.x.claims[j] = c
+    assert_eq(s.audit(), s"round 1: operation ${c.inst}: its judgment is not where the operation stands")
+
+    val t = branches()
+    val q = t.before[0]
+    var d = q.x.claims[j]
+
+    d.c = d.b
+    q.x.claims[j] = d
+    assert_eq(t.audit(), s"round 1: branch ${d.inst}: g${d.b} is not what its condition reads as")
+
+// A freeze dropped of a value the samples make poison: the samples name it.
+@test
+judge_a_freeze_dropped_of_poison_is_caught_by_the_samples()
+    val s = scoped()
+    val j = first(s, J_UNFREEZE)
+    var c = s.x.claims[j]
+
+    c.a = s.of[named(s.m, "a").ix()]
+    s.x.claims[j] = c
+    assert_eq(s.consistent(24), s"operation ${c.inst} dropped a freeze of g${c.a}, which is poison on sample 4")
+
+// A test that would move to a parameter starting at a value that may be poison, with nothing through
+// it: the test stays.
+@test
+judge_a_test_is_not_moved_to_a_parameter_whose_start_may_be_poison()
+    val m = parsed("emit 1\n\nfunc @main(%n: i32) -> i32 {\n    %r = loop 'l (%i = i32 0, %j = %n) -> i32 {\n        %c = cmp.sge %i, i32 16\n        if %c {\n            break 'l %j\n        }\n        %i2 = add.poison.s %i, i32 1\n        %j2 = add.wrap %j, i32 1\n        continue 'l %i2, %j2\n    }\n    ret %r\n}\n")
+
+    rotate(m)
+
+    val s = session_of(m)
+
+    assert_eq(count(s, J_EXIT), 0)
+    assert_eq(s.audit(), "")
+    assert_eq(s.consistent(24), "")

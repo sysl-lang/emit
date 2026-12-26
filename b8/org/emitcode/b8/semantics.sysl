@@ -1,0 +1,438 @@
+module org.emitcode.b8
+
+import org.emitcode.backend.{Sem, SV, new_sem, BaSlot, BaIn}
+import org.emitcode.ir.{CcEq, CcNe, CcUlt, CcUgt}
+
+// What each Bitty8 form does, in the shared vocabulary (`docs/backends.md § Semantics`, D930–D937), from
+// `bitty8/docs/bitty8.md` §§ 5–7 and as `b8emu` does it: the data registers 8 bits and D, X and Y 16,
+// the flags the units of `f` (D991), the stack pointer the state `sp` (D1073), an address 16 bits, little
+// endian. A push decrements SP, then writes; a word is pushed high byte first, so it lies little endian
+// at the new SP. A call pushes the next instruction's address. HLT and TRAP are the model's (D1079), and
+// so are the selector's `BArg` and `BCallV`, whose values their convention places (D1512).
+
+// -- flags -----------------------------------------------------------------------------------------------
+
+private bit(s: Sem, v: u128) -> SV = s.k(v, 1)
+
+private flag(s: Sem, u: string) -> SV = s.state("f." + u, 1)
+
+// The top bit of `x`.
+private top(s: Sem, x: SV) -> SV = s.extract(x, x.w - 1, 1)
+
+private is_zero(s: Sem, x: SV) -> SV = s.cmp(CcEq, x, s.k(0, x.w))
+
+// N and Z from `r`, Z kept where it was clear when `sticky`.
+private set_nz(s: Sem, r: SV, sticky: bool)
+    val zero = is_zero(s, r)
+
+    s.set_state("f.n", top(s, r))
+    s.set_state("f.z", if sticky then s.band(flag(s, "z"), zero) else zero)
+
+// N and Z from `r`, V cleared: a load, a move, a logical operation.
+private set_nzv(s: Sem, r: SV)
+    set_nz(s, r, false)
+    s.set_state("f.v", bit(s, 0))
+
+// `a + b + cin` at the width of `a`, with N, Z, V and C, and H, the carry out of bit 3, where `half`.
+private add_flags(s: Sem, a: SV, b: SV, cin: SV, sticky: bool, half: bool) -> SV
+    val w = a.w
+    val wide = s.add(s.add(s.zext(a, w + 1), s.zext(b, w + 1)), s.zext(cin, w + 1))
+    val r = s.trunc(wide, w)
+
+    set_nz(s, r, sticky)
+    s.set_state("f.v", top(s, s.band(s.bxor(a, r), s.bxor(b, r))))
+    s.set_state("f.c", s.extract(wide, w, 1))
+
+    if half
+        val lo = (x: SV) -> s.zext(s.trunc(x, 4), 5)
+
+        s.set_state("f.h", s.extract(s.add(s.add(lo(a), lo(b)), s.zext(cin, 5)), 4, 1))
+
+    r
+
+// `a − b − bin` at the width of `a`, with N, Z, V and C the borrow.
+private sub_flags(s: Sem, a: SV, b: SV, bin: SV, sticky: bool) -> SV
+    val w = a.w
+    val r = s.sub(s.sub(a, b), s.zext(bin, w))
+
+    set_nz(s, r, sticky)
+    s.set_state("f.v", top(s, s.band(s.bxor(a, b), s.bxor(a, r))))
+    s.set_state("f.c", s.cmp(CcUlt, s.zext(a, w + 1), s.add(s.zext(b, w + 1), s.zext(bin, w + 1))))
+    r
+
+// A shift or rotate of `a` by one bit, with N, Z, V cleared and C the bit shifted out.
+private shift_flags(s: Sem, op: B8Shift, a: SV) -> SV
+    val w = a.w
+    val one = s.k(1, w)
+    val r = op match
+        HShl -> s.shl(a, one)
+        HShr -> s.lshr(a, one)
+        HSar -> s.ashr(a, one)
+        HRol -> s.bor(s.shl(a, one), s.zext(flag(s, "c"), w))
+        HRor -> s.bor(s.lshr(a, one), s.shl(s.zext(flag(s, "c"), w), s.k(u128(w - 1), w)))
+    val out = if op == HShl || op == HRol then top(s, a) else s.extract(a, 0, 1)
+
+    set_nzv(s, r)
+    s.set_state("f.c", out)
+    r
+
+// -- operands --------------------------------------------------------------------------------------------
+
+private sp(s: Sem) -> SV = s.state(SP, 16)
+
+// The address memory mode `m` names.
+private address(s: Sem, m: Mem) -> SV = m match
+    MAbs -> s.r("addr", 16)
+    MIndX -> s.r("x", 16)
+    MIdxX -> s.add(s.r("x", 16), s.r("o", 16))
+    MIdxY -> s.add(s.r("y", 16), s.r("o", 16))
+    MStk -> s.add(sp(s), s.r("o", 16))
+
+// An 8-bit operation's source: the other register, an immediate, a byte in memory, or one in a frame
+// object.
+private enum Src
+    SOther
+    SImm
+    SMem(m: Mem)
+    SSlot
+    // The byte from bit `lo` of a symbol's address, and the byte at it.
+    SSymByte(lo: u32)
+    SSymMem
+
+private source(s: Sem, src: Src) -> SV = src match
+    SOther -> s.r("s", 8)
+    SImm -> s.r("n", 8)
+    SMem(m) -> s.load(address(s, m), 8)
+    SSlot -> s.load(in_slot(s), 8)
+    SSymByte(lo) -> s.extract(at_sym(s), lo, 8)
+    SSymMem -> s.load(at_sym(s), 8)
+
+// `op r, src` with its flags.
+private alu8(s: Sem, op: B8Alu, src: Src)
+    val b = source(s, src)
+
+    op match
+        OLd ->
+            set_nzv(s, b)
+            s.set("r", b)
+        OCmp ->
+            sub_flags(s, s.r("r", 8), b, bit(s, 0), false)
+            ()
+        _ ->
+            val a = s.r("r", 8)
+            val r = op match
+                OAdd -> add_flags(s, a, b, bit(s, 0), false, true)
+                OAdc -> add_flags(s, a, b, flag(s, "c"), true, true)
+                OSbc -> sub_flags(s, a, b, flag(s, "c"), true)
+                _ ->
+                    val x = op match
+                        OAnd -> s.band(a, b)
+                        OOr -> s.bor(a, b)
+                        _ -> s.bxor(a, b)
+
+                    set_nzv(s, x)
+                    x
+
+            s.set("r", r)
+end alu8
+
+// An 8-bit unary operation of `a`.
+private unary(s: Sem, op: B8Unary, a: SV) -> SV = op match
+    UInc | UDec ->
+        val r = if op == UInc then s.add(a, s.k(1, 8)) else s.sub(a, s.k(1, 8))
+
+        set_nz(s, r, false)
+        s.set_state("f.v", s.cmp(CcEq, a, s.k(if op == UInc then 0x7F else 0x80, 8)))
+        r
+    UNot ->
+        val r = s.bnot(a)
+
+        set_nzv(s, r)
+        r
+    UNeg -> sub_flags(s, s.k(0, 8), a, bit(s, 0), false)
+    UShl -> shift_flags(s, HShl, a)
+    UShr -> shift_flags(s, HShr, a)
+    URol -> shift_flags(s, HRol, a)
+    URor -> shift_flags(s, HRor, a)
+
+// `DAA` (§ 5): A corrected by 0x06 where H is set or the low digit is over 9, and by 0x60 where C is set,
+// the high digit is over 9, or it is 9 with the low over 9; C set by the second, else kept; H left.
+private daa(s: Sem)
+    val a = s.r("a", 8)
+    val lo = s.band(a, s.k(0x0F, 8))
+    val hi = s.lshr(a, s.k(4, 8))
+    val over = (x: SV, k: u128) -> s.cmp(CcUgt, x, s.k(k, 8))
+    val low = s.bor(flag(s, "h"), over(lo, 9))
+    val high = s.bor(s.bor(flag(s, "c"), over(hi, 9)), s.band(over(hi, 8), over(lo, 9)))
+    val c = s.bor(s.select(low, s.k(0x06, 8), s.k(0, 8)), s.select(high, s.k(0x60, 8), s.k(0, 8)))
+    val r = s.add(a, c)
+
+    set_nzv(s, r)
+    s.set_state("f.c", s.bor(flag(s, "c"), high))
+    s.set("a", r)
+
+// A 16-bit word pushed: SP less 2, the word stored there.
+private push16(s: Sem, v: SV)
+    val at = s.sub(sp(s), s.k(2, 16))
+
+    s.store(at, v)
+    s.set_state(SP, at)
+
+// The word on top of the stack, popped.
+private pop16(s: Sem) -> SV
+    val top_sp = sp(s)
+    val v = s.load(top_sp, 16)
+
+    s.set_state(SP, s.add(top_sp, s.k(2, 16)))
+    v
+
+// A 16-bit operation on D with a source.
+private enum DOp
+    DAdd
+    DAdc
+    DSub
+    DSbc
+    DCmp
+
+// `op D, v`.
+private on_d(s: Sem, op: DOp, v: SV)
+    val d = s.r("d", 16)
+
+    op match
+        DAdd -> s.set("d", add_flags(s, d, v, bit(s, 0), false, false))
+        DAdc -> s.set("d", add_flags(s, d, v, flag(s, "c"), true, false))
+        DSub -> s.set("d", sub_flags(s, d, v, bit(s, 0), false))
+        DSbc -> s.set("d", sub_flags(s, d, v, flag(s, "c"), true))
+        DCmp ->
+            sub_flags(s, d, v, bit(s, 0), false)
+            ()
+
+// Whether condition `c` holds of the flags.
+private cond(s: Sem, c: B8Cond) -> SV
+    val inv = (x: SV) -> s.bxor(x, bit(s, 1))
+    val nv = () -> s.cmp(CcNe, flag(s, "n"), flag(s, "v"))
+
+    c match
+        CZ -> flag(s, "z")
+        CNz -> inv(flag(s, "z"))
+        CC -> flag(s, "c")
+        CNc -> inv(flag(s, "c"))
+        CN -> flag(s, "n")
+        CNn -> inv(flag(s, "n"))
+        CV -> flag(s, "v")
+        CNv -> inv(flag(s, "v"))
+        CLt -> nv()
+        CGe -> inv(nv())
+        CGt -> s.band(inv(flag(s, "z")), inv(nv()))
+        CLe -> s.bor(flag(s, "z"), nv())
+end cond
+
+// A call to `target`: the next instruction's address pushed, then the jump.
+private call(s: Sem, target: SV)
+    push16(s, s.next(16))
+    s.jump(target)
+
+b8_semantics(op: BOp) -> Sem
+    val s = new_sem()
+
+    op match
+        BAluR(o, _) -> alu8(s, o, SOther)
+        BAluImm(o, _) -> alu8(s, o, SImm)
+        BAluAbs(o, _) -> alu8(s, o, SMem(MAbs))
+        BAluIndX(o) -> alu8(s, o, SMem(MIndX))
+        BAluIdxX(o, _) -> alu8(s, o, SMem(MIdxX))
+        BAluIdxY(o, _) -> alu8(s, o, SMem(MIdxY))
+        BAluStk(o, _) -> alu8(s, o, SMem(MStk))
+        BSubR(_) -> s.set("r", sub_flags(s, s.r("r", 8), s.r("s", 8), bit(s, 0), false))
+        BSubAbs(_) -> s.set("r", sub_flags(s, s.r("r", 8), s.load(address(s, MAbs), 8), bit(s, 0), false))
+        BSubIndX -> s.set("r", sub_flags(s, s.r("r", 8), s.load(address(s, MIndX), 8), bit(s, 0), false))
+        BSubIdxX(_) -> s.set("r", sub_flags(s, s.r("r", 8), s.load(address(s, MIdxX), 8), bit(s, 0), false))
+        BSubIdxY(_) -> s.set("r", sub_flags(s, s.r("r", 8), s.load(address(s, MIdxY), 8), bit(s, 0), false))
+        BSubStk(_) -> s.set("r", sub_flags(s, s.r("r", 8), s.load(address(s, MStk), 8), bit(s, 0), false))
+        BStAbs(_) -> s.store(address(s, MAbs), s.r("r", 8))
+        BStIndX -> s.store(address(s, MIndX), s.r("r", 8))
+        BStIdxX(_) -> s.store(address(s, MIdxX), s.r("r", 8))
+        BStIdxY(_) -> s.store(address(s, MIdxY), s.r("r", 8))
+        BStStk(_) -> s.store(address(s, MStk), s.r("r", 8))
+        BUnary(o) -> s.set("r", unary(s, o, s.r("r", 8)))
+        BSarA -> s.set("a", shift_flags(s, HSar, s.r("a", 8)))
+        BDaa -> daa(s)
+        BIncStk(_) | BDecStk(_) ->
+            val at = address(s, MStk)
+
+            s.store(at, unary(s, if op is BIncStk(_) then UInc else UDec, s.load(at, 8)))
+        BPush -> push16(s, s.r("p", 16))
+        BPushF ->
+            val at = s.sub(sp(s), s.k(1, 16))
+
+            s.store(at, s.zext(s.state(FLAGS, 6), 8))
+            s.set_state(SP, at)
+        BPop -> s.set("p", pop16(s))
+        BPopF ->
+            val at = sp(s)
+
+            s.set_state(FLAGS, s.trunc(s.load(at, 8), 6))
+            s.set_state(SP, s.add(at, s.k(1, 16)))
+        // The word is read before the push, so `[SP+o]` is SP before it.
+        BPushAbs(_) -> push16(s, s.load(address(s, MAbs), 16))
+        BPushIdxX(_) -> push16(s, s.load(address(s, MIdxX), 16))
+        BPushIdxY(_) -> push16(s, s.load(address(s, MIdxY), 16))
+        BPushStk(_) -> push16(s, s.load(address(s, MStk), 16))
+        BIncP | BDecP ->
+            val p = s.r("p", 16)
+            val v = if op == BIncP then s.add(p, s.k(1, 16)) else s.sub(p, s.k(1, 16))
+
+            s.set_state("f.z", is_zero(s, v))
+            s.set("p", v)
+        BMovSpX -> s.set_state(SP, s.r("x", 16))
+        BMovXSp ->
+            val v = sp(s)
+
+            set_nzv(s, v)
+            s.set("x", v)
+        BLeaX(_) -> s.set("x", address(s, MStk))
+        BNop -> ()
+        BLdWAbs(_) | BLdWIdxX(_) | BLdWIdxY(_) | BLdWStk(_) ->
+            val m = op match
+                BLdWAbs(_) -> MAbs
+                BLdWIdxX(_) -> MIdxX
+                BLdWIdxY(_) -> MIdxY
+                _ -> MStk
+            val v = s.load(address(s, m), 16)
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BLdWImm(_) ->
+            val v = s.r("nn", 16)
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BLdSp(_) -> s.set_state(SP, s.r("nn", 16))
+        BStWAbs(_) -> s.store(address(s, MAbs), s.r("p", 16))
+        BStWIdxX(_) -> s.store(address(s, MIdxX), s.r("p", 16))
+        BStWIdxY(_) -> s.store(address(s, MIdxY), s.r("p", 16))
+        BStWStk(_) -> s.store(address(s, MStk), s.r("p", 16))
+        BMovPD ->
+            val v = s.r("d", 16)
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BMovDP ->
+            val v = s.r("p", 16)
+
+            set_nzv(s, v)
+            s.set("d", v)
+        BAddXP -> s.set("x", s.add(s.r("x", 16), s.r("q", 16)))
+        BAddXD -> s.set("x", s.add(s.r("x", 16), s.r("d", 16)))
+        BExtX ->
+            val v = s.select(top(s, s.r("a", 8)), s.k(0xFFFF, 16), s.k(0, 16))
+
+            set_nzv(s, v)
+            s.set("x", v)
+        BAddPImm(_) -> s.set("p", s.add(s.r("p", 16), s.r("nn", 16)))
+        BAddSpImm(_) -> s.set_state(SP, s.add(sp(s), s.r("nn", 16)))
+        BShiftD(o) -> s.set("d", shift_flags(s, o, s.r("d", 16)))
+        BClrD ->
+            val v = s.k(0, 16)
+
+            set_nzv(s, v)
+            s.set("d", v)
+        BNegD -> s.set("d", sub_flags(s, s.k(0, 16), s.r("d", 16), bit(s, 0), false))
+        BAddDImm(_) -> on_d(s, DAdd, s.r("nn", 16))
+        BAddDStk(_) -> on_d(s, DAdd, s.load(address(s, MStk), 16))
+        BAddDIdxX(_) -> on_d(s, DAdd, s.load(address(s, MIdxX), 16))
+        BAdcDStk(_) -> on_d(s, DAdc, s.load(address(s, MStk), 16))
+        BSubDStk(_) -> on_d(s, DSub, s.load(address(s, MStk), 16))
+        BSubDIdxX(_) -> on_d(s, DSub, s.load(address(s, MIdxX), 16))
+        BSbcDImm(_) -> on_d(s, DSbc, s.r("nn", 16))
+        BSbcDStk(_) -> on_d(s, DSbc, s.load(address(s, MStk), 16))
+        BCmpDImm(_) -> on_d(s, DCmp, s.r("nn", 16))
+        BCmpDStk(_) -> on_d(s, DCmp, s.load(address(s, MStk), 16))
+        BCmpDIdxX(_) -> on_d(s, DCmp, s.load(address(s, MIdxX), 16))
+        BJr -> s.branch("t")
+        BJcc(c) -> s.branch_if(cond(s, c), "t")
+        BHlt -> s.model("HLT waits for an interrupt, which the model delivers")
+        BJmp(_) -> s.jump(s.r("nn", 16))
+        BCall(_) -> call(s, s.r("nn", 16))
+        BJmpX -> s.jump(s.r("x", 16))
+        BCallX -> call(s, s.r("x", 16))
+        BRet -> s.jump(pop16(s))
+        BReti ->
+            // F is popped first, then PC.
+            val at = sp(s)
+
+            s.set_state(FLAGS, s.trunc(s.load(at, 8), 6))
+
+            val pc = s.load(s.add(at, s.k(1, 16)), 16)
+
+            s.set_state(SP, s.add(at, s.k(3, 16)))
+            s.jump(pc)
+        BTrap -> s.model("TRAP enters the handler of its vector, or the hosted system, which the model serves")
+        BClc -> s.set_state("f.c", bit(s, 0))
+        BSec -> s.set_state("f.c", bit(s, 1))
+        BEi -> s.set_state("f.i", bit(s, 1))
+        BDi -> s.set_state("f.i", bit(s, 0))
+        // The twins: the `[SP+o]` forms' work at `o` bytes into the slot.
+        BStF(_, _) -> s.store(in_slot(s), s.r("r", 8))
+        BLdF(_, _) ->
+            val v = s.load(in_slot(s), 8)
+
+            set_nzv(s, v)
+            s.set("r", v)
+        BStWF(_, _) -> s.store(in_slot(s), s.r("p", 16))
+        BLdWF(_, _) ->
+            val v = s.load(in_slot(s), 16)
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BLeaF(_, _) -> s.set("x", in_slot(s))
+        BAluF(o, _, _) -> alu8(s, o, SSlot)
+        BSubF(_, _) -> s.set("r", sub_flags(s, s.r("r", 8), s.load(in_slot(s), 8), bit(s, 0), false))
+        // The selector's pseudo forms (D1512): an argument is where its convention puts it, and a call's
+        // results where it puts them, which the model knows; a return of values is `RET`; a symbol's
+        // address loads as `LD p, #nn` does; an incoming argument as `LD r, [SP+o]` does, from the
+        // argument area; a half of D and D of two halves move no bits.
+        BArg(_) -> s.model("an argument arrives where its convention places it, which the model knows")
+        BRetV(_) -> s.jump(pop16(s))
+        BCallV(_, _, _, _) -> s.model("a call's results arrive where its convention places them, which the model knows")
+        BLdWSym(_, _) ->
+            val v = s.sym("s", s.r("off", 16))
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BLdIn(_) ->
+            val v = s.load(s.frame(BaIn, s.r("o", 16)), 8)
+
+            set_nzv(s, v)
+            s.set("r", v)
+        BLdWIn(_) ->
+            val v = s.load(s.frame(BaIn, s.r("o", 16)), 16)
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BHalf(h) -> s.set("r", s.extract(s.r("d", 16), if h == RA then 8 else 0, 8))
+        BPair -> s.set("d", s.concat(s.r("hi", 8), s.r("lo", 8)))
+        // The symbol twins: their final forms' work at the symbol's address.
+        BCallS(_, _) -> call(s, at_sym(s))
+        BJmpS(_, _) | BJrS(_, _) -> s.jump(at_sym(s))
+        BAluImmLoS(o, _, _) -> alu8(s, o, SSymByte(0))
+        BAluImmHiS(o, _, _) -> alu8(s, o, SSymByte(8))
+        BAluAbsS(o, _, _) -> alu8(s, o, SSymMem)
+        BSubAbsS(_, _) -> s.set("r", sub_flags(s, s.r("r", 8), s.load(at_sym(s), 8), bit(s, 0), false))
+        BStAbsS(_, _) -> s.store(at_sym(s), s.r("r", 8))
+        BPushAbsS(_, _) -> push16(s, s.load(at_sym(s), 16))
+        BLdWAbsS(_, _) | BLdWImmS(_, _) ->
+            val v = if op is BLdWAbsS(_, _) then s.load(at_sym(s), 16) else at_sym(s)
+
+            set_nzv(s, v)
+            s.set("p", v)
+        BStWAbsS(_, _) -> s.store(at_sym(s), s.r("p", 16))
+
+    s
+end b8_semantics
+
+// The address symbol `sym` plus `add` is.
+private at_sym(s: Sem) -> SV = s.sym("sym", s.r("add", 16))
+
+// The address `o` bytes into frame object `s`.
+private in_slot(s: Sem) -> SV = s.frame(BaSlot("s"), s.r("o", 16))

@@ -1,0 +1,1777 @@
+module org.emitcode.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import org.emitcode.ir.*
+
+// The same scalar operation on neighbouring memory in one block, done as one vector operation (`docs/optimizer.md
+// § (f)`, D2713): superword-level parallelism.
+//
+//     %x0 = load f32, %p            %y0 = load f32, %q            %x = load <2 x f32>, %p
+//     %x1 = load f32, %p + 4        %y1 = load f32, %q + 4   =>   %y = load <2 x f32>, %q
+//     store (fadd %x0, %y0), %r                                   %z = fadd %x, %y
+//     store (fadd %x1, %y1), %r + 4                               store %z, %r
+//
+// **Where it starts** (D2714): from a run of stores of one type at neighbouring addresses, cut into powers of two.
+//
+// **How it grows** (`SlpNode`, D2715): from what is stored to what that is computed from. The lanes of a node are done as one
+// vector where they are one operation of this block, or loads of neighbours in order; one value in every
+// lane is a splat, constants are a constant, and anything else is put together lane by lane. A group met again is the
+// same node, so what is grown is a graph, over all the runs of the block.
+//
+// **What it is worth** (D2716): the instructions of the block as it would be written, counted from its effects back
+// through what they need. A scalar still read elsewhere is taken out of its lane and counted; one
+// nobody reads any more is not. The vector operations have the prices legalisation gives (`VecCosts`), and a group stays only where
+// the count falls. Each group is also tried built from its scalars, so where the vectors stop is chosen by that count too.
+//
+// **What must hold** is asked of the block as it would be written (D2717). Each node and each scalar left is a unit, which
+// waits for what it reads and for the earlier accesses that may touch its bytes. Where the units have no order,
+// the group is not made. Nothing passes an operation with any other effect.
+
+// How the lanes of a node come to be.
+enum SlpKind
+    // Loads of neighbouring addresses, in order.
+    SkLoad
+    // Stores of its one argument to neighbouring addresses, in order.
+    SkStore
+    // `op` over its arguments, lane by lane.
+    SkOp
+    // The minimum or maximum `op` names, as a comparison and a pick.
+    SkMinMax
+    // One value in every lane.
+    SkSplat
+    SkConst
+    // Its lanes put in one at a time.
+    SkBuild
+
+// `n` values of the block, or their low bits, in one vector.
+struct SlpNode
+    kind: SlpKind
+    // The original values, one a lane; for a store, what is stored.
+    lanes: Buf[ValueId]
+    // The type of a lane of the vector. A mask's is `i1`, and `width` the bits of the lanes it was compared in.
+    e: TypeId
+    width: u32
+    op: Op
+    args: Buf[u32]
+    // The accesses, by lane, of a load or a store.
+    members: Buf[InstId]
+    // The operations it stands for, which its source location is fused from.
+    from: Buf[InstId]
+    // Whether each lane is the original value itself, and not its low bits.
+    whole: bool
+    // Half instructions.
+    cost: u64
+
+// One load or store of the block: `size` bytes, `off` from what its terms come to where `known`.
+struct SlpAccess
+    inst: InstId
+    store: bool
+    size: i64
+    // Which stretch of the block between two effects of other kinds it stands in.
+    stretch: u32
+    known: bool
+    terms: Buf[WideTerm]
+    off: i64
+    alloc: u32
+    origin: u32
+    // The earlier accesses of its stretch it must stay after.
+    after: Buf[u32]
+
+// A block to be written with vectors in it: its nodes, and its units in order: the operations by their place in the
+// block, then the nodes.
+struct Packing
+    block: BlockId
+    nodes: Buf[&SlpNode]
+    order: Buf[u32]
+    // By value of the function: the node whose lane it is, or `NONE`.
+    cover: Buf[u32]
+    // The values other blocks read.
+    outside: Buf[ValueId]
+
+// The most registers a node fills, the most operations between a store and a leaf, the most accesses of one
+// stretch, and how many operations are looked at, all told, for one function.
+private val MOST_REGS: u32 = 4
+private val MOST_DEEP: u32 = 12
+private val MOST_TOGETHER: usize = 128
+private val MOST_LOOKS: u64 = 1000000
+
+// The fewest bits a vector is loaded or stored in at once.
+private val LEAST_BITS: u32 = 32
+
+// How many pairs of neighbours registers of `bytes` bytes at `offs` make: of `n` in a row, `n / 2`, and an odd one is done alone.
+pairs_of(offs: Buf[i64], bytes: i64) -> u64
+    val at = offs.copy()
+    val taken: Buf[bool] = buf_filled(at.len(), false)
+    var pairs: u64 = 0
+
+    at.sort_stable_by((p, q) -> p < q)
+
+    for i in 0..<at.len()
+        if taken[i] then continue
+
+        var last = at[i]
+        var row: u64 = 1
+
+        for j in i + 1..<at.len()
+            if !taken[j] && at[j] == last + bytes
+                taken[j] = true
+                last = at[j]
+                row += 1
+
+        pairs += row / 2
+
+    pairs
+end pairs_of
+
+// Whether an operand made by `inner` is worked out by the instruction that does `outer`, on a target of rules
+// `t`: some rule holds the one directly under the other. Modes are not told apart, since a poison mode is the wrapping instruction.
+// Where the rule asks for a constant second operand, `by_const` says whether `inner` has one.
+one_instruction(t: MachTable, outer: Op, inner: Op, by_const: bool) -> bool
+    for k in mach_candidates(t, wrapping(outer))
+        t.rules[usize(k)].pat match
+            MpOp(_, _, args) if t.rules[usize(k)].cost == 1 ->
+                for a in args
+                    a match
+                        MpOp(op, _, under) if op_word(op) == op_word(wrapping(inner)) ->
+                            if by_const || under.len() < 2 || !(under[1] is MpImm(_, _)) then return true
+                        _ -> ()
+            _ -> ()
+
+    false
+
+// `op` in the mode a machine's rules are written in.
+private wrapping(op: Op) -> Op = op match
+    OpArith(k, _) -> OpArith(k, OvWrap)
+    OpNeg(_) -> OpNeg(OvWrap)
+    OpShift(k, _) -> OpShift(k, AmMod)
+    o -> o
+
+// The most a value of `bits` bits or fewer, up to 32, may be read unsigned, looked for `deep` operations back.
+most_of(m: &Module, f: &Function, v: ValueId, deep: u32) -> u64
+    val bits = m.int_bits(f.type_of(v))
+    val all = umax_of(bits)
+
+    if bits == 0 || bits > 32 then return ~u64(0)
+
+    val made = f.value_at(v).def match
+        DConst(c) -> return m.const_at(c) match
+            CInt(_, w) -> w[0]
+            _ -> all
+        DResult(i, _) if deep != 0 -> i
+        _ -> return all
+    val at = (k: u32) -> most_of(m, f, f.arg(made, k), deep - 1)
+
+    // The sums and products of two numbers of 32 bits fit in 64; where one passes its own width it says nothing.
+    val got = f.inst_at(made).op match
+        OpExt(false, _) -> at(0)
+        OpArith(ArAdd, _) -> at(0) + at(1)
+        OpArith(ArMul, _) -> at(0) * at(1)
+        OpBit(BwAnd) -> if at(0) < at(1) then at(0) else at(1)
+        OpShift(ShShrU, _) -> f.value_at(f.arg(made, 1)).def match
+            DConst(c) -> m.const_at(c) match
+                CInt(_, w) -> if w[0] < u64(bits) then at(0) >> w[0] else all
+                _ -> all
+            _ -> all
+        _ -> all
+
+    if got > all then all else got
+end most_of
+
+// The blocks of one function being packed.
+private struct Packer
+    m: &Module
+    f: &Function
+    costs: Costs
+    vec: VecCosts
+    escaped: Buf[bool]
+    origins: Origins
+    // The target's rules, asked which operations are one instruction with their reader.
+    forms: Option[MachTable]
+    // By value: how often it is read, how often as an address, and the node it is a lane of.
+    uses: Buf[u32]
+    addressed: Buf[u32]
+    // The last operation that reads it.
+    reader: Buf[u32]
+    cover: Buf[u32]
+    // By operation: its place in the block, the access it is, the node it is stored by, and what it costs.
+    at: Buf[u32]
+    acc_of: Buf[u32]
+    packed: Buf[u32]
+    price: Buf[u64]
+    // By operation: the last count that needed it.
+    seen: Buf[u32]
+    stamp: u32 = 0
+    looks: u64 = 0
+    most_looks: u64 = MOST_LOOKS
+    block: BlockId = BlockId(0)
+    insts: Buf[InstId] = buf()
+    acc: Buf[SlpAccess] = buf()
+    outside: Buf[ValueId] = buf()
+    nodes: Buf[&SlpNode] = buf()
+    // By node, the last count that needed it.
+    wanted: Buf[u32] = buf()
+    roots: Buf[u32] = buf()
+
+    // -- the block --------------------------------------------------------------------------------
+
+    // The operation of the block that makes `v`.
+    private made_by(self, v: ValueId) -> Option[InstId] = self.f.value_at(v).def match
+        DResult(i, _) -> if self.f.inst_at(i).block == self.block then Some(i) else None
+        _ -> None
+
+    private const_of(self, v: ValueId) -> Option[ConstId] = self.f.value_at(v).def match
+        DConst(c) -> Some(c)
+        _ -> None
+
+    // Integer constant `v`, up to 64 bits.
+    private number(self, v: ValueId) -> Option[u64] = self.const_of(v) match
+        Some(c) -> self.m.const_at(c) match
+            CInt(t, w) -> if self.m.int_bits(t) <= 64 then Some(w[0]) else None
+            _ -> None
+        None -> None
+
+    // Whether operation `i` is written only where something reads what it gives.
+    private on_demand(self, i: InstId) -> bool
+        val a = self.acc_of[i.ix()]
+
+        if a != NONE then !self.acc[usize(a)].store else pure_op(self.m, self.f, i)
+
+    // Every value operation `i` reads, itself or inside its regions, added to `out`.
+    private reads(self, i: InstId, out: Buf[ValueId])
+        val x = self.f.inst_at(i)
+
+        out.extend(self.f.args(i))
+
+        for k in 0..<x.succ_len
+            out.extend(self.f.succ_args(self.f.succ(i, k)))
+
+        for k in 0..<x.nregions
+            for b in self.f.region_at(x.region(k)).blocks
+                for j in self.f.block_at(b).insts
+                    self.reads(j, out)
+
+    // Adds `by` times `v` to `out`, as an address sees it: itself where `ext` is 0, and else widened, signed (1) or not (2). What is
+    // no sum of parts is a part. False where a number is too large to be exact.
+    private linear(*self, v: ValueId, ext: u8, by: i64, out: *WideLin) -> bool
+        val t = self.f.type_of(v)
+        val bits = self.m.int_bits(t)
+
+        if by > 1048576 || by < -1048576 then return false
+
+        self.f.value_at(v).def match
+            DConst(c) ->
+                self.m.const_at(c) match
+                    CInt(_, w) ->
+                        if bits > 64 || (ext == 2 && w[0] > u64(smax_of(63))) then return false
+
+                        return out.add_const(if ext == 2 then i64(w[0]) else signed_of(w[0], bits), by)
+                    CAddr(_, SymGlobal(g), off) ->
+                        out.add_term(GLOBAL_KEY | u32(g.ix()), ext, by)
+                        return out.add_const(off, by)
+                    _ -> ()
+            DResult(i, _) ->
+                self.f.inst_at(i).op match
+                    OpAddr(s) ->
+                        out.add_term(SLOT_KEY | u32(s.ix()), ext, by)
+                        return true
+                    OpPtrAdd(_) ->
+                        val b = self.f.arg(i, 1)
+
+                        return self.linear(self.f.arg(i, 0), 0, by, out) &&
+                            self.linear(b, if self.m.int_bits(self.f.type_of(b)) == self.m.ptr_bits then 0 else 1, by, out)
+                    OpArith(ArAdd, o) if ext == 0 || keeps_range(o, ext) ->
+                        return self.linear(self.f.arg(i, 0), ext, by, out) && self.linear(self.f.arg(i, 1), ext, by, out)
+                    OpArith(ArSub, o) if ext == 0 || keeps_range(o, ext) ->
+                        return self.linear(self.f.arg(i, 0), ext, by, out) && self.linear(self.f.arg(i, 1), ext, -by, out)
+                    OpArith(ArMul, o) if ext == 0 || keeps_range(o, ext) ->
+                        self.number(self.f.arg(i, 1)) match
+                            Some(n) if n <= 1048576 -> return self.linear(self.f.arg(i, 0), ext, by * i64(n), out)
+                            _ -> ()
+                    OpShift(ShShl, _) if ext == 0 ->
+                        self.number(self.f.arg(i, 1)) match
+                            Some(n) if n <= 20 -> return self.linear(self.f.arg(i, 0), 0, by << i64(n), out)
+                            _ -> ()
+                    // A number widened unsigned is not negative, so either widening of it is that one.
+                    OpExt(signed, _) if !signed || ext != 2 -> return self.linear(self.f.arg(i, 0), if signed then 1 else 2, by, out)
+                    _ -> ()
+            _ -> ()
+
+        out.add_term(u32(v), ext, by)
+        true
+    end linear
+
+    // Whether accesses `x` and, later in the block, `y` may change places: they surely share no byte, or a promise covers `y`
+    // moving before `x`, which it does not where `y` writes what `x` read (D2330).
+    private free_of(self, x: SlpAccess, y: SlpAccess) -> bool
+        if !x.store && !y.store then return true
+
+        if x.known && y.known && same_terms(x.terms, y.terms) then return x.off + x.size <= y.off || y.off + y.size <= x.off
+
+        if x.alloc != NONE && y.alloc != NONE then return x.alloc != y.alloc
+
+        if (x.alloc != NONE && !self.escaped[usize(x.alloc)]) || (y.alloc != NONE && !self.escaped[usize(y.alloc)]) then return true
+
+        x.store && origins_part(x.origin, y.origin, self.origins.leaked)
+
+    // Reads block `b`'s accesses.
+    private open(*self, b: BlockId)
+        self.block = b
+        self.insts = self.f.block_at(b).insts
+        self.acc = buf()
+        self.outside = buf()
+        self.nodes = buf()
+        self.wanted = buf()
+        self.roots = buf()
+
+        var stretch: u32 = 0
+        var first: usize = 0
+
+        for p in 0..<self.insts.len()
+            val i = self.insts[p]
+
+            self.at[i.ix()] = u32(p)
+
+            val (v, t, store) = self.f.inst_at(i).op match
+                OpLoad(t, _, false, _) -> (self.f.arg(i, 0), t, false)
+                OpStore(_, false) -> (self.f.arg(i, 1), self.f.type_of(self.f.arg(i, 0)), true)
+                _ ->
+                    if !pure_op(self.m, self.f, i)
+                        stretch += 1
+                        first = self.acc.len()
+
+                    continue
+
+            if self.acc.len() - first == MOST_TOGETHER
+                stretch += 1
+                first = self.acc.len()
+
+            var l = WideLin()
+            val known = self.linear(v, 0, 1, &l)
+
+            self.acc_of[i.ix()] = u32(self.acc.len())
+            self.acc.push(SlpAccess(i, store, i64(self.m.store_size(t)), stretch, known, l.terms, l.k, alloc_key(self.m, self.f, v), self.origins.at(v), buf()))
+    end open
+
+    // Works out the rest of the block: what each access must stay after, what other blocks read, and what each operation costs.
+    private study(*self)
+        var first: usize = 0
+
+        for b in 0..<self.acc.len()
+            val y = self.acc[b]
+
+            if self.acc[first].stretch != y.stretch then first = b
+
+            for a in first..<b
+                if !self.free_of(self.acc[a], y) then y.after.push(u32(a))
+
+            self.looks += u64(b - first)
+
+        self.read_outside()
+
+        for i in self.insts
+            self.price[i.ix()] = self.scalar_price(i)
+    end study
+
+    private read_outside(*self)
+        var inside: Buf[ValueId] = buf()
+
+        for i in self.insts
+            self.reads(i, inside)
+
+        for v in inside
+            self.uses[v.ix()] -= 1
+
+        for i in self.insts
+            val x = self.f.inst_at(i)
+
+            for k in 0..<x.nresults
+                if self.uses[x.result(k).ix()] != 0 then self.outside.push(x.result(k))
+
+        for v in inside
+            self.uses[v.ix()] += 1
+
+    // -- what a scalar costs ----------------------------------------------------------------------
+
+    // Whether the one reader of what `i` gives does `i` too.
+    private joined(self, i: InstId) -> bool
+        val v = self.f.inst_at(i).result(0)
+        val by_const = self.f.inst_at(i).args_len > 1 && self.const_of(self.f.arg(i, 1)).is_some()
+
+        if self.forms.is_none() || self.uses[v.ix()] != 1 then return false
+
+        // A value that only a branch hands on is in no operation.
+        if self.reader[v.ix()] == NONE then return false
+
+        val j = InstId(self.reader[v.ix()])
+
+        self.f.inst_at(j).block == self.block && one_instruction(self.forms.unwrap(), self.f.inst_at(j).op, self.f.inst_at(i).op, by_const)
+
+    // Whether the `at`th access has a neighbour the target does in the same instruction.
+    private in_pair(self, at: usize) -> bool
+        val a = self.acc[at]
+
+        if self.vec.pair == 0 || u32(a.size) * 8 < self.vec.pair || a.size > 8 || !a.known then return false
+
+        var from = at
+
+        while from > 0 && self.acc[from - 1].stretch == a.stretch
+            from -= 1
+
+        for j in from..<self.acc.len()
+            val b = self.acc[j]
+
+            if b.stretch != a.stretch then return false
+
+            if b.store == a.store && b.known && b.size == a.size && (b.off == a.off + a.size || a.off == b.off + b.size) &&
+                same_terms(a.terms, b.terms)
+                return true
+
+        false
+
+    // What operation `i` costs as the scalar it is, in half instructions (D2716): nothing where the load, the address or the
+    // operation beside it does it too, and one where an access has a neighbour to be paired with.
+    private scalar_price(self, i: InstId) -> u64
+        val x = self.f.inst_at(i)
+
+        if self.acc_of[i.ix()] != NONE
+            // A constant is put in a register for each store of it.
+            val made = if x.op is OpStore(_, _) && self.const_of(self.f.arg(i, 0)).is_some() then 2 else 0
+
+            return made + (if self.in_pair(usize(self.acc_of[i.ix()])) then 1 else 2)
+
+        if !pure_op(self.m, self.f, i) then return 0
+
+        x.op match
+            OpTrunc(_, _) | OpAddr(_) -> 0
+            OpPtrAdd(_) -> if self.uses[x.result(0).ix()] == self.addressed[x.result(0).ix()] then 0 else 2
+            // A load widens what it loads.
+            OpExt(_, _) -> self.made_by(self.f.arg(i, 0)) match
+                Some(j) -> if self.acc_of[j.ix()] != NONE && self.uses[self.f.arg(i, 0).ix()] == 1 then 0 else 2
+                None -> 2
+            _ -> if self.joined(i) then 0 else 2
+
+    // -- what a vector costs ----------------------------------------------------------------------
+
+    private bits_of(self, e: TypeId) -> u32 = wide_lane(self.m, e)
+
+    // How many registers `n` lanes of `bits` bits fill.
+    private registers(self, n: usize, bits: u32) -> u64 = u64((u32(n) * bits + self.vec.bits - 1) / self.vec.bits)
+
+    // What `op` over `n` lanes of type `e` costs, giving lanes of `to` bits, or `None` where the target has no such instruction.
+    private vector_price(self, op: Op, e: TypeId, n: usize, to: u32) -> Option[u64]
+        val price = self.vec.price
+        val one = if self.bits_of(e) == 0 then 0 else price(self.m, op, e)
+
+        if one == 0 then None else Some(2 * u64(one) * self.registers(n, to))
+
+    // What widening or narrowing `n` lanes from `from` to `to` bits costs, twice or half as wide at a time.
+    private steps_price(self, signed: bool, n: usize, from: u32, to: u32) -> Option[u64]
+        var w = from
+        var sum: u64 = 0
+
+        while w != to
+            val next = if w < to then w * 2 else w / 2
+            val op = if w < to then OpExt(signed, self.m.int(next)) else OpTrunc(TrWrap, self.m.int(next))
+
+            self.vector_price(op, self.m.int(w), n, next) match
+                Some(c) -> sum += c
+                None -> return None
+
+            // Lanes are widened unsigned with a register of zeros beside them.
+            if w < to && !signed
+                val zeros: Buf[ConstId] = buf()
+
+                zeros.push(self.m.const_int(self.m.int(w), 0))
+                sum += self.const_price(zeros, self.m.int(w))
+
+            w = next
+
+        Some(sum)
+    end steps_price
+
+    // Constant lane `v` in the type of the node's lanes.
+    private lane_const(self, v: ValueId, e: TypeId) -> ConstId
+        val c = self.const_of(v).unwrap()
+
+        if self.f.type_of(v) == e then return c
+
+        val cs: Buf[ConstId] = buf()
+
+        cs.push(c)
+        folded(self.m, OpTrunc(TrWrap, e), cs, e).unwrap()
+
+    // What the constant of lanes `ls`, of type `e`, costs.
+    private const_price(self, ls: Buf[ConstId], e: TypeId) -> u64 = self.vec.constant match
+        Some(price) -> 2 * u64(price(self.m, ls, e))
+        None -> 2
+
+    // What putting the lanes of `x` in one at a time costs: a register starts as its constant lanes, or else as its first value in every
+    // lane, and takes an instruction for each lane that is neither.
+    private build_price(self, x: &SlpNode) -> u64
+        val k = usize(self.vec.bits / self.bits_of(x.e))
+        var sum: u64 = 0
+        var from: usize = 0
+
+        while from < x.lanes.len()
+            val to = if from + k < x.lanes.len() then from + k else x.lanes.len()
+            var consts: Buf[ConstId] = buf()
+            var others: u64 = 0
+
+            for j in from..<to
+                if self.const_of(x.lanes[j]).is_some() then consts.push(self.lane_const(x.lanes[j], x.e))
+
+            for j in from..<to
+                if self.const_of(x.lanes[j]).is_none() && (!consts.is_empty() || x.lanes[j] != x.lanes[0]) then others += 1
+
+            sum += 2 * others + (if consts.is_empty() then 2 else self.const_price(consts, x.e))
+            from = to
+
+        sum
+    end build_price
+
+    // What taking lane `j` of node `x` out costs: a float's first is its register already.
+    private extract_price(self, x: &SlpNode, j: usize) -> u64 =
+        if self.m.int_bits(x.e) == 0 && j % usize(self.vec.bits / self.bits_of(x.e)) == 0 then 0 else 2
+
+    // -- growing ----------------------------------------------------------------------------------
+
+    private add(*self, x: &SlpNode) -> u32
+        val n = u32(self.nodes.len())
+
+        self.nodes.push(x)
+        self.wanted.push(0)
+
+        if x.whole && self.covers(x.kind)
+            for v in x.lanes
+                if self.made_by(v).is_some() then self.cover[v.ix()] = n
+
+        n
+
+    // Whether a node of kind `k` computes its lanes, so that a scalar can be taken out of it.
+    private covers(self, k: SlpKind) -> bool = k is SkLoad | SkOp | SkMinMax
+
+    // The type of the lanes that hold the low `bits` bits of `v`, or all of it.
+    private lane_type(self, v: ValueId, bits: u32) -> TypeId
+        val t = self.f.type_of(v)
+
+        if self.m.int_bits(t) == bits || self.m.int_bits(t) == 0 then t else self.m.int(bits)
+
+    // The node of the low `bits` bits of each of `vs`, values of one type; all of each where that is its width.
+    private grow(*self, vs: Buf[ValueId], bits: u32, deep: u32) -> u32
+        val e = self.lane_type(vs[0], bits)
+
+        for n in 0..<self.nodes.len()
+            val x = self.nodes[n]
+
+            if x.e == e && !(x.kind == SkStore) && x.lanes.view() == vs.view() then return u32(n)
+
+        self.looks += u64(vs.len())
+        self.grown(vs, e, deep) match
+            Some(n) -> n
+            None ->
+                self.padded(vs, e, deep) match
+                    Some(n) -> n
+                    None -> self.built(vs, e)
+
+    // The node of `vs` from their scalars: a constant, a splat, or lane by lane.
+    private built(*self, vs: Buf[ValueId], e: TypeId) -> u32
+        val whole = self.f.type_of(vs[0]) == e
+        val x: &SlpNode = SlpNode(SkBuild, vs, e, 0, OpVecInsert, buf(), buf(), buf(), whole, 0)
+        var consts: Buf[ConstId] = buf()
+        var same = true
+
+        for v in vs
+            if self.const_of(v).is_some() then consts.push(self.lane_const(v, e))
+
+            if v != vs[0] then same = false
+
+        if consts.len() == vs.len()
+            x.kind = SkConst
+            x.cost = self.const_price(consts, e)
+        elif same
+            x.kind = SkSplat
+            x.cost = 2
+        else x.cost = self.build_price(x)
+
+        self.add(x)
+    end built
+
+    // The operations of the block that make `vs`, each free to be a lane: an operation without an effect or a plain load, and
+    // no lane of another node where the whole of it is wanted.
+    private makers(self, vs: Buf[ValueId], whole: bool) -> Option[Buf[InstId]]
+        val out: Buf[InstId] = buf()
+
+        for v in vs
+            self.made_by(v) match
+                Some(i) ->
+                    if out.contains(i) || !self.on_demand(i) || (whole && self.cover[v.ix()] != NONE) then return None
+
+                    out.push(i)
+                None -> return None
+
+        Some(out)
+
+    // The node of `vs` as one operation on vectors, or `None` where there is none.
+    private grown(*self, vs: Buf[ValueId], e: TypeId, deep: u32) -> Option[u32]
+        val whole = self.f.type_of(vs[0]) == e
+
+        if deep == 0 then return None
+
+        val is = self.makers(vs, whole)?
+        val op = self.f.inst_at(is[0]).op
+
+        if !whole then return self.cut(vs, is, e, deep)
+
+        op match
+            OpLoad(_, _, _, _) -> self.loads(vs, is, e)
+            OpExt(signed, _) -> self.widened(vs, is, signed, e, deep)
+            OpTrunc(_, _) ->
+                if !self.alike(is) then return None
+
+                // The lanes are the operands' low bits, computed as such.
+                val args: Buf[u32] = buf()
+
+                args.push(self.grow(self.operands(is, 0), self.m.int_bits(e), deep - 1))
+                Some(self.add(SlpNode(SkOp, vs, e, 0, op, args, buf(), is, true, 0)))
+            OpSelect -> self.picks(vs, is, e, deep)
+            OpMinMax(k) ->
+                if !self.alike(is) then return None
+
+                val (c, s) = (self.vector_price(OpCmp(min_max_cc(k)), e, vs.len(), self.bits_of(e)), self.vector_price(OpSelect, e, vs.len(), self.bits_of(e)))
+
+                if c.is_none() || s.is_none() then return None
+
+                Some(self.add(SlpNode(SkMinMax, vs, e, 0, op, self.arguments(is, self.bits_of(e), deep), buf(), is, true, c.unwrap() + s.unwrap())))
+            OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpFBin(_, _) | OpFUn(_, _) ->
+                val both = self.one_mode(is)?
+
+                self.elementwise(vs, is, both, e, deep)
+            _ -> None
+    end grown
+
+    // Whether `is` are one operation, each the same in every part.
+    private alike(self, is: Buf[InstId]) -> bool
+        for i in is
+            if self.f.inst_at(i).op != self.f.inst_at(is[0]).op || self.f.type_of(self.f.arg(i, 0)) != self.f.type_of(self.f.arg(is[0], 0)) then return false
+
+        true
+
+    // The operation all of `is` do, in a mode that is right for each: where they differ in what they make poison, one that makes nothing so.
+    private one_mode(self, is: Buf[InstId]) -> Option[Op]
+        var op = self.f.inst_at(is[0]).op
+
+        for i in is
+            val o = self.f.inst_at(i).op
+
+            if o != op
+                val loose = o match
+                    OpArith(_, _) | OpNeg(_) -> wrapping(o) == wrapping(op)
+                    _ -> false
+
+                if !loose then return None
+
+                op = wrapping(op)
+
+        Some(op)
+
+    private operands(self, is: Buf[InstId], k: u32) -> Buf[ValueId]
+        val out: Buf[ValueId] = buf()
+
+        for i in is
+            out.push(self.f.arg(i, k))
+
+        out
+
+    // The nodes of the operands of `is`, each cut to `bits` bits. Those of an operation that commutes are put the way round that
+    // is most like the first lane's.
+    private arguments(*self, is: Buf[InstId], bits: u32, deep: u32) -> Buf[u32]
+        val n = self.f.inst_at(is[0]).args_len
+        val out: Buf[u32] = buf()
+        val sides: Buf[Buf[ValueId]] = buf()
+
+        for k in 0..<n
+            sides.push(self.operands(is, k))
+
+        if n == 2 && desc(self.f.inst_at(is[0]).op).commutative
+            for j in 1..<is.len()
+                val (a, b) = (sides[0][j], sides[1][j])
+
+                if self.like(sides[0][0], b, i64(j), 3) + self.like(sides[1][0], a, i64(j), 3) > self.like(sides[0][0], a, i64(j), 3) + self.like(sides[1][0], b, i64(j), 3)
+                    sides[0][j] = b
+                    sides[1][j] = a
+
+        for vs in sides
+            out.push(self.grow(vs, bits, deep - 1))
+
+        out
+    end arguments
+
+    // How well `b` goes in a node with `a`, `lanes` lanes before it, looking `deep` operations back.
+    private like(*self, a: ValueId, b: ValueId, lanes: i64, deep: u32) -> u64
+        self.looks += 1
+
+        if a == b then return 4
+
+        if self.const_of(a).is_some() || self.const_of(b).is_some() then return if self.const_of(a).is_some() && self.const_of(b).is_some() then 3 else 0
+
+        val (i, j) = (self.made_by(a), self.made_by(b))
+
+        if i.is_none() || j.is_none() then return 0
+
+        val (x, y) = (i.unwrap(), j.unwrap())
+        val (p, q) = (self.acc_of[x.ix()], self.acc_of[y.ix()])
+
+        if p != NONE && q != NONE
+            val (s, t) = (self.acc[usize(p)], self.acc[usize(q)])
+
+            return if s.known && t.known && same_terms(s.terms, t.terms) && t.off - s.off == lanes * s.size then 4 else 1
+
+        if op_word(wrapping(self.f.inst_at(x).op)) != op_word(wrapping(self.f.inst_at(y).op)) || self.f.inst_at(x).args_len != self.f.inst_at(y).args_len then return 0
+
+        if deep == 0 then return 2
+
+        val n = self.f.inst_at(x).args_len
+        var sum: u64 = 2
+
+        for k in 0..<n
+            sum += self.like(self.f.arg(x, k), self.f.arg(y, k), lanes, deep - 1)
+
+        if n == 2 && desc(self.f.inst_at(x).op).commutative
+            val other = 2 + self.like(self.f.arg(x, 0), self.f.arg(y, 1), lanes, deep - 1) + self.like(self.f.arg(x, 1), self.f.arg(y, 0), lanes, deep - 1)
+
+            if other > sum then sum = other
+
+        sum
+    end like
+
+    // Loads `is` of `vs`, where each is of the bytes after the one before.
+    private loads(*self, vs: Buf[ValueId], is: Buf[InstId], e: TypeId) -> Option[u32]
+        val first = self.acc_of[is[0].ix()]
+        var indet = false
+
+        if first == NONE || !self.neighbours(is) || u32(is.len()) * self.bits_of(e) < LEAST_BITS || self.just_stored(is) then return None
+
+        for i in is
+            self.f.inst_at(i).op match
+                OpLoad(t, _, _, d) ->
+                    if t != e then return None
+
+                    if d then indet = true
+                _ -> return None
+
+        // Lanes that may be unwritten bytes and lanes whose bytes are poison there are all the first: some number is one of what poison allows.
+        val op = self.f.inst_at(is[0]).op match
+            OpLoad(_, align, _, _) -> OpLoad(self.vector_type(vs.len(), e), align, false, indet)
+            o -> o
+
+        self.vector_price(op, e, vs.len(), self.bits_of(e)) match
+            Some(c) -> Some(self.add(SlpNode(SkLoad, vs, e, 0, op, buf(), is, is, true, c)))
+            None -> None
+    end loads
+
+    // Whether loads `is`, of neighbours in order, read what narrower stores have just written (D2719): earlier in the block, or before it,
+    // where a struct came in registers. One load of what several stores wrote waits until all have reached the cache, which takes longer than
+    // the lanes one by one.
+    private just_stored(self, is: Buf[InstId]) -> bool
+        for t in self.acc[usize(self.acc_of[is[0].ix()])].terms
+            if t.by == 1 && t.ext == 0 && self.came_in_registers(t.key) then return true
+
+        for i in is
+            val at = self.acc_of[i.ix()]
+            val a = self.acc[usize(at)]
+
+            for b in 0..<at
+                val x = self.acc[usize(b)]
+
+                if !x.store || !x.known || x.off >= a.off + a.size || x.off + x.size <= a.off || !same_terms(x.terms, a.terms) then continue
+
+                val n = self.packed[x.inst.ix()]
+                val lanes = if n == NONE then usize(1) else self.nodes[usize(n)].lanes.len()
+
+                if x.size * i64(lanes) < a.size * i64(is.len()) then return true
+
+        false
+    end just_stored
+
+    // Whether address term `key` is a struct passed by value that a target may pass in registers: four doubles are the most
+    // one takes (D422).
+    private came_in_registers(self, key: u32) -> bool
+        for k in 0..<self.f.block_at(self.f.entry()).nparams
+            if key == u32(self.f.param(k))
+                return self.m.sig_at(self.f.sig).attr(usize(k)) match
+                    PaByval(l) -> self.m.layout_at(l).size <= 32
+                    _ -> false
+
+        false
+
+    // Whether `is` are accesses of one kind in one stretch, each of the bytes after the one before.
+    private neighbours(self, is: Buf[InstId]) -> bool
+        for k in 1..<is.len()
+            if self.acc_of[is[k].ix()] == NONE then return false
+
+            val (x, y) = (self.acc[usize(self.acc_of[is[k - 1].ix()])], self.acc[usize(self.acc_of[is[k].ix()])])
+
+            if !x.known || !y.known || x.store != y.store || x.stretch != y.stretch || x.size != y.size || y.off != x.off + x.size || !same_terms(x.terms, y.terms)
+                return false
+
+        true
+
+    private vector_type(self, n: usize, e: TypeId) -> TypeId = self.m.ty(TVec(u32(n), e))
+
+    // `op`, which every one of `is` does, over vectors of lanes of type `e`.
+    private elementwise(*self, vs: Buf[ValueId], is: Buf[InstId], op: Op, e: TypeId, deep: u32) -> Option[u32]
+        self.vector_price(op, e, vs.len(), self.bits_of(e)) match
+            Some(c) ->
+                val args = self.arguments(is, self.bits_of(e), deep)
+
+                Some(self.add(SlpNode(SkOp, vs, e, 0, op, args, buf(), is, self.f.type_of(vs[0]) == e, c)))
+            None -> None
+
+    // Whether argument `k` of node `x` is a constant its instruction holds: the one amount of a shift, or a comparison's zero.
+    private held(self, x: &SlpNode, k: usize) -> bool
+        val a = self.nodes[usize(x.args[k])]
+
+        if a.kind != SkConst then return false
+
+        for v in a.lanes
+            if v != a.lanes[0] then return false
+
+        x.op match
+            OpShift(_, _) -> k == 1
+            OpCmp(_) -> self.number(a.lanes[0]) == Some(0)
+            _ -> false
+
+    // Lanes some of which are `x op c`, `c` a constant, and the rest values that are themselves `op` with what changes nothing.
+    private padded(*self, vs: Buf[ValueId], e: TypeId, deep: u32) -> Option[u32]
+        if deep == 0 || self.f.type_of(vs[0]) != e || self.m.int_bits(e) == 0 then return None
+
+        val is: Buf[InstId] = buf()
+
+        for v in vs
+            self.made_by(v) match
+                Some(i) ->
+                    if self.nothing_for(i).is_some() && self.on_demand(i) && self.cover[v.ix()] == NONE && !is.contains(i) && self.const_of(self.f.arg(i, 1)).is_some() &&
+                        (is.is_empty() || wrapping(self.f.inst_at(i).op) == wrapping(self.f.inst_at(is[0]).op))
+                        is.push(i)
+                None -> ()
+
+        if is.is_empty() || is.len() * 2 < vs.len() || is.len() == vs.len() then return None
+
+        val op = self.one_mode(is)?
+
+        self.vector_price(op, e, vs.len(), self.bits_of(e)) match
+            Some(c) ->
+                val (xs, cs): (Buf[ValueId], Buf[ValueId]) = (buf(), buf())
+                val none = self.nothing_for(is[0]).unwrap()
+
+                for v in vs
+                    self.made_by(v) match
+                        Some(i) if is.contains(i) ->
+                            xs.push(self.f.arg(i, 0))
+                            cs.push(self.f.arg(i, 1))
+                        _ ->
+                            xs.push(v)
+                            cs.push(self.f.constant(self.m.const_int(e, none), e))
+
+                val args: Buf[u32] = buf()
+
+                self.see_new_values()
+                args.push(self.grow(xs, self.bits_of(e), deep - 1))
+                args.push(self.grow(cs, self.bits_of(e), deep - 1))
+
+                // A lane that is only passed on is no value this node makes.
+                val x: &SlpNode = SlpNode(SkOp, vs, e, 0, op, args, buf(), is, true, c)
+                val n = u32(self.nodes.len())
+
+                self.nodes.push(x)
+                self.wanted.push(0)
+
+                for i in is
+                    self.cover[self.f.inst_at(i).result(0).ix()] = n
+
+                Some(n)
+            None -> None
+    end padded
+
+    // The function has a constant more than it had: the tables by value reach it.
+    private see_new_values(*self)
+        self.uses.resize(self.f.values.len(), 0)
+        self.addressed.resize(self.f.values.len(), 0)
+        self.reader.resize(self.f.values.len(), NONE)
+        self.cover.resize(self.f.values.len(), NONE)
+
+    // The second operand with which the operation of `i` gives its first.
+    private nothing_for(self, i: InstId) -> Option[i64] = self.f.inst_at(i).op match
+        OpArith(ArMul, m) -> if m is OvTrap(_) | OvFlag(_) then None else Some(1)
+        OpArith(_, m) -> if m is OvTrap(_) | OvFlag(_) then None else Some(0)
+        OpBit(BwAnd) -> Some(-1)
+        OpBit(_) -> Some(0)
+        OpShift(_, _) -> Some(0)
+        _ -> None
+
+    // `ext`s `is` to lanes of type `e`: of a mask as wide as they are, or of narrower lanes.
+    private widened(*self, vs: Buf[ValueId], is: Buf[InstId], signed: bool, e: TypeId, deep: u32) -> Option[u32]
+        if !self.alike(is) then return None
+
+        val from = self.m.int_bits(self.f.type_of(self.f.arg(is[0], 0)))
+        val op = OpExt(signed, self.vector_type(vs.len(), e))
+        val args: Buf[u32] = buf()
+
+        if from == 1
+            // A mask is its signed lanes already, and unsigned ones take an `and`.
+            val c = if signed then Some(u64(0)) else self.vector_price(OpBit(BwAnd), e, vs.len(), self.bits_of(e))
+
+            if c.is_none() then return None
+
+            self.mask(self.operands(is, 0), self.bits_of(e), deep - 1) match
+                Some(n) -> args.push(n)
+                None -> return None
+
+            return Some(self.add(SlpNode(SkOp, vs, e, 0, op, args, buf(), is, true, c.unwrap())))
+
+        if self.bits_of(self.f.type_of(self.f.arg(is[0], 0))) == 0 then return None
+
+        self.steps_price(signed, vs.len(), from, self.bits_of(e)) match
+            Some(c) ->
+                args.push(self.grow(self.operands(is, 0), from, deep - 1))
+                Some(self.add(SlpNode(SkOp, vs, e, 0, op, args, buf(), is, self.f.type_of(vs[0]) == e, c)))
+            None -> None
+    end widened
+
+    // `select`s `is`, by conditions compared in lanes as wide as what they pick.
+    private picks(*self, vs: Buf[ValueId], is: Buf[InstId], e: TypeId, deep: u32) -> Option[u32]
+        if !self.alike(is) then return None
+
+        self.vector_price(OpSelect, e, vs.len(), self.bits_of(e)) match
+            Some(c) ->
+                val args: Buf[u32] = buf()
+
+                self.mask(self.operands(is, 0), self.bits_of(e), deep - 1) match
+                    Some(n) -> args.push(n)
+                    None -> return None
+
+                args.push(self.grow(self.operands(is, 1), self.bits_of(e), deep - 1))
+                args.push(self.grow(self.operands(is, 2), self.bits_of(e), deep - 1))
+                Some(self.add(SlpNode(SkOp, vs, e, 0, OpSelect, args, buf(), is, true, c)))
+            None -> None
+
+    // The node of conditions `vs`, each one comparison of values `width` bits wide. No scalar is taken out of a mask, so
+    // a condition read elsewhere stays a comparison there.
+    private mask(*self, vs: Buf[ValueId], width: u32, deep: u32) -> Option[u32]
+        for n in 0..<self.nodes.len()
+            if self.nodes[n].width == width && self.nodes[n].lanes.view() == vs.view() then return Some(u32(n))
+
+        if deep == 0 then return None
+
+        val is = self.makers(vs, false)?
+        val e = self.f.type_of(self.f.arg(is[0], 0))
+        val op = self.f.inst_at(is[0]).op
+
+        if !(op is OpCmp(_) | OpFCmp(_, _, _)) || self.bits_of(e) != width || !self.alike(is) then return None
+
+        self.vector_price(op, e, vs.len(), width) match
+            Some(c) ->
+                val x: &SlpNode = SlpNode(SkOp, vs, self.m.int(1), width, op, self.arguments(is, width, deep), buf(), is, false, c)
+
+                Some(self.add(x))
+            None -> None
+    end mask
+
+    // The low bits, lanes of type `e`, of what `is` make: computed in those lanes where the bits above have no part in them, and else
+    // computed whole and cut.
+    private cut(*self, vs: Buf[ValueId], is: Buf[InstId], e: TypeId, deep: u32) -> Option[u32]
+        val bits = self.m.int_bits(e)
+        val op = self.f.inst_at(is[0]).op
+        val both = self.one_mode(is)
+
+        op match
+            OpExt(signed, _) if self.alike(is) && self.m.int_bits(self.f.type_of(self.f.arg(is[0], 0))) > 1 ->
+                if self.m.int_bits(self.f.type_of(self.f.arg(is[0], 0))) < bits then return self.widened(vs, is, signed, e, deep)
+
+                return Some(self.standing_for(self.grow(self.operands(is, 0), bits, deep - 1), is))
+            OpTrunc(_, _) if self.alike(is) -> return Some(self.standing_for(self.grow(self.operands(is, 0), bits, deep - 1), is))
+            OpArith(_, _) | OpNeg(_) if both.is_some() -> return self.elementwise(vs, is, wrapping(op), e, deep)
+            OpBit(_) | OpNot if both.is_some() -> return self.elementwise(vs, is, op, e, deep)
+            OpShift(k, _) if both.is_some() && self.shifts_in(is, k, bits) -> return self.elementwise(vs, is, OpShift(if k == ShShl then ShShl else ShShrU, AmPoison), e, deep)
+            _ -> ()
+
+        // A shift down that fits in lanes twice as wide is done there and cut once; anything else is cut from its own width.
+        val own = self.m.int_bits(self.f.type_of(vs[0]))
+        val from = op match
+            OpShift(k, _) if k != ShShl && both.is_some() && 2 * bits < own && self.shifts_in(is, k, 2 * bits) -> 2 * bits
+            _ -> own
+
+        if self.bits_of(self.m.int(from)) == 0 then return None
+
+        self.steps_price(false, vs.len(), from, bits) match
+            Some(c) ->
+                val args: Buf[u32] = buf()
+
+                args.push(self.grow(vs, from, deep - 1))
+                Some(self.add(SlpNode(SkOp, vs, e, 0, OpTrunc(TrWrap, self.vector_type(vs.len(), e)), args, buf(), buf(), false, c)))
+            None -> None
+    end cut
+
+    // Node `n`, which stands for the conversions `is` as well.
+    private standing_for(self, n: u32, is: Buf[InstId]) -> u32
+        self.nodes[usize(n)].from.extend(is.view())
+        n
+
+    // Whether shifts `is` of kind `k`, each by a constant, give the same low bits done in lanes of `bits`: up always, and down
+    // where nothing shifted has a bit past them.
+    private shifts_in(self, is: Buf[InstId], k: ShiftKind, bits: u32) -> bool
+        for i in is
+            val x = self.f.arg(i, 0)
+
+            self.number(self.f.arg(i, 1)) match
+                Some(n) if n < u64(bits) -> ()
+                _ -> return false
+
+            if k != ShShl && most_of(self.m, self.f, x, 6) > umax_of(bits) then return false
+
+        true
+
+    // -- counting ---------------------------------------------------------------------------------
+
+    // Half the instructions of the block as it stands, and which operations and nodes those are.
+    private count(*self) -> u64
+        self.looks += u64(self.insts.len())
+        self.lanes_of_wanted()
+
+        var work: Buf[ValueId] = buf()
+        var sum: u64 = 0
+
+        for n in 0..<self.nodes.len()
+            if self.wanted[n] != self.stamp then continue
+
+            val x = self.nodes[n]
+
+            sum += x.cost
+
+            // What a lane is put in from, and where the first lane is in memory.
+            if x.kind is SkBuild | SkSplat then work.extend(x.lanes.view())
+
+            if x.kind is SkLoad | SkStore then work.push(self.address(x.members[0]))
+
+        for i in self.insts
+            if self.on_demand(i) || self.packed[i.ix()] != NONE then continue
+
+            self.seen[i.ix()] = self.stamp
+            sum += self.price[i.ix()]
+            self.reads(i, work)
+
+        work.extend(self.outside.view())
+
+        while !work.is_empty()
+            val v = work.pop().unwrap()
+            val i = self.made_by(v) match
+                Some(i) -> i
+                None -> continue
+
+            if self.seen[i.ix()] == self.stamp then continue
+
+            self.seen[i.ix()] = self.stamp
+
+            if self.cover[v.ix()] != NONE
+                val x = self.nodes[usize(self.cover[v.ix()])]
+
+                sum += self.extract_price(x, lane_of_value(x, v))
+            else
+                sum += self.price[i.ix()]
+                work.extend(self.f.args(i))
+
+        sum - self.paired()
+    end count
+
+    // What the wanted loads and stores cost less than their registers one by one, since the target does two beside each other at once.
+    private paired(self) -> u64
+        if self.vec.pair == 0 then return 0
+
+        val taken: Buf[bool] = buf_filled(self.nodes.len(), false)
+        var sum: u64 = 0
+
+        for n in 0..<self.nodes.len()
+            if taken[n] || !self.whole_registers(n) then continue
+
+            val x = self.nodes[n]
+            val a = self.acc[usize(self.acc_of[x.members[0].ix()])]
+            val each = self.registers(x.lanes.len(), self.bits_of(x.e))
+            val offs: Buf[i64] = buf()
+
+            // Every register at an address that differs from this one's by a constant.
+            for k in n..<self.nodes.len()
+                if taken[k] || self.nodes[k].kind != x.kind || !self.whole_registers(k) then continue
+
+                val y = self.nodes[k]
+                val b = self.acc[usize(self.acc_of[y.members[0].ix()])]
+
+                if a.stretch != b.stretch || !same_terms(a.terms, b.terms) then continue
+
+                taken[k] = true
+
+                for r in 0..<self.registers(y.lanes.len(), self.bits_of(y.e))
+                    offs.push(b.off + i64(r) * i64(self.vec.bits / 8))
+
+            sum += pairs_of(offs, i64(self.vec.bits / 8)) * (x.cost / each)
+
+        sum
+    end paired
+
+    // Whether node `n` is a wanted load or store of whole registers.
+    private whole_registers(self, n: usize) -> bool
+        val x = self.nodes[n]
+
+        self.wanted[n] == self.stamp && x.kind is SkLoad | SkStore && u32(x.lanes.len()) * self.bits_of(x.e) >= self.vec.bits
+
+    private address(self, i: InstId) -> ValueId = self.f.arg(i, if self.f.inst_at(i).op is OpStore(_, _) then 1 else 0)
+
+    // Marks the nodes the stores need, those whose reader holds them apart, and gives each value to the one of them it is a lane of.
+    private lanes_of_wanted(*self)
+        self.stamp += 1
+
+        for n in 0..<self.nodes.len()
+            for v in self.nodes[n].lanes
+                self.cover[v.ix()] = NONE
+
+        val work = self.roots.copy()
+
+        while !work.is_empty()
+            val n = work.pop().unwrap()
+
+            if self.wanted[usize(n)] == self.stamp then continue
+
+            self.wanted[usize(n)] = self.stamp
+
+            val x = self.nodes[usize(n)]
+
+            for k in 0..<x.args.len()
+                if !self.held(x, k) then work.push(x.args[k])
+
+        for n in 0..<self.nodes.len()
+            val x = self.nodes[n]
+
+            if self.wanted[n] == self.stamp && x.whole && self.covers(x.kind)
+                for v in x.lanes
+                    self.made_by(v) match
+                        // A lane that is only passed on is not made here.
+                        Some(i) -> if x.from.contains(i) then self.cover[v.ix()] = u32(n)
+                        None -> ()
+    end lanes_of_wanted
+
+    // -- order ------------------------------------------------------------------------------------
+
+    // The unit that gives `v`, or `NONE` where no unit of the block does.
+    private unit_of(self, v: ValueId) -> u32 = self.made_by(v) match
+        Some(i) -> if self.cover[v.ix()] != NONE then u32(self.insts.len()) + self.cover[v.ix()] else self.at[i.ix()]
+        None -> NONE
+
+    // The unit access `a` is done by, or `NONE` where nothing needs it.
+    private unit_of_access(self, a: u32) -> u32
+        val x = self.acc[usize(a)]
+
+        if x.store then return if self.packed[x.inst.ix()] != NONE then u32(self.insts.len()) + self.packed[x.inst.ix()] else self.at[x.inst.ix()]
+
+        val v = self.f.inst_at(x.inst).result(0)
+
+        if self.cover[v.ix()] != NONE || self.seen[x.inst.ix()] == self.stamp then self.unit_of(v) else NONE
+
+    // The units unit `u` waits for.
+    private waits_for(self, u: u32) -> Buf[u32]
+        var out: Buf[u32] = buf()
+        val vs: Buf[ValueId] = buf()
+        val n = u32(self.insts.len())
+        val accesses = (i: InstId) ->
+            if self.acc_of[i.ix()] != NONE
+                for a in self.acc[usize(self.acc_of[i.ix()])].after
+                    out.push(self.unit_of_access(a))
+
+        if u < n
+            self.reads(self.insts[usize(u)], vs)
+            accesses(self.insts[usize(u)])
+        else
+            val x = self.nodes[usize(u - n)]
+
+            for a in x.args
+                out.push(n + a)
+
+            if x.kind is SkBuild | SkSplat then vs.extend(x.lanes.view())
+
+            if x.kind is SkLoad | SkStore then vs.push(self.address(x.members[0]))
+
+            for i in x.members
+                accesses(i)
+
+        for v in vs
+            out.push(self.unit_of(v))
+
+        out
+    end waits_for
+
+    // The stretch of the block unit `u` belongs in: an access's own, a later one than any for another effect, and 0 for what may stand anywhere.
+    private stretch_of(self, u: u32) -> u32
+        val n = u32(self.insts.len())
+        val i = if u < n then self.insts[usize(u)] else if self.nodes[usize(u - n)].members.is_empty() then return 0 else self.nodes[usize(u - n)].members[0]
+
+        if self.acc_of[i.ix()] != NONE then self.acc[usize(self.acc_of[i.ix()])].stretch
+        elif pure_op(self.m, self.f, i) then 0
+        else NONE
+
+    // The units of the block in an order that keeps what each waits for before it, near the order the block has, or `None` where
+    // there is none. The count is the last one taken.
+    private ordered(*self) -> Option[Buf[u32]]
+        val n = self.insts.len()
+        val out: Buf[u32] = buf()
+        // By unit: 0 before it is reached, 1 while what it waits for is written, 2 once it is.
+        val state: Buf[u8] = buf_filled(n + self.nodes.len(), 0)
+        var stretch: u32 = 0
+        var made: usize = 0
+
+        for p in 0..<n
+            val i = self.insts[p]
+            val a = self.acc_of[i.ix()]
+            val effect = a == NONE && !pure_op(self.m, self.f, i)
+            val next = if a != NONE then self.acc[usize(a)].stretch else if effect then stretch + 1 else stretch
+
+            // Every access of the stretch that ends here is made before what ends it.
+            if next != stretch || effect
+                while made < self.acc.len() && self.acc[made].stretch <= stretch
+                    if !self.placed(self.unit_of_access(u32(made)), stretch, state, out) then return None
+
+                    made += 1
+
+                stretch = next
+
+            if effect
+                val waits = self.waits_for(u32(p))
+
+                if p == n - 1
+                    for v in self.outside
+                        waits.push(self.unit_of(v))
+
+                for u in waits
+                    if !self.placed(u, stretch, state, out) then return None
+
+                state[p] = 2
+                out.push(u32(p))
+            elif self.packed[i.ix()] != NONE
+                if self.last_member(i) && !self.placed(u32(n) + self.packed[i.ix()], stretch, state, out) then return None
+            elif self.seen[i.ix()] == self.stamp && (a != NONE && self.acc[usize(a)].store || self.cover[self.f.inst_at(i).result(0).ix()] == NONE)
+                // What waits for something not written yet stands where it is first read.
+                if (a == NONE || !self.acc[usize(a)].store) && !self.ready(u32(p), state) then continue
+
+                if !self.placed(u32(p), stretch, state, out) then return None
+
+        Some(out)
+    end ordered
+
+    private ready(self, u: u32, state: Buf[u8]) -> bool
+        for w in self.waits_for(u)
+            if w != NONE && state[usize(w)] != 2 then return false
+
+        true
+
+    // Whether store `i` is the last in the block of those its node stands for.
+    private last_member(self, i: InstId) -> bool
+        for j in self.nodes[usize(self.packed[i.ix()])].members
+            if self.at[j.ix()] > self.at[i.ix()] then return false
+
+        true
+
+    // Writes unit `u` and what it waits for to `out`; false where something waits for itself, or for what comes after an effect that is not reached yet.
+    private placed(self, u: u32, stretch: u32, state: Buf[u8], out: Buf[u32]) -> bool
+        if u == NONE || state[usize(u)] == 2 then return true
+
+        val stack: Buf[(u32, Buf[u32])] = buf()
+
+        state[usize(u)] = 1
+        stack.push((u, self.waits_for(u)))
+
+        while !stack.is_empty()
+            val (top, waits) = stack[stack.len() - 1]
+
+            if self.stretch_of(top) > stretch then return false
+
+            if waits.is_empty()
+                stack.pop()
+                state[usize(top)] = 2
+                out.push(top)
+                continue
+
+            val w = waits.pop().unwrap()
+
+            if w == NONE || state[usize(w)] == 2 then continue
+
+            if state[usize(w)] == 1 then return false
+
+            state[usize(w)] = 1
+            stack.push((w, self.waits_for(w)))
+
+        true
+    end placed
+
+    // -- choosing ---------------------------------------------------------------------------------
+
+    // Adds stores `is`, of neighbours in order, as a node, with what is stored grown under it.
+    private plant(*self, is: Buf[InstId]) -> bool
+        val vs = self.operands(is, 0)
+        val e = self.f.type_of(vs[0])
+        val op = self.f.inst_at(is[0]).op match
+            OpStore(align, _) -> OpStore(align, false)
+            o -> o
+
+        self.vector_price(op, e, vs.len(), self.bits_of(e)) match
+            Some(c) ->
+                val args: Buf[u32] = buf()
+
+                args.push(self.grow(vs, self.bits_of(e), MOST_DEEP))
+
+                val n = self.add(SlpNode(SkStore, vs, e, 0, op, args, is, is, false, c))
+
+                self.roots.push(n)
+
+                for i in is
+                    self.packed[i.ix()] = n
+
+                true
+            None -> false
+    end plant
+
+    // Takes back every node from the `nodes`th on, and every root from the `roots`th.
+    private uproot(*self, nodes: usize, roots: usize)
+        for n in nodes..<self.nodes.len()
+            for v in self.nodes[n].lanes
+                self.cover[v.ix()] = NONE
+
+            if self.nodes[n].kind == SkStore
+                for i in self.nodes[n].members
+                    self.packed[i.ix()] = NONE
+
+        self.nodes.truncate(nodes)
+        self.wanted.truncate(nodes)
+        self.roots.truncate(roots)
+
+    // Whether the nodes from the `nodes`th on make the block shorter than `best`, and the block has an order with them. Each of
+    // them, a node after those it reads, is first tried built from its scalars, and stays so where that is shorter.
+    private pays(*self, nodes: usize, best: u64) -> Option[u64]
+        var now = self.count()
+
+        for k in nodes..<self.nodes.len()
+            val x = self.nodes[k]
+
+            if self.wanted[k] != self.stamp || !(x.kind is SkLoad | SkOp | SkMinMax) || self.bits_of(x.e) == 0 || !self.of_scalars(x) then continue
+
+            val (kind, cost, args) = (x.kind, x.cost, x.args)
+
+            x.kind = SkBuild
+            x.cost = self.build_price(x)
+            x.args = buf()
+
+            val built = self.count()
+
+            if built < now then now = built
+            else
+                x.kind = kind
+                x.cost = cost
+                x.args = args
+
+        if now >= best then return None
+
+        self.count()
+
+        if self.ordered().is_some() then Some(now) else None
+    end pays
+
+    // Whether every argument of `x` comes from scalars or constants, so that nothing under it is lost by building it.
+    private of_scalars(self, x: &SlpNode) -> bool
+        for a in x.args
+            val y = self.nodes[usize(a)]
+
+            if self.covers(y.kind) && !(y.width != 0 && self.of_scalars(y)) then return false
+
+        true
+
+    // The stores of the block in runs of neighbours, each in the order of its addresses.
+    private runs(*self) -> Buf[Buf[InstId]]
+        val out: Buf[Buf[InstId]] = buf()
+        val taken: Buf[bool] = buf_filled(self.acc.len(), false)
+
+        for a in 0..<self.acc.len()
+            val x = self.acc[a]
+
+            if taken[a] || !x.store || !x.known || self.bits_of(self.stored_type(x.inst)) == 0 then continue
+
+            var group: Buf[u32] = buf()
+
+            for b in a..<self.acc.len()
+                val y = self.acc[b]
+
+                if !taken[b] && y.store && y.known && y.stretch == x.stretch && self.stored_type(y.inst) == self.stored_type(x.inst) && same_terms(x.terms, y.terms)
+                    taken[b] = true
+                    group.push(u32(b))
+
+            self.looks += u64(self.acc.len() - a)
+            group.sort_stable_by((p, q) -> self.acc[usize(p)].off < self.acc[usize(q)].off)
+
+            var run: Buf[InstId] = buf()
+            var end_at: i64 = 0
+
+            for g in group
+                val y = self.acc[usize(g)]
+
+                // Of two stores to one place the later is the one that counts.
+                if !run.is_empty() && y.off == end_at - y.size then run.pop()
+                elif !run.is_empty() && y.off != end_at
+                    if run.len() > 1 then out.push(run)
+
+                    run = buf()
+
+                run.push(y.inst)
+                end_at = y.off + y.size
+
+            if run.len() > 1 then out.push(run)
+
+        out
+    end runs
+
+    private stored_type(self, i: InstId) -> TypeId = self.f.type_of(self.f.arg(i, 0))
+
+    // Block `b` with vectors in it, or `None` where none is worth it.
+    pack(*self, b: BlockId) -> Option[&Packing]
+        self.open(b)
+
+        val runs = self.runs()
+
+        if runs.is_empty() then return None
+
+        self.study()
+
+        val plain = self.count()
+        var best = plain
+        val left: Buf[Buf[InstId]] = buf()
+
+        for run in runs
+            val w = self.bits_of(self.stored_type(run[0]))
+            var from: usize = 0
+
+            while from < run.len()
+                var n: usize = 2
+                var tried = false
+
+                while n * 2 <= run.len() - from && u32(n * 2) * w <= MOST_REGS * self.vec.bits
+                    n *= 2
+
+                while n >= 2 && from + n <= run.len() && u32(n) * w >= LEAST_BITS && self.looks < self.most_looks
+                    val is = part_of(run, from, n)
+
+                    val got = self.tries(is, best)
+
+                    if got.is_some()
+                        best = got.unwrap()
+                        break
+
+                    if !tried then left.push(is)
+
+                    tried = true
+                    n /= 2
+
+                val taken = self.packed[run[from].ix()] != NONE
+
+                from += if taken then n else 1
+
+        // Runs that are not worth it one by one may be together, where they share what they are made from.
+        if left.len() > 1 && best == plain && self.looks < self.most_looks
+            var ok = true
+
+            for is in left
+                if !self.overlaps(is) && !self.plant(is) then ok = false
+
+            self.pays(0, best) match
+                Some(c) if ok -> best = c
+                _ -> self.uproot(0, 0)
+
+        if best == plain then return None
+
+        self.count()
+
+        Some(Packing(b, self.nodes, self.ordered().unwrap(), self.cover, self.outside))
+    end pack
+
+    // Whether a store of `is` is in a node already.
+    private overlaps(self, is: Buf[InstId]) -> bool
+        for i in is
+            if self.packed[i.ix()] != NONE then return true
+
+        false
+
+    // The count with stores `is` as one, kept where it is below `best` and else taken back.
+    private tries(*self, is: Buf[InstId], best: u64) -> Option[u64]
+        val (nodes, roots) = (self.nodes.len(), self.roots.len())
+
+        if self.plant(is)
+            self.pays(nodes, best) match
+                Some(c) -> return Some(c)
+                None -> ()
+
+        self.uproot(nodes, roots)
+        self.lanes_of_wanted()
+        None
+end Packer
+
+// The `n` elements of `run` from the `from`th.
+private part_of(run: Buf[InstId], from: usize, n: usize) -> Buf[InstId]
+    val out: Buf[InstId] = buf()
+
+    out.extend(run.view()[from..<from + n])
+    out
+
+// Which lane of `x` value `v` is.
+private lane_of_value(x: &SlpNode, v: ValueId) -> usize
+    for j in 0..<x.lanes.len()
+        if x.lanes[j] == v then return j
+
+    panic("a value is no lane of its node")
+
+// -- writing it ---------------------------------------------------------------------------------------
+
+// One block being written through `p`, the copy of the function around it.
+private struct PackWriter
+    p: *Folder
+    w: &Packing
+    m: &Module
+    f: &Function
+    g: &Function
+    // By node, the vector it became.
+    vecs: Buf[u32]
+
+    private put(*self, op: Op, args: []const ValueId, t: TypeId, loc: LocId) -> ValueId =
+        self.g.inst_at(self.g.inst(self.p.at, op, args, [t], [], 0, "", loc)).result(0)
+
+    // Original value `v`, taken out of its lane where it is one and nothing has yet.
+    private scalar(*self, v: ValueId, loc: LocId) -> ValueId
+        if self.p.vals[v.ix()] == NONE && v.ix() < self.w.cover.len() && self.w.cover[v.ix()] != NONE
+            val n = self.w.cover[v.ix()]
+            val x = self.w.nodes[usize(n)]
+
+            self.p.bind(v, self.put(OpVecExtract, [ValueId(self.vecs[usize(n)]), self.lane(lane_of_value(x, v))], self.f.type_of(v), loc))
+
+        self.p.value(v)
+
+    private lane(*self, j: usize) -> ValueId = self.g.constant(self.m.const_int(self.m.int(32), i64(j)), self.m.int(32))
+
+    // The same cut to the type of the lanes of `x`.
+    private in_lane(*self, v: ValueId, x: &SlpNode, loc: LocId) -> ValueId
+        val s = self.scalar(v, loc)
+
+        if self.f.type_of(v) == x.e then return s
+
+        self.g.value_at(s).def match
+            DConst(c) ->
+                val cs: Buf[ConstId] = buf()
+
+                cs.push(c)
+                self.g.constant(folded(self.m, OpTrunc(TrWrap, x.e), cs, x.e).unwrap(), x.e)
+            _ -> self.put(OpTrunc(TrWrap, x.e), [s], x.e, loc)
+
+    // Every value operation `i` reads, inside its regions too, bound to what it became.
+    private bound(*self, i: InstId, loc: LocId)
+        val x = self.f.inst_at(i)
+
+        for v in self.f.args(i)
+            self.taken_out(v, loc)
+
+        for k in 0..<x.succ_len
+            for v in self.f.succ_args(self.f.succ(i, k))
+                self.taken_out(v, loc)
+
+        for k in 0..<x.nregions
+            for b in self.f.region_at(x.region(k)).blocks
+                for j in self.f.block_at(b).insts
+                    self.bound(j, loc)
+
+    private taken_out(*self, v: ValueId, loc: LocId)
+        if v.ix() < self.w.cover.len() && self.w.cover[v.ix()] != NONE && self.is_ours(v) && self.vecs[usize(self.w.cover[v.ix()])] != NONE then self.scalar(v, loc)
+
+    // Whether the block being written gives `v`. What a block in a region gives is a lane of that block's nodes, whose
+    // numbers are not this one's, and a value of another block is bound there.
+    private is_ours(self, v: ValueId) -> bool = self.f.value_at(v).def match
+        DResult(i, _) -> self.f.inst_at(i).block == self.w.block
+        _ -> false
+
+    // The vector of the lanes of `x`, one at a time.
+    private built(*self, x: &SlpNode, t: TypeId, loc: LocId) -> ValueId
+        var ls: Buf[ConstId] = buf()
+        var consts = false
+
+        for v in x.lanes
+            self.f.value_at(v).def match
+                DConst(_) ->
+                    self.g.value_at(self.in_lane(v, x, loc)).def match
+                        DConst(c) -> ls.push(c)
+                        _ -> panic("a constant lane is no constant")
+
+                    consts = true
+                _ -> ls.push(self.m.poison(x.e))
+
+        if consts && x.kind == SkConst then return self.g.constant(self.m.vector(t, ls), t)
+
+        val first = x.lanes[0]
+        var out = if consts then self.g.constant(self.m.vector(t, ls), t) else self.put(OpVecSplat(t), [self.in_lane(first, x, loc)], t, loc)
+
+        for j in 0..<x.lanes.len()
+            val v = x.lanes[j]
+
+            if !(self.f.value_at(v).def is DConst(_)) && (consts || v != first) then out = self.put(OpVecInsert, [out, self.in_lane(v, x, loc), self.lane(j)], t, loc)
+
+        out
+    end built
+
+    private node(*self, n: u32)
+        val x = self.w.nodes[usize(n)]
+        val t = self.m.ty(TVec(u32(x.lanes.len()), x.e))
+        val ls: Buf[LocId] = buf()
+        val args: Buf[ValueId] = buf()
+
+        for i in x.from
+            ls.push(self.f.inst_at(i).loc)
+
+        if ls.is_empty()
+            for v in x.lanes
+                self.f.value_at(v).def match
+                    DResult(i, _) -> ls.push(self.f.inst_at(i).loc)
+                    _ -> ()
+
+        val loc = self.g.fuse_all(ls.view())
+
+        for a in x.args
+            args.push(ValueId(self.vecs[usize(a)]))
+
+        x.kind match
+            SkLoad -> self.vecs[usize(n)] = u32(self.put(x.op, [self.scalar(self.f.arg(x.members[0], 0), loc)], t, loc))
+            SkStore ->
+                self.g.inst(self.p.at, x.op, [args[0], self.scalar(self.f.arg(x.members[0], 1), loc)], [], [], 0, "", loc)
+                ()
+            SkOp ->
+                // A cut done in the narrower lanes from the start is those lanes.
+                self.vecs[usize(n)] = u32(if x.op is OpTrunc(_, _) && self.g.type_of(args[0]) == t then args[0]
+                    else self.put(x.op, args.view(), t, loc))
+            SkMinMax ->
+                val k = x.op match
+                    OpMinMax(k) -> k
+                    _ -> panic("a minimum or maximum is some other operation")
+                val c = self.put(OpCmp(min_max_cc(k)), args.view(), self.m.ty(TVec(u32(x.lanes.len()), self.m.int(1))), loc)
+
+                self.vecs[usize(n)] = u32(self.put(OpSelect, [c, args[0], args[1]], t, loc))
+            SkSplat | SkConst | SkBuild -> self.vecs[usize(n)] = u32(self.built(x, t, loc))
+    end node
+
+    write(*self)
+        val insts = self.f.block_at(self.w.block).insts
+        val n = u32(insts.len())
+        val written: Buf[bool] = buf_filled(insts.len(), false)
+
+        for u in self.w.order
+            if u >= n
+                self.node(u - n)
+                continue
+
+            val i = insts[usize(u)]
+            val loc = self.f.inst_at(i).loc
+
+            if u == n - 1
+                for v in self.w.outside
+                    self.taken_out(v, loc)
+
+            self.bound(i, loc)
+            self.p.inst(i)
+            written[usize(u)] = true
+
+        // What no lane stands for and nothing reads is gone; a place a node was fused from is held there.
+        for u in 0..<insts.len()
+            if !written[u] then self.g.drop_loc(self.f.inst_at(insts[u]).loc)
+    end write
+end PackWriter
+
+// Writes the block of `w` through `p`, whose block being written is the one it becomes.
+write_packed(p: *Folder, w: &Packing)
+    var x = PackWriter(p, w, p.m, p.f, p.g, buf_filled(w.nodes.len(), NONE))
+
+    x.write()
+
+// Whether some block of `f` has two stores of one type a lane may have, neither volatile.
+may_pack(m: &Module, f: &Function) -> bool
+    for b in f.blocks
+        val seen: Buf[TypeId] = buf()
+
+        for i in b.insts
+            f.inst_at(i).op match
+                OpStore(_, false) ->
+                    val t = f.type_of(f.arg(i, 0))
+
+                    if wide_lane(m, t) != 0
+                        if seen.contains(t) then return true
+
+                        seen.push(t)
+                _ -> ()
+
+    false
+
+// Function `f` of `m` with the groups of its blocks that are worth it done as vectors, for a target of `costs`, and how many
+// blocks have one, or `None` where none does. `globals` is which globals escape. No group is begun once
+// `most_looks` operations have been looked at; those made by then stay.
+slp_func(m: &Module, f: &Function, costs: Costs, globals: Buf[bool], most_looks: u64 = MOST_LOOKS) -> Option[(&Function, u32)]
+    val vec = costs.vector match
+        Some(c) -> c
+        None -> return None
+
+    if !may_pack(m, f) then return None
+
+    val nv = f.values.len()
+    val ni = f.insts.len()
+    val uses: Buf[u32] = buf_filled(nv, 0)
+    val addressed: Buf[u32] = buf_filled(nv, 0)
+    val reader: Buf[u32] = buf_filled(nv, NONE)
+
+    for b in f.blocks
+        for i in b.insts
+            for v in f.args(i)
+                uses[v.ix()] += 1
+                reader[v.ix()] = u32(i)
+
+            for k in 0..<f.inst_at(i).succ_len
+                for v in f.succ_args(f.succ(i, k))
+                    uses[v.ix()] += 1
+
+            f.inst_at(i).op match
+                OpLoad(_, _, _, _) -> addressed[f.arg(i, 0).ix()] += 1
+                OpStore(_, _) -> addressed[f.arg(i, 1).ix()] += 1
+                _ -> ()
+
+    val forms = vec.forms match
+        Some(make) -> Some(make())
+        None -> None
+    var p = Packer(m, f, costs, vec, escaped_allocations(m, f, globals), origins_of(m, f), forms, uses, addressed, reader, buf_filled(nv, NONE), buf_filled(ni, NONE),
+        buf_filled(ni, NONE), buf_filled(ni, NONE), buf_filled(ni, 0), buf_filled(ni, 0))
+    val packs: Buf[&Packing] = buf()
+
+    p.most_looks = most_looks
+
+    for b in 0..<f.blocks.len()
+        if !f.blocks[b].insts.is_empty() && p.looks < most_looks
+            p.pack(BlockId(u32(b))) match
+                Some(w) -> packs.push(w)
+                None -> ()
+
+    if packs.is_empty() then None else Some((packed_copy(m, f, packs), u32(packs.len())))
+end slp_func
+
+// Every function of `m` with its groups done as vectors for a target of `costs`, in place, each rewrite validated (D1380);
+// a refusal is a bug in EMIT and stops the program with its message.
+slp(m: &Module, costs: Costs)
+    val pm = manager(m)
+
+    pm.costs = costs
+    pm.validation = validation_on()
+
+    val e = run_pass(pm, "slp")
+
+    if e != "" then panic(e)

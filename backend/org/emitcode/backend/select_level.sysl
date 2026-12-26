@@ -1,0 +1,218 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{OpDesc, RkNone, Checker, Level, InstId, BlockId, Module, Func, Sym, SymGlobal, SymFunc, count_of, Effects, EFF_READS,
+    EFF_WRITES, EFF_ALL, EFF_CONTROL}
+
+// A described target's level read from its description (`docs/backends.md § The description-driven
+// selector`, D1513): what the skeleton's verifier asks of an operation (its effects, whether it ends a
+// block, how many blocks it names and values it reads) and what the level checks beyond (each value's class
+// against its operand's, each immediate against its range, each physical register against its class, a
+// pseudo form's lists against its values, an argument at the top of the entry), so a target that describes
+// itself writes no verifier of its own.
+
+// -- classes ------------------------------------------------------------------------------------------------
+
+// The class a value of `bits` bits is typed by in selected MIR (D1514): of the classes at least that wide,
+// the narrowest, and of those the one with the most registers, the first of a tie. `None` where no class is
+// that wide.
+value_class[F, C: Eq](t: TargetDesc[F, C], bits: u32) -> Option[C]
+    var best: Option[ClassDesc[C]] = None
+
+    for c in t.classes
+        if c.bits < bits then continue
+
+        best = best match
+            Some(b) -> if c.bits < b.bits || (c.bits == b.bits && c.regs.len() > b.regs.len()) then Some(c) else Some(b)
+            None -> Some(c)
+
+    best match
+        Some(b) -> Some(b.class)
+        None -> None
+
+// Whether a value of class `v` may stand in an operand of class `o` (D1514): the same width and a register
+// in common. Which of them the value gets is allocation's choice, which the operand's class constrains.
+class_fits[F, C: Eq](t: TargetDesc[F, C], v: C, o: C) -> bool
+    if v == o then return true
+
+    val a = class_desc_of(t, v)
+    val b = class_desc_of(t, o)
+
+    if a.bits != b.bits then return false
+
+    for r in a.regs
+        if b.regs.contains(r) then return true
+
+    false
+
+// Whether a value of class `v` may live in register `r`.
+class_holds[F, C: Eq](t: TargetDesc[F, C], v: C, r: PReg) -> bool = class_desc_of(t, v).regs.contains(r)
+
+// -- what the skeleton asks --------------------------------------------------------------------------------
+
+// Whether `op`'s semantics has a step that `want` accepts.
+private sem_has[F, C](t: TargetDesc[F, C], op: F, want: &Fn(SemOp) -> bool) -> bool
+    desc_of(t, op).sem match
+        Some(s) ->
+            for st in s.steps
+                if want(st.op) then return true
+
+            false
+        None -> false
+
+// Whether `op` is one of the calls.
+private is_call_form[F, C](t: TargetDesc[F, C], op: F) -> bool
+    for c in t.roles.calls
+        if same_form(c.form, op) then return true
+
+    false
+
+// What `op` does beside its values: a call, or a form its semantics leaves to the model, everything; a load
+// reads memory, a store writes it, and a form ending a block moves control; anything else nothing the IR's
+// effects name (its flags are its state operands, which `stateFaults` follows).
+desc_effects[F, C](t: TargetDesc[F, C], op: F) -> Effects
+    if is_call_form(t, op) || sem_has(t, op, s -> s is SoModel(_)) then return EFF_ALL
+
+    var e: Effects = 0
+
+    if sem_has(t, op, s -> s is SoLoad(_, _)) then e = e | EFF_READS
+    if sem_has(t, op, s -> s is SoStore(_, _, _)) then e = e | EFF_WRITES
+    if desc_terminator(t, op) then e = e | EFF_CONTROL
+
+    e
+
+// How many blocks `op` names: each label, and the next block where its semantics branches on a condition.
+desc_targets[F, C](t: TargetDesc[F, C], op: F) -> u32
+    var n: u32 = 0
+
+    for o in desc_of(t, op).operands
+        if o.kind is OkLabel(_) then n += 1
+
+    if sem_has(t, op, s -> s is SoBranchIf(_, _)) then n += 1
+
+    n
+
+// Whether `op` ends a block: it branches, jumps or traps, and is no call, which comes back.
+desc_terminator[F, C](t: TargetDesc[F, C], op: F) -> bool
+    if is_call_form(t, op) then return false
+
+    form_among(t.roles.returns, op) || desc_targets(t, op) > 0 || sem_has(t, op, s -> s is SoJump(_) || s is SoTrap(_))
+
+// The skeleton's facts of `op`, with `rule` as its result rule.
+desc_op_desc[F, C, R](t: TargetDesc[F, C], op: F, rule: R) -> OpDesc[R]
+    val n = desc_targets(t, op)
+
+    OpDesc(desc_effects(t, op), false, desc_terminator(t, op), n > 0, RkNone, 0, 0, false, use_count(desc_of(t, op)), rule)
+
+// -- what the level checks ---------------------------------------------------------------------------------
+
+// What instance `i` names that `m` or its function lacks: a symbol or a frame object, or "".
+desc_refers[F, C, L: Level](t: TargetDesc[F, C], m: &Module, f: &Func[L], op: F) -> string
+    for o in desc_of(t, op).operands
+        o.kind match
+            OkSym -> operand_value(op, o.name) match
+                Some(OvId(of, n)) ->
+                    if of == "Global" && usize(n) >= m.globals.len() then return s"names global ${n}, which does not exist"
+                    if of == "Func" && usize(n) >= m.funcs.len() then return s"names function ${n}, which does not exist"
+                _ -> ()
+            OkSlot -> operand_value(op, o.name) match
+                Some(OvId(_, n)) -> if usize(n) >= f.slots.len() then return s"names slot ${n}, which does not exist"
+                _ -> ()
+            _ -> ()
+
+    ""
+
+// The values of classes `ts` against the registers `rs` they are placed in: as many, each of a class
+// holding its register. `noun` names one of them.
+private placed_errors[F, C: Eq, L: Level](t: TargetDesc[F, C], c: *Checker[L], i: InstId, ts: []const C, rs: Buf[PReg], what: string,
+        noun: string, show: &Fn(C) -> string)
+    if ts.len != rs.len() then return c.fail(i, s"${what} ${count_of(ts.len, noun)} in ${count_of(rs.len(), "register")}")
+
+    for k in 0..<ts.len
+        if !class_holds(t, ts[k], rs[k]) then c.fail(i, s"${noun} ${k} is ${show(ts[k])}, which register ${reg_name_of(t, ts[k], rs[k])} does not hold")
+
+// Every error of instance `i` (in block `b`) under the description, reported to `c`: its targets, each value
+// against its operand, each immediate and register against what its operand takes, and a pseudo form's
+// lists and place. `ts` and `rs` are its operands' and results' classes; `show` writes a class.
+desc_check[F, C: Eq, L: Level](t: TargetDesc[F, C], c: *Checker[L], b: BlockId, i: InstId, op: F, ts: Buf[C], rs: Buf[C], show: &Fn(C) -> string)
+    val d = desc_of(t, op)
+    val n = c.f.inst_at(i)
+    val w = op_word(d, op)
+    val want = desc_targets(t, op)
+
+    if n.succ_len != want then c.fail(i, s"has ${count_of(usize(n.succ_len), "target")} where `${w}` has ${want}")
+
+    var u: usize = 0
+    var r: usize = 0
+
+    for o in d.operands
+        o.kind match
+            OkReg(k) ->
+                if reads_value(o)
+                    if u < ts.len() && !class_fits(t, ts[u], k) then c.fail(i, s"operand ${u} is ${show(ts[u])} where `${w}` reads ${show(k)}")
+
+                    u += 1
+
+                if writes_value(o)
+                    if r < rs.len() && !class_fits(t, rs[r], k) then c.fail(i, s"result ${r} is ${show(rs[r])} where `${w}` writes ${show(k)}")
+
+                    r += 1
+            OkAnyReg ->
+                if reads_value(o) then u += 1
+                if writes_value(o) then r += 1
+            OkImm(range) ->
+                val e = range_error(range, i64(int_operand(op, o.name)))
+
+                if e != "" then c.fail(i, s"its operand '${o.name}' ${e}")
+            OkPReg(k) ->
+                val p = PReg.wrap(int_operand(op, o.name))
+
+                if !class_holds(t, k, p) then c.fail(i, s"names register ${p} in operand '${o.name}', which ${show(k)} does not hold")
+            _ -> ()
+
+    // A fixed count of results; a list's are its own.
+    var listed = false
+
+    for o in d.operands
+        if o.kind is OkRegs && o.dir == DDef then listed = true
+
+    if !listed && rs.len() != r then c.fail(i, s"gives ${count_of(rs.len(), "result")} where `${w}` gives ${r}")
+
+    // A value placed in a physical register, alone or as a list.
+    for k in d.constraints
+        k match
+            Placed(v, reg) ->
+                val vo = operand_named(d, v).unwrap()
+                val ro = operand_named(d, reg).unwrap()
+                val at = usize(value_index(d, v))
+
+                ro.kind match
+                    OkPRegs(_) ->
+                        val regs = regs_operand(op, reg)
+
+                        if vo.dir == DDef
+                            if at <= rs.len() then placed_errors(t, c, i, rs.view()[at..<rs.len()], regs, "places", "result", show)
+                        elif at <= ts.len()
+                            placed_errors(t, c, i, ts.view()[at..<ts.len()], regs, "places", "operand", show)
+                    OkPReg(_) ->
+                        val p = PReg.wrap(int_operand(op, reg))
+                        val cls = if vo.dir == DDef then (if at < rs.len() then Some(rs[at]) else None) else if at < ts.len() then Some(ts[at]) else None
+
+                        cls match
+                            Some(x) -> if !class_holds(t, x, p) then c.fail(i, s"is ${show(x)}, which register ${reg_name_of(t, x, p)} does not hold")
+                            None -> ()
+                    _ -> ()
+            _ -> ()
+
+    // An argument is where the function starts, before anything but arguments.
+    t.roles.arg match
+        Some(a) ->
+            if same_form(a, op)
+                if b != c.f.entry() then return c.fail(i, "is outside the entry block")
+
+                for j in c.f.block_at(b).insts
+                    if j == i then break
+
+                    if !same_form(a, c.f.inst_at(j).op) then return c.fail(i, "follows an operation that is not an argument")
+        None -> ()
+end desc_check

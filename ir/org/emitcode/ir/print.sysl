@@ -1,0 +1,898 @@
+module org.emitcode.ir
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fmt.{RealDigits, hex, real_digits}
+import sysl.text.{StrBuilder, repeat, str_builder}
+
+// A module written as text (`docs/ir.md § Text form`).
+//
+// Names are for people. A value, block, slot or label keeps the front end's name where it has one,
+// with `.1`, `.2` … added when two would print alike, and the rest are numbered in the order they are
+// printed (`%0`, `^1`), so the text names every entity once and reading it back gives the same IR.
+// A `break` or `continue` names its region's label whenever the region has one; an unnamed region
+// gets a numbered label only when a jump that is not to its innermost enclosing region reaches it.
+// Result types are written only where operands do not decide them. Locations follow their operation
+// (`#12:7`, or `#"other.h":3:1` for a file other than the function's); code with no location has no
+// `#`; a fused location is `#{12:7, 14:3}` (D22, D1472).
+
+// `  #…`, the location `l` of `f` as the text writes it after an operation, or "" for `NOWHERE`. A
+// fused one lists its members inside braces, sorted by the file's name, line, column and scope, so the
+// text does not depend on the order the module's files were met in (D1472).
+loc_text[L: Level](m: &Module, f: &Func[L], l: LocId) -> string
+    if l == NOWHERE || l.ix() >= f.locs.len() then return ""
+
+    val at = f.loc_at(l)
+
+    if !at.is_fused() then return "  #" + place_text(m, f, at)
+
+    var ps = f.places(l)
+
+    ps.sort_stable_by((a, b) -> place_text_before(m, f.loc_at(a), f.loc_at(b)))
+
+    var s = str_builder()
+
+    s.push("  #{")
+
+    for k in 0..<ps.len()
+        if k > 0 then s.push(", ")
+
+        s.push(place_text(m, f, f.loc_at(ps[k])))
+
+    s.push("}")
+    s.finish()
+end loc_text
+
+// One place as the text writes it: `12:7`, `"other.h":3:1`, then ` in 2` when it was inlined.
+place_text[L: Level](m: &Module, f: &Func[L], at: Loc) -> string
+    val scope = if at.scope == 0 then "" else s" in ${at.scope}"
+
+    if at.file == f.file || usize(at.file) >= m.files.len() then return s"${at.line}:${at.col}${scope}"
+
+    s"\"${m.files[usize(at.file)]}\":${at.line}:${at.col}${scope}"
+
+// The name of the file place `at` is in, "" for one the module does not name.
+private file_name(m: &Module, at: Loc) -> string = if usize(at.file) < m.files.len() then m.files[usize(at.file)] else ""
+
+// Whether place `a` prints before place `b` in a fused location: by its file's name, line, column, then
+// scope.
+private place_text_before(m: &Module, a: Loc, b: Loc) -> bool
+    val fa = file_name(m, a)
+    val fb = file_name(m, b)
+
+    if fa != fb then return fa < fb
+
+    place_before(Loc(0, a.line, a.col, a.scope), Loc(0, b.line, b.col, b.scope))
+
+// The IR version the text declares.
+val IR_VERSION: u32 = 1
+
+// Hands out unique names in one namespace.
+private struct Namer
+    used: Map[string, bool]
+    next: u32
+
+    // `name`, or the next free number for "", made unique.
+    fresh(*self, name: string) -> string
+        var s = name
+
+        if name == ""
+            loop
+                s = s"${self.next}"
+                self.next += 1
+
+                if self.used.get(s) is None then break
+        else
+            var k = 1
+
+            while self.used.get(s) is Some(_)
+                s = s"${name}.${k}"
+                k += 1
+
+        self.used.put(s, true)
+        s
+    end fresh
+end Namer
+
+private namer() -> Namer = Namer(map(), 0)
+
+private indent(depth: u32) -> string = repeat("    ", usize(depth))
+
+// ` weights(2000, 1)` after an operation with weights `ws`, or "" for none.
+weights_text(ws: []const u32) -> string
+    if ws.len == 0 then return ""
+
+    var b = str_builder()
+
+    for k in 0..<ws.len
+        b.push(if k == 0 then s" weights(${ws[k]}" else s", ${ws[k]}")
+
+    b.push(")")
+    b.finish()
+
+// `ws` (least significant first) as hexadecimal: the fewest digits for `digits` 0, else exactly
+// `digits` of the lowest.
+private hex_text(ws: Buf[u64], digits: u32) -> string
+    var b = str_builder()
+    var i = ws.len()
+
+    while i > 0
+        i -= 1
+        b.push(hex(ws[i], 16))
+
+    val ds = b.finish()
+    var start: usize = 0
+
+    if digits == 0
+        while start + 1 < ds.len && ds.bytes[start] == u8('0')
+            start += 1
+    else
+        start = ds.len - usize(digits)
+
+    "0x" + ds[start..<ds.len]
+end hex_text
+
+// An integer constant's digits: decimal, negative when its top bit is set (`i8 -1`), up to 64 bits;
+// `i1` as 0 or 1; hexadecimal beyond 64 bits.
+int_text(bits: u32, ws: Buf[u64]) -> string
+    val w = ws[0]
+
+    if bits > 64 then return hex_text(ws, 0)
+
+    if bits == 1 then return s"${w}"
+
+    if bits == 64 then return s"${i64.wrap(w)}"
+
+    if (w >> u64(bits - 1)) & 1 == 1 then s"-${(u64(1) << u64(bits)) - w}" else s"${w}"
+end int_text
+
+// A float constant: the shortest decimal that reads back to it for a finite `f32` or `f64`, else its
+// bit pattern in hexadecimal, every digit written.
+float_text(format: FloatFormat, ws: Buf[u64]) -> string
+    format match
+        F64 ->
+            val b = ws[0]
+
+            if (b >> 52) & 0x7ff != 0x7ff then return decimal_text(real_digits(f64.from_bits(b)))
+        F32 ->
+            val b = u32(ws[0])
+
+            if (b >> 23) & 0xff != 0xff then return decimal_text(real_digits(f32.from_bits(b)))
+        _ -> ()
+
+    hex_text(ws, float_bits(format) / 4)
+end float_text
+
+// A finite float from its shortest digits: plain decimal (`0.5`, `1000`), or `d.ddde<N>` — one digit
+// before the point, none after it when there is one digit, a lowercase `e`, a `-` only for a negative
+// exponent and no leading zero — when that is strictly shorter (`1e23`, `5e-324`, `1.5e-7`).
+decimal_text(d: RealDigits) -> string
+    val ds = d.digits
+    val n = int(ds.len)
+    val e = d.exponent
+    val plain = if e >= n - 1 then ds + zeros(e - n + 1)
+        elif e >= 0 then ds[0..<usize(e + 1)] + "." + ds[usize(e + 1)..<ds.len]
+        else "0." + zeros(-e - 1) + ds
+    val sci = (if n > 1 then ds[0..<1] + "." + ds[1..<ds.len] else ds) + s"e${e}"
+
+    (if d.negative then "-" else "") + (if sci.len < plain.len then sci else plain)
+
+private zeros(k: int) -> string = repeat("0", usize(k))
+
+type_text(m: &Module, t: TypeId) -> string = m.type_at(t) match
+    TInt(n) -> s"i${n}"
+    TFloat(f) -> float_name(f)
+    TPtr(a) -> if a == 0 then "ptr" else s"ptr(${a})"
+    TVec(n, e) -> s"<${n} x ${type_text(m, e)}>"
+
+const_text(m: &Module, c: ConstId) -> string = m.const_at(c) match
+    CInt(t, ws) -> s"${type_text(m, t)} ${int_text(m.int_bits(t), ws)}"
+    CFloat(t, ws) -> m.type_at(t) match
+        TFloat(f) -> s"${type_text(m, t)} ${float_text(f, ws)}"
+        _ -> s"${type_text(m, t)} ${hex_text(ws, 0)}"
+    CNull(t) -> s"${type_text(m, t)} null"
+    CPoison(t) -> s"poison ${type_text(m, t)}"
+    CAddr(_, sym, off) -> if off == 0 then sym_text(m, sym) else s"ptr.add(${sym_text(m, sym)}, i64 ${off})"
+    CLabelDiff(t, f, to, from) -> s"${type_text(m, t)} label.diff(@${m.func_at(f).name}, ${to}, ${from})"
+    CVec(t, _) -> s"${type_text(m, t)} ${lanes_text(m, c)}"
+
+// The lanes of the constant vector `c`: `[1, 2, _, 4]`, each value as it is written after its type, `_`
+// for poison.
+lanes_text(m: &Module, c: ConstId) -> string
+    var out: Buf[string] = buf()
+
+    m.const_at(c) match
+        CVec(t, lanes) ->
+            val before = type_text(m, m.lanes(t).1).len + 1
+
+            for x in lanes
+                val text = const_text(m, x)
+
+                out.push(if m.const_at(x) is CPoison(_) then "_" else text[before..<text.len])
+        c ->
+            for _ in 0..<m.lanes(const_type(c)).0
+                out.push("_")
+
+    s"[${out.join(", ")}]"
+end lanes_text
+
+// The address `s` names: `@name` of a global or a function, `label(@f, k)` of a label.
+sym_text(m: &Module, s: Sym) -> string = s match
+    SymGlobal(g) -> "@" + m.globals[g.ix()].name
+    SymFunc(f) -> "@" + m.func_at(f).name
+    SymLabel(f, k) -> s"label(@${m.func_at(f).name}, ${k})"
+
+// ` -> T`, ` -> (T, U)`, or nothing.
+private results_text(m: &Module, ts: []const TypeId) -> string
+    if ts.len == 0 then return ""
+
+    if ts.len == 1 then return s" -> ${type_text(m, ts[0])}"
+
+    var b = str_builder()
+
+    b.push(" -> (")
+
+    for i in 0..<ts.len
+        if i > 0 then b.push(", ")
+
+        b.push(type_text(m, ts[i]))
+
+    b.push(")")
+    b.finish()
+end results_text
+
+sig_text(m: &Module, id: SigId) -> string
+    val s = m.sig_at(id)
+    val first = sig_first(s)
+    var b = str_builder()
+
+    b.push("(")
+
+    for i in first..<s.named()
+        if i > first then b.push(", ")
+
+        b.push(param_text(m, s.params[i], s.attr(i)))
+
+    if s.variadic then b.push(if s.named() == first then "..." else ", ...")
+
+    // The arguments a call's signature lists after its `...`.
+    for i in s.named()..<s.params.len()
+        b.push(", ")
+        b.push(param_text(m, s.params[i], s.attr(i)))
+
+    b.push(")")
+    b.push(sig_results_text(m, s))
+
+    if s.cc != CvC then b.push(s" cc ${conv_name(s.cc)}")
+
+    b.finish()
+end sig_text
+
+// The first parameter the text lists: 1 past an `sret` destination, which it writes as a result.
+sig_first(s: Sig) -> usize = if s.sret().is_some() then 1 else 0
+
+// A layout's or a type's name as a field, an element or a global's type writes it.
+elem_text(m: &Module, e: LElem) -> string = e match
+    LeType(t) -> type_text(m, t)
+    LeLayout(l) -> if l.ix() < m.layouts.len() then "%" + m.layouts[l.ix()].name else s"%?${u32(l)}"
+
+// A parameter or result of type `t` with attribute `a`: `i8 sext`, `byval %pair`.
+param_text(m: &Module, t: TypeId, a: PAttr) -> string = a match
+    PaNone -> type_text(m, t)
+    PaSext -> type_text(m, t) + " sext"
+    PaZext -> type_text(m, t) + " zext"
+    PaSextFrom(n) -> type_text(m, t) + s" sext from i${n}"
+    PaZextFrom(n) -> type_text(m, t) + s" zext from i${n}"
+    PaLimb(k, n) -> type_text(m, t) + s" limb ${k} of i${n}"
+    PaByval(l) -> "byval " + elem_text(m, LeLayout(l))
+    PaSret(l) -> "sret " + elem_text(m, LeLayout(l))
+
+// ` -> sret %L`, ` -> i8 zext`, ` -> (T, U)`, or nothing.
+sig_results_text(m: &Module, s: Sig) -> string
+    s.sret() match
+        Some(l) -> return " -> " + param_text(m, s.params[0], PaSret(l))
+        None -> ()
+
+    val n = s.results.len()
+
+    if n == 0 then return ""
+
+    if n == 1 then return " -> " + param_text(m, s.results[0], s.rattr(0))
+
+    var b = str_builder()
+
+    b.push(" -> (")
+
+    for i in 0..<n
+        if i > 0 then b.push(", ")
+
+        b.push(param_text(m, s.results[i], s.rattr(i)))
+
+    b.push(")")
+    b.finish()
+end sig_results_text
+
+// `layout %name = struct { T @0, … } size S align A`, or `= array N x E size S align A`.
+layout_text(m: &Module, l: Layout) -> string
+    var b = str_builder()
+
+    b.push(s"layout %${l.name} = ")
+
+    l.shape match
+        ShStruct(fs) ->
+            if fs.is_empty()
+                b.push("struct {}")
+            else
+                b.push("struct { ")
+
+                for k in 0..<fs.len()
+                    if k > 0 then b.push(", ")
+
+                    b.push(s"${elem_text(m, fs[k].elem)} @${fs[k].offset}")
+
+                b.push(" }")
+        ShArray(n, e) -> b.push(s"array ${n} x ${elem_text(m, e)}")
+
+    b.push(s" size ${l.size} align ${l.align}")
+    b.finish()
+end layout_text
+
+// `bytes` as a quoted string: printable ASCII as itself, every other byte, `"` and `\` as `\HH`.
+bytes_text(bytes: Buf[u8]) -> string
+    var b = str_builder()
+
+    b.push("\"")
+
+    for c in bytes
+        if c >= 0x20 && c < 0x7f && c != u8('"') && c != u8('\\')
+            b.push_char(char(c))
+        else
+            b.push("\\" + hex(c, 2))
+
+    b.push("\"")
+    b.finish()
+end bytes_text
+
+effects_text(e: Effects) -> string
+    var b = str_builder()
+
+    b.push("effects(")
+
+    var first = true
+
+    for k in 0..<7
+        if (e >> u8(k)) & 1 != 0
+            if !first then b.push(", ")
+
+            b.push(EFFECT_NAMES[k])
+            first = false
+
+    b.push(")")
+    b.finish()
+end effects_text
+
+// A float operation's environment as a suffix: nothing for `rne ignore` with no assumptions.
+private env_text(e: FpEnv) -> string
+    var b = str_builder()
+
+    if e.round != RnNearestEven || e.observe
+        b.push(s".${round_name(e.round)}")
+        b.push(if e.observe then ".observe" else ".ignore")
+
+    for k in 0..<7
+        if (e.flags >> u8(k)) & 1 != 0 then b.push(s".${FP_FLAG_NAMES[k]}")
+
+    b.finish()
+end env_text
+
+// An atomic access's `.volatile` suffix, and a `cmpxchg`'s `.weak`.
+private volatile_text(v: bool) -> string = if v then ".volatile" else ""
+
+private weak_text(w: bool) -> string = if w then ".weak" else ""
+
+private is_target(o: Option[RegionId], r: RegionId) -> bool = o match
+    Some(x) -> x == r
+    None -> false
+
+// Prints one function.
+private struct Printer
+    m: &Module
+    f: &Function
+    out: StrBuilder
+    // The printed name of each value, block, region label and slot, by index; "" for a constant's
+    // value, an entry block, and a region with no label.
+    values: Buf[string]
+    blocks: Buf[string]
+    labels: Buf[string]
+    slots: Buf[string]
+
+    // -- naming ----------------------------------------------------------------------------------
+
+    // Names everything in `r` in printing order. `brk` is the innermost enclosing `loop` or `block`
+    // and `lp` the innermost `loop`: the regions an unlabelled `break` and `continue` would reach.
+    private name_region(*self, r: RegionId, brk: Option[RegionId], lp: Option[RegionId], vn: *Namer, bn: *Namer, needs: *Buf[bool])
+        val reg = self.f.region_at(r)
+
+        for bi in 0..<reg.blocks.len()
+            val b = reg.blocks[bi]
+            val blk = self.f.block_at(b)
+
+            if bi > 0 then self.blocks[b.ix()] = bn.fresh(blk.name)
+
+            for k in 0..<blk.nparams
+                val v = blk.param(k)
+
+                self.values[v.ix()] = vn.fresh(self.f.value_at(v).name)
+
+            for i in blk.insts
+                val n = self.f.inst_at(i)
+
+                for k in 0..<n.nresults
+                    val v = n.result(k)
+
+                    self.values[v.ix()] = vn.fresh(self.f.value_at(v).name)
+
+                n.op match
+                    OpBreak(t) -> if !is_target(brk, t) then needs[t.ix()] = true
+                    OpContinue(t) -> if !is_target(lp, t) then needs[t.ix()] = true
+                    _ -> ()
+
+                for k in 0..<n.nregions
+                    val c = n.region(k)
+
+                    n.op match
+                        OpLoop -> self.name_region(c, Some(c), Some(c), vn, bn, needs)
+                        OpBlock -> self.name_region(c, Some(c), lp, vn, bn, needs)
+                        _ -> self.name_region(c, brk, lp, vn, bn, needs)
+    end name_region
+
+    private name_all(*self)
+        var vn = namer()
+        var bn = namer()
+        var ln = namer()
+        var sn = namer()
+        var needs: Buf[bool] = buf()
+
+        for _ in 0..<self.f.values.len()
+            self.values.push("")
+
+        for _ in 0..<self.f.blocks.len()
+            self.blocks.push("")
+
+        for _ in 0..<self.f.regions.len()
+            self.labels.push("")
+            needs.push(false)
+
+        self.name_region(self.f.body(), None, None, &vn, &bn, &needs)
+
+        for r in 0..<self.f.regions.len()
+            val label = self.f.regions[r].label
+
+            if label != "" || needs[r] then self.labels[r] = ln.fresh(label)
+
+        for s in 0..<self.f.slots.len()
+            self.slots.push(sn.fresh(self.f.slots[s].name))
+    end name_all
+
+    // -- pieces ----------------------------------------------------------------------------------
+
+    private value(self, v: ValueId) -> string
+        val name = self.values[v.ix()]
+
+        if name != "" then return s"%${name}"
+
+        self.f.value_at(v).def match
+            DConst(c) -> const_text(self.m, c)
+            _ -> "%?"
+
+    private list(self, vs: []const ValueId) -> string
+        var b = str_builder()
+
+        for i in 0..<vs.len
+            if i > 0 then b.push(", ")
+
+            b.push(self.value(vs[i]))
+
+        b.finish()
+
+    // ` 'label`, or nothing.
+    private label(self, r: RegionId) -> string
+        val l = self.labels[r.ix()]
+
+        if l == "" then "" else s" '${l}"
+
+    private succ(self, s: Succ) -> string
+        val args = self.f.succ_args(s)
+        val name = s"^${self.blocks[s.block.ix()]}"
+
+        if args.len == 0 then name else s"${name}(${self.list(args)})"
+
+    private loc(self, l: LocId) -> string = loc_text(self.m, self.f, l)
+
+    private typed_params(self, b: BlockId) -> string
+        val blk = self.f.block_at(b)
+        var s = str_builder()
+
+        for k in 0..<blk.nparams
+            if k > 0 then s.push(", ")
+
+            val v = blk.param(k)
+
+            s.push(s"%${self.values[v.ix()]}: ${type_text(self.m, self.f.type_of(v))}")
+
+        s.finish()
+
+    // A call's `(args)`, and ` into %dst` when signature `s` returns a struct through `a[0]`.
+    private call_args(self, s: SigId, a: []const ValueId) -> string
+        if self.m.sig_at(s).sret().is_none() || a.len == 0 then return s"(${self.list(a)})"
+
+        s"(${self.list(a[1..<a.len])}) into ${self.value(a[0])}"
+
+    // The digits of switch case `v`, a constant.
+    private case_value(self, v: ValueId) -> string = self.f.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(t, ws) -> int_text(self.m.int_bits(t), ws)
+            _ -> self.value(v)
+        _ -> self.value(v)
+
+    // -- operations ------------------------------------------------------------------------------
+
+    // The text of a non-structured operation after its results.
+    private op_text(self, i: InstId) -> string
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+        val ty = (t: TypeId) -> type_text(self.m, t)
+
+        n.op match
+            OpArith(k, mode) -> s"${arith_name(k)}.${ovf_name(mode)} ${self.list(a)}"
+            OpCarry(k, mode) -> s"${carry_name(k)}.${ovf_name(mode)} ${self.list(a)}"
+            OpCmpBorrow(cc) -> s"cmp.borrow.${cc_name(cc)} ${self.list(a)}"
+            OpNeg(mode) -> s"neg.${ovf_name(mode)} ${self.list(a)}"
+            OpAbs(mode) -> s"abs.${ovf_name(mode)} ${self.list(a)}"
+            OpDiv(k, mode) -> s"${div_name(k)}.${if mode == DmTrap then "trap" else "poison"} ${self.list(a)}"
+            OpBit(k) -> s"${bitwise_name(k)} ${self.list(a)}"
+            OpNot -> s"not ${self.list(a)}"
+            OpShift(k, mode) -> s"${shift_name(k)}.${if mode == AmMod then "mod" else "poison"} ${self.list(a)}"
+            OpCount(k) -> s"${count_name(k)} ${self.list(a)}"
+            OpMinMax(k) -> s"${min_max_name(k)} ${self.list(a)}"
+            OpMulHigh(signed) -> s"${mul_high_name(signed)} ${self.list(a)}"
+            OpCmp(cc) -> s"cmp.${cc_name(cc)} ${self.list(a)}"
+            OpSelect -> s"select ${self.list(a)}"
+            OpExt(signed, to) -> s"ext.${if signed then "s" else "u"} ${ty(to)}, ${self.list(a)}"
+            OpTrunc(mode, to) -> s"trunc.${trunc_name(mode)} ${ty(to)}, ${self.list(a)}"
+            OpFreeze -> s"freeze ${self.list(a)}"
+            OpAssume -> s"assume ${self.list(a)}"
+            OpFBin(k, env) -> s"${fbin_name(k)}${env_text(env)} ${self.list(a)}"
+            OpFUn(k, env) -> s"${fun_name(k)}${env_text(env)} ${self.list(a)}"
+            OpFma(env) -> s"fma${env_text(env)} ${self.list(a)}"
+            OpFCmp(p, signal, env) -> s"fcmp.${fpred_name(p)}${if signal then ".signal" else ""}${env_text(env)} ${self.list(a)}"
+            OpFExt(to, env) -> s"fext${env_text(env)} ${ty(to)}, ${self.list(a)}"
+            OpFTrunc(to, env) -> s"ftrunc${env_text(env)} ${ty(to)}, ${self.list(a)}"
+            OpFToI(signed, mode, to, env) ->
+                s"ftoi.${if signed then "s" else "u"}.${ftoi_mode_name(mode)}${env_text(env)} ${ty(to)}, ${self.list(a)}"
+            OpIToF(signed, to, env) -> s"itof.${if signed then "s" else "u"}${env_text(env)} ${ty(to)}, ${self.list(a)}"
+            OpBitcast(to) -> s"bitcast ${ty(to)}, ${self.list(a)}"
+            OpVecSplat(to) -> s"vec.splat ${ty(to)}, ${self.list(a)}"
+            OpVecExtract -> s"vec.extract ${self.list(a)}"
+            OpVecInsert -> s"vec.insert ${self.list(a)}"
+            OpVecShuffle(mask) -> s"vec.shuffle ${self.list(a)}, ${lanes_text(self.m, mask)}"
+            OpFenvRound -> "fenv.round"
+            OpFenvSetRound -> s"fenv.set.round ${self.list(a)}"
+            OpFenvFlags -> "fenv.flags"
+            OpFenvSetFlags -> s"fenv.set.flags ${self.list(a)}"
+            OpPtrAdd(inbounds) -> s"ptr.add${if inbounds then ".inbounds" else ""} ${self.list(a)}"
+            OpPtrAddr -> s"ptr.addr ${self.list(a)}"
+            OpPtrExpose -> s"ptr.expose ${self.list(a)}"
+            OpPtrFromExposed(to) -> s"ptr.from_exposed ${ty(to)}, ${self.list(a)}"
+            OpPtrWithAddr -> s"ptr.with_addr ${self.list(a)}"
+            OpLoad(t, align, volatile, indet) -> s"load${if volatile then ".volatile" else ""}${if indet then ".indet" else ""} ${ty(t)}, ${self.list(a)}, align ${align}"
+            OpStore(align, volatile) -> s"store${if volatile then ".volatile" else ""} ${self.list(a)}, align ${align}"
+            OpAddr(slot) -> "addr $" + self.slots[slot.ix()]
+            OpAlloca(align) -> s"alloca ${self.list(a)}, align ${align}"
+            OpCopy(align, overlap) -> s"copy${if overlap then ".overlap" else ""} ${self.list(a)}, align ${align}"
+            OpFill(align) -> s"fill ${self.list(a)}, align ${align}"
+            OpLoadAtomic(t, o, align, vol) -> s"load.atomic${volatile_text(vol)} ${ordering_name(o)} ${ty(t)}, ${self.list(a)}, align ${align}"
+            OpStoreAtomic(o, align, vol) -> s"store.atomic${volatile_text(vol)} ${ordering_name(o)} ${self.list(a)}, align ${align}"
+            OpRmw(k, o, align, vol) -> s"rmw.${rmw_name(k)}${volatile_text(vol)} ${ordering_name(o)} ${self.list(a)}, align ${align}"
+            OpCmpxchg(ok, fail, spurious, align, vol) ->
+                s"cmpxchg${weak_text(spurious)}${volatile_text(vol)} ${ordering_name(ok)} ${ordering_name(fail)} ${self.list(a)}, align ${align}"
+            OpFence(o, signal) -> s"fence${if signal then ".signal" else ""} ${ordering_name(o)}"
+            OpLoadAtomicPair(t, o, align, vol) -> s"load.atomic.pair${volatile_text(vol)} ${ordering_name(o)} ${ty(t)}, ${self.list(a)}, align ${align}"
+            OpStoreAtomicPair(o, align, vol) -> s"store.atomic.pair${volatile_text(vol)} ${ordering_name(o)} ${self.list(a)}, align ${align}"
+            OpCmpxchgPair(ok, fail, spurious, align, vol) ->
+                s"cmpxchg.pair${weak_text(spurious)}${volatile_text(vol)} ${ordering_name(ok)} ${ordering_name(fail)} ${self.list(a)}, align ${align}"
+            OpStackSave -> "stack.save"
+            OpStackRestore -> s"stack.restore ${self.list(a)}"
+            OpSlotEnd(slot) -> "slot.end $" + self.slots[slot.ix()]
+            OpVaStart -> s"va.start ${self.list(a)}"
+            OpVaArg(t) -> s"va.arg ${ty(t)}, ${self.list(a)}"
+            OpVaArgInto(l) -> s"va.arg ${elem_text(self.m, LeLayout(l))}, ${self.value(a[0])} into ${self.value(a[1])}"
+            OpVaCopy -> s"va.copy ${self.list(a)}"
+            OpVaEnd -> s"va.end ${self.list(a)}"
+            OpCall(callee) -> s"call @${self.m.func_at(callee).name}${self.call_args(self.m.func_at(callee).sig, a)}"
+            OpCallIndirect(sg) -> s"call.indirect ${sig_text(self.m, sg)}, ${self.value(a[0])}${self.call_args(sg, a[1..<a.len])}"
+            OpBr -> s"br ${self.succ(self.f.succ(i, 0))}"
+            OpBrIf -> s"br.if ${self.value(a[0])}, ${self.succ(self.f.succ(i, 0))}, ${self.succ(self.f.succ(i, 1))}"
+            OpSwitch ->
+                var b = str_builder()
+
+                b.push(s"switch ${self.value(a[0])}, ${self.succ(self.f.succ(i, 0))} [")
+
+                for k in 1..<a.len
+                    if k > 1 then b.push(", ")
+
+                    b.push(s"${self.case_value(a[k])}: ${self.succ(self.f.succ(i, u32(k)))}")
+
+                b.push("]")
+                b.finish()
+            OpBrLabel ->
+                var b = str_builder()
+
+                b.push(s"br.label ${self.value(a[0])} [")
+
+                for k in 0..<self.f.inst_at(i).succ_len
+                    if k > 0 then b.push(", ")
+
+                    b.push(s"${k}: ${self.succ(self.f.succ(i, k))}")
+
+                b.push("]")
+                b.finish()
+            OpRet -> if a.len == 0 then "ret" else s"ret ${self.list(a)}"
+            OpTailCall(callee) -> s"tail call @${self.m.func_at(callee).name}${self.call_args(self.m.func_at(callee).sig, a)}"
+            OpTrap -> "trap"
+            OpUnreachable -> "unreachable"
+            OpYield -> if a.len == 0 then "yield" else s"yield ${self.list(a)}"
+            OpBreak(t) -> s"break${self.label(t)}${if a.len == 0 then "" else " "}${self.list(a)}"
+            OpContinue(t) -> s"continue${self.label(t)}${if a.len == 0 then "" else " "}${self.list(a)}"
+            _ -> "?"
+    end op_text
+
+    private inst(*self, i: InstId, depth: u32)
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+
+        self.out.push(indent(depth))
+
+        if n.nresults > 0
+            for k in 0..<n.nresults
+                if k > 0 then self.out.push(", ")
+
+                self.out.push(self.value(n.result(k)))
+
+            self.out.push(" = ")
+
+        var types: Buf[TypeId] = buf()
+
+        for k in 0..<n.nresults
+            types.push(self.f.type_of(n.result(k)))
+
+        val results = results_text(self.m, types.view())
+
+        n.op match
+            OpIf ->
+                self.out.push(s"if ${self.value(a[0])}${results}${weights_text(self.f.weights_of(i))} {\n")
+                self.region(n.region(0), depth + 1)
+                self.out.push(s"${indent(depth)}}")
+
+                if n.nregions == 2
+                    self.out.push(" else {\n")
+                    self.region(n.region(1), depth + 1)
+                    self.out.push(s"${indent(depth)}}")
+            OpLoop ->
+                val r = n.region(0)
+                val entry = self.f.region_at(r).entry()
+
+                self.out.push(s"loop${self.label(r)}")
+
+                if a.len > 0
+                    self.out.push(" (")
+
+                    for k in 0..<a.len
+                        if k > 0 then self.out.push(", ")
+
+                        val p = self.f.block_at(entry).param(u32(k))
+
+                        self.out.push(s"%${self.values[p.ix()]} = ${self.value(a[k])}")
+
+                    self.out.push(")")
+
+                self.out.push(s"${results} {\n")
+                self.region(r, depth + 1)
+                self.out.push(s"${indent(depth)}}")
+            OpBlock ->
+                val r = n.region(0)
+
+                self.out.push(s"block${self.label(r)}${results} {\n")
+                self.region(r, depth + 1)
+                self.out.push(s"${indent(depth)}}")
+            _ ->
+                self.out.push(self.op_text(i))
+                self.out.push(weights_text(self.f.weights_of(i)))
+
+        self.out.push(self.loc(n.loc))
+        self.out.push("\n")
+    end inst
+
+    // The blocks of `r`, their operations at `depth`; a block after the entry gets a label line one
+    // level out.
+    private region(*self, r: RegionId, depth: u32)
+        val reg = self.f.region_at(r)
+
+        for bi in 0..<reg.blocks.len()
+            val b = reg.blocks[bi]
+
+            if bi > 0
+                self.out.push(s"${indent(depth - 1)}^${self.blocks[b.ix()]}")
+
+                if self.f.block_at(b).nparams > 0 then self.out.push(s"(${self.typed_params(b)})")
+
+                self.out.push(":\n")
+
+            for i in self.f.block_at(b).insts
+                self.inst(i, depth)
+    end region
+
+    // The function: its header, slots and body, or a `decl` line.
+    function(*self)
+        val f = self.f
+        val s = self.m.sig_at(f.sig)
+
+        self.name_all()
+
+        if !f.is_defined()
+            self.out.push(s"decl @${f.name}${sig_text(self.m, f.sig)}")
+            self.attributes()
+            self.out.push("\n")
+            return
+
+        val first = sig_first(s)
+        val entry = self.f.block_at(f.entry())
+
+        self.out.push(s"func @${f.name}(")
+
+        for k in first..<usize(entry.nparams)
+            if k > first then self.out.push(", ")
+
+            val v = entry.param(u32(k))
+
+            self.out.push(s"%${self.values[v.ix()]}: ${param_text(self.m, self.f.type_of(v), s.attr(k))}${self.promise(u32(k))}")
+
+        if s.variadic then self.out.push(if usize(entry.nparams) == first then "..." else ", ...")
+
+        self.out.push(s")${sig_results_text(self.m, s)}")
+
+        if first == 1 then self.out.push(s" into %${self.values[entry.param(0).ix()]}${self.promise(0)}")
+
+        if s.cc != CvC then self.out.push(s" cc ${conv_name(s.cc)}")
+
+        self.attributes()
+        self.out.push(" {\n")
+
+        for k in 0..<f.slots.len()
+            val sl = f.slots[k]
+
+            self.out.push("    slot $" + self.slots[k] + s" : ${sl.size} align ${sl.align}\n")
+
+        if !f.slots.is_empty() then self.out.push("\n")
+
+        for k in 0..<f.scopes.len()
+            val sc = f.scopes[k]
+
+            self.out.push(s"    inlined ${k + 1} = @${sc.callee}${self.loc(sc.at)}\n")
+
+        if !f.scopes.is_empty() then self.out.push("\n")
+
+        self.region(f.body(), 1)
+        self.out.push("}\n")
+    end function
+
+    // What the function promises of parameter `k`, after its type.
+    private promise(self, k: u32) -> string = if self.f.is_noalias(k) then " noalias" else ""
+
+    // Linkage, what it is an alias of, `used`, effects and file, each only when it is not the default; a
+    // `decl` and a `func` alike.
+    private attributes(*self)
+        val f = self.f
+
+        if f.linkage != LkInternal then self.out.push(s" ${linkage_name(f.linkage)}")
+
+        f.alias match
+            Some(to) -> self.out.push(s" alias @${self.m.func_at(to).name}")
+            None -> ()
+
+        if f.used then self.out.push(" used")
+
+        if f.inline != InlDefault then self.out.push(s" ${inlining_name(f.inline)}")
+
+        if f.effects != EFF_ALL then self.out.push(s" ${effects_text(f.effects)}")
+
+        if usize(f.file) < self.m.files.len() then self.out.push(s" file \"${self.m.files[usize(f.file)]}\"")
+end Printer
+
+private global_text(m: &Module, g: Global) -> string
+    var b = str_builder()
+
+    b.push(s"global @${g.name} : ${elem_text(m, g.object())}")
+
+    g.init match
+        Some(c) -> b.push(s" = ${const_text(m, c)}")
+        None -> ()
+
+    g.pieces match
+        Some(ps) ->
+            b.push(" = {")
+
+            for k in 0..<ps.len()
+                b.push(if k > 0 then ", " else " ")
+                b.push(s"${ps[k].offset}: ")
+
+                ps[k].value match
+                    PvConst(c) -> b.push(const_text(m, c))
+                    PvBytes(bs) -> b.push(bytes_text(bs))
+
+            b.push(if ps.is_empty() then "}" else " }")
+        None -> ()
+
+    b.push(s", align ${g.align}")
+
+    if g.constant then b.push(", constant")
+
+    if g.thread_local then b.push(", thread_local")
+
+    if g.used then b.push(", used")
+
+    if g.section != "" then b.push(s", section \"${g.section}\"")
+
+    if g.linkage != LkInternal then b.push(s", ${linkage_name(g.linkage)}")
+
+    g.alias match
+        Some(to) -> b.push(s", alias @${m.globals[to.ix()].name}")
+        None -> if g.is_extern() then b.push(", extern")
+
+    b.finish()
+end global_text
+
+// A hook as text: `init @f`, or `fini @f, priority 101` where the priority is not the last.
+private hook_text(m: &Module, h: Hook) -> string =
+    s"${hook_name(h.time)} @${m.func_at(h.f).name}${if h.priority == HOOK_LAST then "" else s", priority ${h.priority}"}"
+
+// Function `id` of `m` as text.
+print_function(m: &Module, id: FuncId) -> string
+    var p = Printer(m, m.func_at(id), str_builder(), buf(), buf(), buf(), buf())
+
+    p.function()
+    p.out.finish()
+
+// `m` as text: the version line, the globals and the hooks, then each function, in the order of their ids.
+print_module(m: &Module) -> string
+    var b = str_builder()
+
+    b.push(s"emit ${IR_VERSION}\n")
+
+    if !m.layouts.is_empty()
+        b.push("\n")
+
+        for l in m.layouts
+            b.push(layout_text(m, l))
+            b.push("\n")
+
+    if !m.globals.is_empty()
+        b.push("\n")
+
+        for g in m.globals
+            b.push(global_text(m, g))
+            b.push("\n")
+
+    if !m.hooks.is_empty()
+        b.push("\n")
+
+        for h in m.hooks
+            b.push(hook_text(m, h))
+            b.push("\n")
+
+    for k in 0..<m.funcs.len()
+        b.push("\n")
+        b.push(print_function(m, FuncId(u32(k))))
+
+    b.finish()
+end print_module

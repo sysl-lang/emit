@@ -123,7 +123,7 @@ over N limbs) are named `__emitrt_…`.
 never traps; EMIT's own runtime library (`emitrt`, in sysl and assembly, shipped with EMIT) for the
 calls. **Decided (Claude, 2026-12-10, D27):** the established symbol names, as above.
 
-The pass is the member `legal/` (module `sh.sysl.emit.legal`). It covers integers, pointers and the
+The pass is the member `legal/` (module `org.emitcode.legal`). It covers integers, pointers and the
 float formats the table lists, and vectors of them; a float format the table does not list is refused by
 name (`the pass legalises integers, pointers, f32 and f64; f128 is outside it`) until its row of
 the table exists.
@@ -371,7 +371,7 @@ target whose divide traps (x86's `idiv`), the rule for `div.*.poison` must guard
 target's rule set is tested with a poison-mode divide by zero whose result is unused, and one whose
 result is frozen and printed.
 
-**As built (member `a64/`, module `sh.sysl.emit.a64`).** `flatten` (`legal/`) runs after
+**As built (member `a64/`, module `org.emitcode.a64`).** `flatten` (`legal/`) runs after
 legalisation, an IR pass the interpreter checks, so selection takes plain blocks and refuses an
 operation with regions. Selection gives each operation to the one rule its key names (family and
 class of the type it is judged by) on legalisation's engine. A pure operation used once in its own

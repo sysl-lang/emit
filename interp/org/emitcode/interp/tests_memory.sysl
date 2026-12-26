@@ -1,0 +1,870 @@
+module org.emitcode.interp
+@tests
+
+import sysl.buf.{buf}
+import org.emitcode.ir.{parse_module}
+
+// Memory (`docs/ir.md § Memory`, `§ Poison and freeze`; `docs/interpreter.md § Memory`): `load` and
+// `store` at every integer width and of pointers, little-endian in whole bytes; per-byte poison;
+// provenance fragments that let a pointer survive memory; the checks of items 1 and 2 at every
+// access; `copy`, `copy.overlap` and `fill`; globals and their initialisers.
+//
+// With only `@main` in the module, its address takes 0x10014, and its first slot follows: at 0x10024
+// with alignment 4, 0x10025 with 1, 0x10028 with 8 (`memory.sysl`, `Memory.alloc`).
+
+// `@main` with slot `$s` of `size` bytes at alignment `align`, then `body`, returning `results`.
+private with_slot(size: u32, align: u32, results: string, body: string) -> string =
+    run_main(results, s"    slot $$s : ${size} align ${align}\n    %s = addr $$s\n${body}")
+
+// `ty a` stored to a slot of its own size and loaded back as `back`.
+private round_trip(ty: string, a: string, back: string) -> string =
+    with_slot(16, 16, s" -> ${back}", s"    store ${ty} ${a}, %s, align 1\n    %x = load ${back}, %s, align 1\n    ret %x")
+
+// -- loads and stores at every width ---------------------------------------------------------------
+
+@test
+a_store_and_a_load_round_trip_every_width()
+    check_all([
+        ("i1 1", round_trip("i1", "1", "i1"), "ret i1 1"),
+        ("i1 0", round_trip("i1", "0", "i1"), "ret i1 0"),
+        ("i8", round_trip("i8", "-128", "i8"), "ret i8 -128"),
+        ("i13", round_trip("i13", "-1", "i13"), "ret i13 -1"),
+        ("i13 min", round_trip("i13", "-4096", "i13"), "ret i13 -4096"),
+        ("i16", round_trip("i16", "12345", "i16"), "ret i16 12345"),
+        ("i32", round_trip("i32", "-7", "i32"), "ret i32 -7"),
+        ("i64", round_trip("i64", "-9223372036854775808", "i64"), "ret i64 -9223372036854775808"),
+        ("i65", round_trip("i65", "-1", "i65"), "ret i65 0x1ffffffffffffffff"),
+        ("i100", round_trip("i100", "-2", "i100"), "ret i100 0xffffffffffffffffffffffffe"),
+        ("i128", round_trip("i128", "-1", "i128"), "ret i128 0xffffffffffffffffffffffffffffffff"),
+    ])
+
+// An `iN` takes ⌈N/8⌉ bytes; the bits above N in the last are written as zero.
+@test
+the_bits_above_a_width_are_stored_as_zero()
+    check_all([
+        ("i1 in i8", round_trip("i1", "1", "i8"), "ret i8 1"),
+        ("i13 in i16", round_trip("i13", "-1", "i16"), "ret i16 8191"),
+        ("i65 in i72", round_trip("i65", "-1", "i72"), "ret i72 0x1ffffffffffffffff"),
+        ("i100 in i104", round_trip("i100", "-1", "i104"), "ret i104 0xfffffffffffffffffffffffff"),
+    ])
+
+// A load of `iN` ignores the bits above N in its last byte.
+@test
+a_load_ignores_the_bits_above_its_width()
+    check_all([
+        ("i8 255 as i1", round_trip("i8", "255", "i1"), "ret i1 1"),
+        ("i8 254 as i1", round_trip("i8", "254", "i1"), "ret i1 0"),
+        ("i16 -1 as i13", round_trip("i16", "-1", "i13"), "ret i13 -1"),
+        ("i16 0xe000 as i13", round_trip("i16", "-8192", "i13"), "ret i13 0"),
+        ("i72 -1 as i65", round_trip("i72", "-1", "i65"), "ret i65 0x1ffffffffffffffff"),
+    ])
+
+// Memory is little-endian: the least significant byte first.
+@test
+memory_is_little_endian()
+    val body = (off: string) -> s"    store i32 16909060, %s, align 4\n    %p = ptr.add %s, i64 ${off}\n    %x = load i8, %p, align 1\n    ret %x"
+
+    check_all([
+        ("byte 0", with_slot(4, 4, " -> i8", body("0")), "ret i8 4"),
+        ("byte 1", with_slot(4, 4, " -> i8", body("1")), "ret i8 3"),
+        ("byte 3", with_slot(4, 4, " -> i8", body("3")), "ret i8 1"),
+    ])
+    assert_eq(with_slot(4, 4, " -> i16", "    store i8 1, %s, align 1\n    %p = ptr.add %s, i64 1\n    store i8 2, %p, align 1\n    %x = load i16, %s, align 2\n    ret %x"),
+        "ret i16 513")
+
+@test
+a_wider_load_reads_the_bytes_of_narrower_stores()
+    assert_eq(with_slot(8, 8, " -> i64", raw"""
+            store i32 -1, %s, align 4
+            %h = ptr.add %s, i64 4
+            store i32 1, %h, align 4
+            %x = load i64, %s, align 8
+            ret %x
+        """), "ret i64 8589934591")
+
+@test
+a_later_store_overwrites_an_earlier_one()
+    assert_eq(with_slot(4, 4, " -> i32", "    store i32 1, %s, align 4\n    store i32 2, %s, align 4\n    %x = load i32, %s, align 4\n    ret %x"), "ret i32 2")
+
+@test
+volatile_loads_and_stores_read_and_write_as_plain_ones_do()
+    assert_eq(with_slot(4, 4, " -> i32", "    store.volatile i32 9, %s, align 4\n    %x = load.volatile i32, %s, align 4\n    ret %x"), "ret i32 9")
+    assert_eq(with_slot(4, 4, " -> i32", "    %x = load.volatile i32, %s, align 4\n    ret %x"), "ret poison i32")
+    assert_eq(with_slot(4, 4, "", "    %p = ptr.add %s, i64 1\n    store.volatile i32 9, %p, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: store.volatile: 4 bytes at offset 1 leave $s in @main, which has 4")
+    assert_eq(with_slot(4, 4, " -> i16", "    %p = ptr.add %s, i64 2\n    %x = load.volatile i16, %p, align 4\n    ret %x"),
+        "UB 2 (misaligned access) at nowhere in @main: load.volatile: the address 0x10026 ($s in @main + 2) is not a multiple of 4")
+
+// -- poison, per byte -------------------------------------------------------------------------------
+
+@test
+memory_nobody_wrote_is_poison()
+    assert_eq(with_slot(4, 4, " -> i32", "    %x = load i32, %s, align 4\n    ret %x"), "ret poison i32")
+    assert_eq(with_slot(8, 8, " -> ptr", "    %x = load ptr, %s, align 8\n    ret %x"), "ret poison ptr")
+
+// A load is poison if any byte it reads is; a byte written beside it stays defined.
+@test
+poison_is_tracked_per_byte()
+    val one = "    store i8 7, %s, align 1\n"
+
+    assert_eq(with_slot(4, 4, " -> i32", one + "    %x = load i32, %s, align 4\n    ret %x"), "ret poison i32")
+    assert_eq(with_slot(4, 4, " -> i8", one + "    %x = load i8, %s, align 1\n    ret %x"), "ret i8 7")
+    assert_eq(with_slot(4, 4, " -> i16", one + "    %x = load i16, %s, align 2\n    ret %x"), "ret poison i16")
+
+    // The last byte poison is enough.
+    assert_eq(with_slot(4, 4, " -> i32", raw"""
+            store i16 1, %s, align 2
+            %p = ptr.add %s, i64 2
+            store i8 1, %p, align 1
+            %x = load i32, %s, align 4
+            ret %x
+        """), "ret poison i32")
+
+@test
+a_store_of_poison_writes_poison_bytes_and_only_those()
+    val body = (back: string, off: string) -> s"    store i32 -1, %s, align 4\n    store poison i16, %s, align 2\n    %p = ptr.add %s, i64 ${off}\n    %x = load ${back}, %p, align 1\n    ret %x"
+
+    assert_eq(with_slot(4, 4, " -> i8", body("i8", "1")), "ret poison i8")
+    assert_eq(with_slot(4, 4, " -> i8", body("i8", "2")), "ret i8 -1")
+    assert_eq(with_slot(4, 4, " -> i16", body("i16", "2")), "ret i16 -1")
+    assert_eq(with_slot(4, 4, " -> i32", body("i32", "0")), "ret poison i32")
+
+// A poison `i13` poisons both its bytes, though it holds only 13 bits.
+@test
+a_poison_odd_width_poisons_its_last_byte()
+    assert_eq(with_slot(2, 2, " -> i8", "    store poison i13, %s, align 2\n    %p = ptr.add %s, i64 1\n    %x = load i8, %p, align 1\n    ret %x"), "ret poison i8")
+
+// A `freeze` of a partly written unit comes too late, since the load has already lost the byte written
+// there; a `load.indet` keeps it (`docs/ir.md § Poison and freeze`).
+@test
+freezing_a_partly_written_unit_loses_what_a_load_indet_keeps()
+    assert_eq(with_slot(4, 4, " -> (i32, i32)", raw"""
+            store i8 5, %s, align 1
+            %u = load i32, %s, align 4
+            %f = freeze %u
+            %g = load.indet i32, %s, align 4
+            ret %f, %g
+        """), "ret i32 0, i32 5")
+
+// -- the address, item 3 ----------------------------------------------------------------------------
+
+@test
+a_poison_address_is_undefined()
+    assert_eq(run_main(" -> i8", "    %x = load i8, poison ptr, align 1  #3:4\n    ret %x"),
+        "UB 3 (poison at a decision) at 3:4 in @main: load: its address is poison")
+    assert_eq(run_main("", "    store i8 1, poison ptr, align 1\n    ret"),
+        "UB 3 (poison at a decision) at nowhere in @main: store: its address is poison")
+
+// A poison value is stored, not decided on.
+@test
+a_poison_value_stored_is_not_undefined()
+    assert_eq(with_slot(1, 1, "", "    store poison i8, %s, align 1\n    ret"), "ret")
+    assert_eq(with_slot(8, 8, "", "    store poison ptr, %s, align 8\n    ret"), "ret")
+
+// -- item 1: provenance and bounds -----------------------------------------------------------------
+
+@test
+an_access_through_null_is_undefined()
+    assert_eq(run_main(" -> i32", "    %x = load i32, ptr null, align 4\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: the pointer is null")
+    assert_eq(run_main("", "    store i32 0, ptr null, align 4\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: store: the pointer is null")
+
+// An address made from an integer with nothing exposed has no provenance, though it names a live slot.
+@test
+an_access_with_no_provenance_is_undefined()
+    assert_eq(with_slot(4, 4, " -> i32", raw"""
+            store i32 1, %s, align 4
+            %a = ptr.addr %s
+            %q = ptr.from_exposed ptr, %a
+            %x = load i32, %q, align 4
+            ret %x
+        """), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: the pointer 0x10024 has no provenance")
+
+@test
+the_first_and_last_byte_are_in_bounds_and_one_past_is_not()
+    val at = (off: string, ty: string) -> with_slot(4, 4, s" -> ${ty}", s"    store i32 0, %s, align 4\n    %p = ptr.add %s, i64 ${off}\n    %x = load ${ty}, %p, align 1\n    ret %x")
+
+    assert_eq(at("0", "i8"), "ret i8 0")
+    assert_eq(at("3", "i8"), "ret i8 0")
+    assert_eq(at("0", "i32"), "ret i32 0")
+    assert_eq(at("4", "i8"), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 4 leave $s in @main, which has 4")
+    assert_eq(at("1", "i32"), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 4 bytes at offset 1 leave $s in @main, which has 4")
+    assert_eq(at("-1", "i8"), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset -1 leave $s in @main, which has 4")
+    assert_eq(at("3", "i16"), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 2 bytes at offset 3 leave $s in @main, which has 4")
+
+// An `i13` takes 2 bytes, so a 1-byte slot cannot hold it; an `i65` takes 9.
+@test
+an_odd_width_needs_all_its_bytes_in_bounds()
+    assert_eq(with_slot(1, 1, "", "    store i13 0, %s, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: store: 2 bytes at offset 0 leave $s in @main, which has 1")
+    assert_eq(with_slot(8, 8, "", "    store i65 0, %s, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: store: 9 bytes at offset 0 leave $s in @main, which has 8")
+    assert_eq(with_slot(9, 8, " -> i65", "    store i65 1, %s, align 1\n    %x = load i65, %s, align 1\n    ret %x"), "ret i65 0x1")
+
+@test
+a_zero_size_slot_holds_nothing()
+    assert_eq(with_slot(0, 1, " -> i8", "    %x = load i8, %s, align 1\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 0 leave $s in @main, which has 0")
+
+// A pointer moved into another allocation keeps its own provenance, so it may not reach the other.
+@test
+a_pointer_moved_onto_another_allocation_still_may_not_access_it()
+    assert_eq(run_main(" -> i8", raw"""
+            slot $a : 4 align 4
+            slot $b : 4 align 4
+            %a = addr $a
+            %b = addr $b
+            store i8 1, %b, align 1
+            %ia = ptr.addr %a
+            %ib = ptr.addr %b
+            %d = sub.wrap %ib, %ia
+            %p = ptr.add %a, %d
+            %x = load i8, %p, align 1
+            ret %x
+        """), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 24 leave $a in @main, which has 4")
+
+// -- item 2: alignment -----------------------------------------------------------------------------
+
+@test
+an_access_misaligned_for_what_it_states_is_undefined()
+    assert_eq(with_slot(4, 4, " -> i16", "    %p = ptr.add %s, i64 2\n    %x = load i16, %p, align 4\n    ret %x"),
+        "UB 2 (misaligned access) at nowhere in @main: load: the address 0x10026 ($s in @main + 2) is not a multiple of 4")
+    assert_eq(with_slot(4, 4, "", "    %p = ptr.add %s, i64 1\n    store i8 0, %p, align 2\n    ret"),
+        "UB 2 (misaligned access) at nowhere in @main: store: the address 0x10025 ($s in @main + 1) is not a multiple of 2")
+
+// An allocation sits at a multiple of its own alignment and never twice it, so stating more than it
+// promises is misaligned at its very start.
+@test
+an_allocation_promises_only_its_own_alignment()
+    assert_eq(with_slot(4, 1, " -> i8", "    store i8 3, %s, align 1\n    %x = load i8, %s, align 1\n    ret %x"), "ret i8 3")
+    assert_eq(with_slot(4, 1, " -> i32", "    %x = load i32, %s, align 2\n    ret %x"),
+        "UB 2 (misaligned access) at nowhere in @main: load: the address 0x10025 ($s in @main) is not a multiple of 2")
+    assert_eq(with_slot(8, 8, " -> i64", "    %x = load i64, %s, align 16\n    ret %x"),
+        "UB 2 (misaligned access) at nowhere in @main: load: the address 0x10028 ($s in @main) is not a multiple of 16")
+    assert_eq(with_slot(8, 8, " -> i64", "    store i64 1, %s, align 8\n    %x = load i64, %s, align 8\n    ret %x"), "ret i64 1")
+
+// Bounds are judged before alignment.
+@test
+provenance_is_checked_before_alignment()
+    assert_eq(with_slot(4, 4, " -> i32", "    %p = ptr.add %s, i64 6\n    %x = load i32, %p, align 4\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 4 bytes at offset 6 leave $s in @main, which has 4")
+
+// -- pointers in memory ----------------------------------------------------------------------------
+
+private val TWO_SLOTS: string = raw"""
+        slot $a : 4 align 4
+        slot $b : 8 align 8
+        %a = addr $a
+        %b = addr $b
+        store i32 42, %a, align 4
+        store %a, %b, align 8
+    """
+
+// A pointer stored and loaded back keeps its provenance.
+@test
+a_stored_pointer_keeps_its_provenance()
+    assert_eq(run_main(" -> (i32, ptr)", TWO_SLOTS + "    %q = load ptr, %b, align 8\n    %x = load i32, %q, align 4\n    ret %x, %q"),
+        "ret i32 42, ptr 0x10024 ($a in @main)")
+
+// Its bytes read as an integer give the address, with no provenance, and expose the allocation they
+// point to (TS 6010), so the integer made a pointer again reaches it.
+@test
+a_pointer_read_as_an_integer_exposes_its_allocation()
+    assert_eq(run_main(" -> i64", TWO_SLOTS + "    %i = load i64, %b, align 8\n    ret %i"), "ret i64 65572")
+    assert_eq(run_main(" -> i32", TWO_SLOTS + "    %i = load i64, %b, align 8\n    %q = ptr.from_exposed ptr, %i\n    %x = load i32, %q, align 4\n    ret %x"),
+        "ret i32 42")
+    assert_eq(run_main(" -> i32", TWO_SLOTS + "    %i = load.volatile i64, %b, align 8\n    %q = ptr.from_exposed ptr, %i\n    %x = load i32, %q, align 4\n    ret %x"),
+        "ret i32 42")
+    assert_eq(run_main(" -> i32", TWO_SLOTS + "    %e = ptr.expose %a\n    %i = load i64, %b, align 8\n    %q = ptr.from_exposed ptr, %i\n    %x = load i32, %q, align 4\n    ret %x"),
+        "ret i32 42")
+
+// The exposure happens at the load: a cast before it finds nothing.
+@test
+the_exposure_happens_at_the_integer_load()
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + "    %q = ptr.from_exposed ptr, i64 65572\n    %i = load i64, %b, align 8\n    ret %q"), "ret ptr 0x10024")
+
+// One byte of a pointer read as an integer is enough to expose its allocation.
+@test
+a_partial_pointer_read_as_an_integer_exposes_its_allocation()
+    assert_eq(run_main(" -> i32", TWO_SLOTS + "    %b1 = ptr.add %b, i64 1\n    %y = load i8, %b1, align 1\n    %q = ptr.from_exposed ptr, i64 65572\n    %x = load i32, %q, align 4\n    ret %x"),
+        "ret i32 42")
+    assert_eq(run_main(" -> i32", TWO_SLOTS + "    %b4 = ptr.add %b, i64 4\n    %y = load i32, %b4, align 4\n    %q = ptr.from_exposed ptr, i64 65572\n    %x = load i32, %q, align 4\n    ret %x"),
+        "ret i32 42")
+
+// A load whose first bytes are an integer's and whose last are a pointer's exposes too.
+@test
+a_load_of_integer_bytes_then_pointer_bytes_exposes()
+    assert_eq(run_main(" -> i32", raw"""
+            slot $a : 4 align 4
+            slot $c : 16 align 8
+            %a = addr $a
+            %c = addr $c
+            store i32 42, %a, align 4
+            store i64 0, %c, align 8
+            %c8 = ptr.add %c, i64 8
+            store %a, %c8, align 8
+            %c4 = ptr.add %c, i64 4
+            %y = load i64, %c4, align 4
+            %q = ptr.from_exposed ptr, i64 65572
+            %x = load i32, %q, align 4
+            ret %x
+        """), "ret i32 42")
+
+// Integer bytes that merely equal an address expose nothing.
+@test
+a_load_of_bytes_with_no_fragment_exposes_nothing()
+    assert_eq(run_main(" -> ptr", raw"""
+            slot $a : 4 align 4
+            slot $b : 8 align 8
+            %a = addr $a
+            %b = addr $b
+            store i64 65572, %b, align 8
+            %i = load i64, %b, align 8
+            %q = ptr.from_exposed ptr, %i
+            ret %q
+        """), "ret ptr 0x10024")
+
+// A pointer load, a `copy` and a store of a pointer expose nothing.
+@test
+a_pointer_load_a_copy_and_a_store_expose_nothing()
+    val tail = "    %q = ptr.from_exposed ptr, i64 65572\n    ret %q"
+
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + "    %p = load ptr, %b, align 8\n" + tail), "ret ptr 0x10024")
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + tail), "ret ptr 0x10024")
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + "    %b2 = ptr.add %b, i64 0\n    copy.overlap %b, %b2, i64 8, align 8\n" + tail), "ret ptr 0x10024")
+
+// A load that is poison still read the fragment beside the poison byte, so it exposes.
+@test
+an_integer_load_that_is_poison_still_exposes()
+    assert_eq(run_main(" -> (i32, i128)", raw"""
+            slot $a : 4 align 4
+            slot $b : 16 align 8
+            %a = addr $a
+            %b = addr $b
+            store i32 42, %a, align 4
+            store %a, %b, align 8
+            %i = load i128, %b, align 8
+            %q = ptr.from_exposed ptr, i64 65572
+            %x = load i32, %q, align 4
+            ret %x, %i
+        """), "ret i32 42, poison i128")
+
+// Integer bytes written over a pointer's, even the same ones, leave it no provenance.
+@test
+a_pointer_with_a_byte_rewritten_by_an_integer_has_no_provenance()
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + "    store i8 36, %b, align 1\n    %q = load ptr, %b, align 8\n    ret %q"), "ret ptr 0x10024")
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + "    store i64 65572, %b, align 8\n    %q = load ptr, %b, align 8\n    ret %q"), "ret ptr 0x10024")
+
+// A pointer's bytes, reassembled out of order, are not that pointer.
+@test
+a_pointer_from_its_fragments_out_of_order_has_no_provenance()
+    assert_eq(run_main(" -> ptr", raw"""
+            slot $a : 4 align 4
+            slot $b : 8 align 8
+            slot $c : 8 align 8
+            %a = addr $a
+            %b = addr $b
+            %c = addr $c
+            store %a, %b, align 8
+            %b1 = ptr.add %b, i64 1
+            copy %c, %b1, i64 7, align 1
+            %c7 = ptr.add %c, i64 7
+            copy %c7, %b, i64 1, align 1
+            %q = load ptr, %c, align 8
+            ret %q
+        """), "ret ptr 0x2400000000000100")
+
+@test
+a_poison_pointer_stored_is_poison_when_loaded()
+    assert_eq(with_slot(8, 8, " -> ptr", "    store poison ptr, %s, align 8\n    %q = load ptr, %s, align 8\n    ret %q"), "ret poison ptr")
+    assert_eq(with_slot(8, 8, " -> i64", "    store poison ptr, %s, align 8\n    %q = load i64, %s, align 8\n    ret %q"), "ret poison i64")
+
+// `null` stored is eight zero bytes with no fragment.
+@test
+null_stored_is_zero_bytes()
+    assert_eq(with_slot(8, 8, " -> (ptr, i64)", "    store ptr null, %s, align 8\n    %q = load ptr, %s, align 8\n    %i = load i64, %s, align 8\n    ret %q, %i"), "ret ptr null, i64 0")
+
+// -- copy ----------------------------------------------------------------------------------------
+
+// `copy` moves each byte whole, so a copied pointer keeps its provenance.
+@test
+copy_keeps_a_pointers_provenance()
+    assert_eq(run_main(" -> i32", raw"""
+            slot $a : 4 align 4
+            slot $b : 8 align 8
+            slot $c : 8 align 8
+            %a = addr $a
+            %b = addr $b
+            %c = addr $c
+            store i32 42, %a, align 4
+            store %a, %b, align 8
+            copy %c, %b, i64 8, align 8
+            %q = load ptr, %c, align 8
+            %x = load i32, %q, align 4
+            ret %x
+        """), "ret i32 42")
+
+// Copied a byte at a time, the fragments still line up.
+@test
+copy_a_byte_at_a_time_keeps_a_pointers_provenance()
+    assert_eq(run_main(" -> i32", raw"""
+            slot $a : 4 align 4
+            slot $b : 8 align 8
+            slot $c : 8 align 8
+            %a = addr $a
+            %b = addr $b
+            %c = addr $c
+            store i32 42, %a, align 4
+            store %a, %b, align 8
+            br ^loop(i64 0)
+        ^loop(%i: i64):
+            %s = ptr.add %b, %i
+            %d = ptr.add %c, %i
+            copy %d, %s, i64 1, align 1
+            %i2 = add.wrap %i, i64 1
+            %more = cmp.ult %i2, i64 8
+            br.if %more, ^loop(%i2), ^done
+        ^done:
+            %q = load ptr, %c, align 8
+            %x = load i32, %q, align 4
+            ret %x
+        """), "ret i32 42")
+
+// `copy` keeps poison per byte: padding stays poison, the bytes beside it defined.
+@test
+copy_keeps_poison_per_byte()
+    val body = (off: string, ty: string) -> raw"""
+            slot $a : 4 align 4
+            slot $b : 4 align 4
+            %a = addr $a
+            %b = addr $b
+            store i8 9, %a, align 1
+            %a2 = ptr.add %a, i64 2
+            store i16 -1, %a2, align 2
+            copy %b, %a, i64 4, align 4
+        """ + s"    %p = ptr.add %b, i64 ${off}\n    %x = load ${ty}, %p, align 1\n    ret %x"
+
+    assert_eq(run_main(" -> i8", body("0", "i8")), "ret i8 9")
+    assert_eq(run_main(" -> i8", body("1", "i8")), "ret poison i8")
+    assert_eq(run_main(" -> i16", body("2", "i16")), "ret i16 -1")
+    assert_eq(run_main(" -> i32", body("0", "i32")), "ret poison i32")
+
+private copy_in(op: string, dst: string, src: string, n: string, ty: string) -> string = with_slot(8, 8, s" -> ${ty}", raw"""
+        store i64 506097522914230528, %s, align 8
+    """ + s"    %d = ptr.add %s, i64 ${dst}\n    %r = ptr.add %s, i64 ${src}\n    ${op} %d, %r, i64 ${n}, align 1\n    %x = load ${ty}, %s, align 8\n    ret %x")
+
+// `copy.overlap` is `memmove`: overlapping ranges in either direction.
+@test
+copy_overlap_moves_overlapping_bytes()
+    assert_eq(copy_in("copy.overlap", "1", "0", "7", "i64"), "ret i64 433757350076153856")
+    assert_eq(copy_in("copy.overlap", "0", "1", "7", "i64"), "ret i64 506380101714379265")
+    assert_eq(copy_in("copy.overlap", "0", "0", "8", "i64"), "ret i64 506097522914230528")
+
+// Overlap in a plain `copy` breaks its promise, item 7, by a byte or wholly; adjacent ranges do not
+// overlap.
+@test
+copy_of_overlapping_ranges_is_undefined()
+    assert_eq(copy_in("copy", "1", "0", "7", "i64"),
+        "UB 7 (a broken promise) at nowhere in @main: copy: its source and destination overlap: 7 bytes at offsets 0 and 1 of $s in @main")
+    assert_eq(copy_in("copy", "0", "3", "4", "i64"),
+        "UB 7 (a broken promise) at nowhere in @main: copy: its source and destination overlap: 4 bytes at offsets 3 and 0 of $s in @main")
+    assert_eq(copy_in("copy", "0", "0", "1", "i64"),
+        "UB 7 (a broken promise) at nowhere in @main: copy: its source and destination overlap: 1 byte at offsets 0 and 0 of $s in @main")
+    assert_eq(copy_in("copy", "4", "0", "4", "i64"), "ret i64 216736831629295872")
+    assert_eq(copy_in("copy", "0", "4", "4", "i64"), "ret i64 506097522981602564")
+
+// Copying nothing touches nothing: no provenance, no liveness, no alignment is needed.
+@test
+copy_of_zero_bytes_needs_no_memory()
+    assert_eq(run_main("", "    copy ptr null, ptr null, i64 0, align 8\n    ret"), "ret")
+    assert_eq(copy_in("copy", "1", "0", "0", "i64"), "ret i64 506097522914230528")
+
+// The pointers and the length are decisions, even for no bytes.
+@test
+copy_with_a_poison_operand_is_undefined()
+    assert_eq(run_main("", "    copy poison ptr, ptr null, i64 0, align 1\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: copy: its destination is poison")
+    assert_eq(run_main("", "    copy ptr null, poison ptr, i64 0, align 1\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: copy: its source is poison")
+    assert_eq(run_main("", "    copy ptr null, ptr null, poison i64, align 1\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: copy: its length is poison")
+    assert_eq(run_main("", "    copy.overlap poison ptr, ptr null, i64 0, align 1\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: copy.overlap: its destination is poison")
+
+@test
+copy_checks_its_source_then_its_destination()
+    assert_eq(copy_in("copy", "0", "6", "4", "i64"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its source: 4 bytes at offset 6 leave $s in @main, which has 8")
+    assert_eq(copy_in("copy", "6", "0", "4", "i64"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its destination: 4 bytes at offset 6 leave $s in @main, which has 8")
+    assert_eq(run_main("", "    copy ptr null, ptr null, i64 1, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its source: the pointer is null")
+    assert_eq(with_slot(8, 8, "", "    copy ptr null, %s, i64 1, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its destination: the pointer is null")
+
+@test
+copy_checks_the_alignment_it_states_on_both_pointers()
+    assert_eq(with_slot(8, 8, "", "    %r = ptr.add %s, i64 2\n    copy %s, %r, i64 2, align 4\n    ret"),
+        "UB 2 (misaligned access) at nowhere in @main: copy: its source: the address 0x1002a ($s in @main + 2) is not a multiple of 4")
+    assert_eq(with_slot(8, 8, "", "    %d = ptr.add %s, i64 6\n    copy %d, %s, i64 2, align 2\n    ret"), "ret")
+    assert_eq(with_slot(8, 8, "", "    %d = ptr.add %s, i64 5\n    copy %d, %s, i64 2, align 2\n    ret"),
+        "UB 2 (misaligned access) at nowhere in @main: copy: its destination: the address 0x1002d ($s in @main + 5) is not a multiple of 2")
+
+// A length too wide for 64 bits leaves every allocation.
+@test
+copy_of_a_length_beyond_64_bits_leaves_the_allocation()
+    assert_eq(with_slot(8, 8, "", "    %d = ptr.add %s, i64 4\n    copy %d, %s, i128 18446744073709551616, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its source: 18446744073709551615 bytes at offset 0 leave $s in @main, which has 8")
+
+// -- fill ----------------------------------------------------------------------------------------
+
+@test
+fill_sets_each_byte()
+    assert_eq(with_slot(4, 4, " -> i32", "    fill %s, i8 -85, i64 4, align 4\n    %x = load i32, %s, align 4\n    ret %x"), "ret i32 -1414812757")
+    assert_eq(with_slot(4, 4, " -> (i8, i8)", raw"""
+            fill %s, i8 1, i64 3, align 1
+            %p = ptr.add %s, i64 2
+            %x = load i8, %p, align 1
+            %q = ptr.add %s, i64 3
+            %y = load i8, %q, align 1
+            ret %x, %y
+        """), "ret i8 1, poison i8")
+
+@test
+fill_with_a_poison_byte_writes_poison()
+    assert_eq(with_slot(4, 4, " -> i8", "    store i32 0, %s, align 4\n    fill %s, poison i8, i64 2, align 1\n    %p = ptr.add %s, i64 1\n    %x = load i8, %p, align 1\n    ret %x"), "ret poison i8")
+    assert_eq(with_slot(4, 4, " -> i8", "    store i32 0, %s, align 4\n    fill %s, poison i8, i64 2, align 1\n    %p = ptr.add %s, i64 2\n    %x = load i8, %p, align 1\n    ret %x"), "ret i8 0")
+
+// `fill` writes integer bytes: a pointer filled over has no provenance.
+@test
+fill_clears_a_pointers_provenance()
+    assert_eq(run_main(" -> ptr", TWO_SLOTS + "    %b7 = ptr.add %b, i64 7\n    fill %b7, i8 0, i64 1, align 1\n    %q = load ptr, %b, align 8\n    ret %q"), "ret ptr 0x10024")
+
+@test
+fill_of_zero_bytes_needs_no_memory()
+    assert_eq(run_main("", "    fill ptr null, i8 0, i64 0, align 16\n    ret"), "ret")
+    assert_eq(run_main("", "    fill ptr null, poison i8, i64 0, align 1\n    ret"), "ret")
+
+@test
+fill_checks_its_destination()
+    assert_eq(run_main("", "    fill poison ptr, i8 0, i64 0, align 1\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: fill: its destination is poison")
+    assert_eq(run_main("", "    fill ptr null, i8 0, poison i64, align 1\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: fill: its length is poison")
+    assert_eq(with_slot(4, 4, "", "    fill %s, i8 0, i64 5, align 1\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: fill: its destination: 5 bytes at offset 0 leave $s in @main, which has 4")
+    assert_eq(with_slot(4, 4, "", "    fill %s, i8 0, i64 4, align 8\n    ret"),
+        "UB 2 (misaligned access) at nowhere in @main: fill: its destination: the address 0x10024 ($s in @main) is not a multiple of 8")
+
+// -- globals -------------------------------------------------------------------------------------
+
+@test
+a_global_holds_its_initialiser()
+    assert_eq(run("emit 1\nglobal @g : i32 = i32 -5, align 4\nfunc @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n"), "ret i32 -5")
+    assert_eq(run("emit 1\nglobal @g : i13 = i13 -1, align 2\nfunc @main() -> i16 {\n    %x = load i16, @g, align 2\n    ret %x\n}\n"), "ret i16 8191")
+    assert_eq(run("emit 1\nglobal @g : i100 = i100 -1, align 8\nfunc @main() -> i100 {\n    %x = load i100, @g, align 8\n    ret %x\n}\n"), "ret i100 0xfffffffffffffffffffffffff")
+    assert_eq(run("emit 1\nglobal @g : i32 = poison i32, align 4\nfunc @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n"), "ret poison i32")
+    assert_eq(run("emit 1\nglobal @g : f32 = f32 0x3f800000, align 4\nfunc @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n"), "ret i32 1065353216")
+
+@test
+a_global_is_written_and_read_back()
+    assert_eq(run("emit 1\nglobal @g : i64 = i64 0, align 8\nfunc @main() -> i64 {\n    store i64 3, @g, align 8\n    %x = load i64, @g, align 8\n    ret %x\n}\n"), "ret i64 3")
+
+// A global's initialiser may name any global, those after it and itself included.
+@test
+globals_refer_to_each_other_forwards_and_backwards()
+    assert_eq(run(raw"""
+        emit 1
+        global @p : ptr = @q, align 8
+        global @q : ptr = @p, align 8
+        global @self : ptr = @self, align 8
+        func @main() -> (ptr, ptr, ptr) {
+            %a = load ptr, @p, align 8
+            %b = load ptr, %a, align 8
+            %c = load ptr, @self, align 8
+            ret %a, %b, %c
+        }
+        """), "ret ptr 0x10038 (@q), ptr 0x10018 (@p), ptr 0x10058 (@self)")
+
+@test
+a_global_may_point_into_another()
+    assert_eq(run(raw"""
+        emit 1
+        global @p : ptr = ptr.add(@t, i64 4), align 8
+        global @t : i64 = i64 4294967296, align 8
+        global @n : ptr = ptr null, align 8
+        func @main() -> (i32, ptr) {
+            %a = load ptr, @p, align 8
+            %x = load i32, %a, align 4
+            %z = load ptr, @n, align 8
+            ret %x, %z
+        }
+        """), "ret i32 1, ptr null")
+
+@test
+a_global_may_hold_a_functions_address()
+    assert_eq(run(raw"""
+        emit 1
+        global @fp : ptr = @seven, align 8
+        func @seven() -> i32 {
+            ret i32 7
+        }
+        func @main() -> i32 {
+            %f = load ptr, @fp, align 8
+            %x = call.indirect () -> i32, %f()
+            ret %x
+        }
+        """), "ret i32 7")
+
+@test
+a_constant_global_is_read_but_not_written()
+    val g = "emit 1\nglobal @g : i32 = i32 1, align 4, constant\n"
+
+    assert_eq(run(g + "func @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n"), "ret i32 1")
+    assert_eq(run(g + "func @main() {\n    store i32 2, @g, align 4  #2:5\n    ret\n}\n"),
+        "UB 1 (out-of-provenance or dead access) at 2:5 in @main: store: @g is constant")
+    assert_eq(run(g + "func @main() {\n    fill @g, i8 0, i64 1, align 1\n    ret\n}\n"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: fill: its destination: @g is constant")
+    assert_eq(run(g + "func @main() {\n    copy @g, @g, i64 0, align 1\n    ret\n}\n"), "ret")
+
+// An `extern` global has an address but no bytes this interpreter knows.
+@test
+an_extern_globals_bytes_are_not_interpreted()
+    val g = "emit 1\nglobal @e : i32, align 4, extern\n"
+
+    assert_eq(run(g + "func @main() -> i32 {\n    %x = load i32, @e, align 4  #4:2\n    ret %x\n}\n"),
+        "error: @e is defined outside the module, and its bytes are not interpreted; 4:2 in @main")
+    assert_eq(run(g + "func @main() -> ptr {\n    ret @e\n}\n"), "ret ptr 0x10014 (@e)")
+
+// -- globals of a layout, initialised by pieces ----------------------------------------------------
+
+// A module of `decls` (layouts and globals) whose `main` loads a `ty` at byte `off` of `@g`.
+private load_at(decls: string, ty: string, off: u64, align: u32) -> string
+    run(s"emit 1\n${decls}func @main() -> ${ty} {\n    %p = ptr.add @g, i64 ${off}\n    %x = load ${ty}, %p, align ${align}\n    ret %x\n}\n")
+
+// Bytes no piece names are zero, and a piece's bytes land at its offset, the first and the last byte
+// of the layout included.
+@test
+a_layout_globals_gaps_are_zero()
+    val d = "layout %g = struct { i32 @0, i32 @8, i8 @15 } size 16 align 4\nglobal @g : %g = { 0: i32 7, 8: i32 9, 15: i8 -1 }, align 4\n"
+
+    assert_eq(load_at(d, "i32", 0, 4), "ret i32 7")
+    assert_eq(load_at(d, "i32", 4, 4), "ret i32 0")
+    assert_eq(load_at(d, "i32", 8, 4), "ret i32 9")
+    assert_eq(load_at(d, "i32", 12, 4), "ret i32 -16777216")
+    assert_eq(load_at(d, "i16", 12, 2), "ret i16 0")
+    assert_eq(load_at(d, "i8", 14, 1), "ret i8 0")
+    assert_eq(load_at(d, "i8", 15, 1), "ret i8 -1")
+    assert_eq(load_at(d, "i8", 16, 1), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 16 leave @g, which has 16")
+    assert_eq(load_at("layout %g = struct { i64 @0 } size 8 align 8\nglobal @g : %g = {}, align 8\n", "i64", 0, 8), "ret i64 0")
+
+// A byte string writes its bytes in order; adjacent and gapped pieces coexist.
+@test
+a_byte_string_piece_writes_its_bytes()
+    val d = "layout %s = array 6 x i8 size 6 align 1\nglobal @g : %s = { 1: \"ab\", 5: \"\\ff\" }, align 1\n"
+
+    assert_eq(load_at(d, "i8", 0, 1), "ret i8 0")
+    assert_eq(load_at(d, "i8", 1, 1), "ret i8 97")
+    assert_eq(load_at(d, "i8", 2, 1), "ret i8 98")
+    assert_eq(load_at(d, "i8", 3, 1), "ret i8 0")
+    assert_eq(load_at(d, "i8", 5, 1), "ret i8 -1")
+    assert_eq(load_at(d, "i16", 1, 1), "ret i16 25185")
+    assert_eq(load_at("layout %s = array 2 x i8 size 2 align 1\nglobal @g : %s = { 0: \"x\", 1: \"y\" }, align 1\n", "i16", 0, 1), "ret i16 31096")
+    assert_eq(load_at("layout %s = array 2 x i8 size 2 align 1\nglobal @g : %s = { 0: \"\", 2: \"\" }, align 1\n", "i16", 0, 1), "ret i16 0")
+
+// A layout of no bytes has an address and nothing to read.
+@test
+an_empty_layout_global_has_no_bytes()
+    val d = "layout %e = struct {} size 0 align 1\nglobal @g : %e = {}, align 1\n"
+
+    assert_eq(load_at(d, "i8", 0, 1), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 0 leave @g, which has 0")
+    assert_eq(run(s"emit 1\n${d}func @main() -> ptr {\n    ret @g\n}\n"), "ret ptr 0x10011 (@g)")
+
+// A constant fills its type's store size, ceil(N / 8) bytes, little-endian, the bits above N zero.
+@test
+odd_width_constants_fill_their_store_size()
+    val d = "layout %w = struct { i13 @0, i65 @8, i1 @24 } size 32 align 8\nglobal @g : %w = { 0: i13 -1, 8: i65 -1, 24: i1 1 }, align 8\n"
+
+    assert_eq(load_at(d, "i16", 0, 2), "ret i16 8191")
+    assert_eq(load_at(d, "i16", 2, 2), "ret i16 0")
+    assert_eq(load_at(d, "i64", 8, 8), "ret i64 -1")
+    assert_eq(load_at(d, "i8", 16, 1), "ret i8 1")
+    assert_eq(load_at(d, "i8", 17, 1), "ret i8 0")
+    assert_eq(load_at(d, "i8", 24, 1), "ret i8 1")
+    assert_eq(load_at(d, "i8", 25, 1), "ret i8 0")
+
+// A float is its bit pattern; a poison constant leaves its bytes poison and its neighbours zero.
+@test
+float_and_poison_pieces()
+    val d = "layout %g = struct { f32 @0, i32 @4, i32 @8 } size 12 align 4\nglobal @g : %g = { 0: f32 0x3f800000, 4: poison i32 }, align 4\n"
+
+    assert_eq(load_at(d, "i32", 0, 4), "ret i32 1065353216")
+    assert_eq(load_at(d, "i32", 4, 4), "ret poison i32")
+    assert_eq(load_at(d, "i32", 8, 4), "ret i32 0")
+
+    // An f64 fills eight bytes, the high word included.
+    val w = "layout %g = struct { f64 @0 } size 8 align 8\nglobal @g : %g = { 0: f64 0x3ff0000000000000 }, align 8\n"
+
+    assert_eq(load_at(w, "i64", 0, 8), "ret i64 4607182418800017408")
+    assert_eq(load_at(w, "i32", 4, 4), "ret i32 1072693248")
+
+// A pointer piece keeps its provenance, to a global defined later and to a function, and null is null.
+@test
+pointer_pieces_keep_their_provenance()
+    assert_eq(run(raw"""
+        emit 1
+        layout %t = struct { ptr @0, ptr @8, ptr @16, ptr @24 } size 32 align 8
+        global @t : %t = { 0: @v, 8: ptr.add(@v, i64 4), 16: @f, 24: ptr null }, align 8
+        global @v : i64 = i64 4294967296, align 8
+        func @f() -> i32 {
+            ret i32 7
+        }
+        func @main() -> (i64, i32, i32, ptr) {
+            %a = load ptr, @t, align 8
+            %p = ptr.add @t, i64 8
+            %b = load ptr, %p, align 8
+            %q = ptr.add @t, i64 16
+            %c = load ptr, %q, align 8
+            %r = ptr.add @t, i64 24
+            %n = load ptr, %r, align 8
+            %x = load i64, %a, align 8
+            %y = load i32, %b, align 4
+            %z = call.indirect () -> i32, %c()
+            ret %x, %y, %z, %n
+        }
+        """), "ret i64 4294967296, i32 1, i32 7, ptr null")
+
+// A layout global may point at another layout global and at itself.
+@test
+a_layout_global_may_point_at_a_layout_global()
+    assert_eq(run(raw"""
+        emit 1
+        layout %n = struct { ptr @0, i32 @8 } size 16 align 8
+        global @a : %n = { 0: @b, 8: i32 1 }, align 8
+        global @b : %n = { 0: @b, 8: i32 2 }, align 8
+        func @main() -> (i32, i32) {
+            %p = load ptr, @a, align 8
+            %q = load ptr, %p, align 8
+            %o = ptr.add %q, i64 8
+            %x = load i32, %o, align 4
+            %y = load i32, @a, align 8
+            %o2 = ptr.add @a, i64 8
+            %z = load i32, %o2, align 4
+            ret %x, %z
+        }
+        """), "ret i32 2, i32 1")
+
+// A global of a layout lives at its layout's alignment, or its own when that is stricter.
+@test
+a_layout_global_honours_alignment()
+    val lay = (la: u32) -> s"layout %g = struct { i32 @0 } size ${la} align ${la}\n"
+
+    assert_eq(load_at(lay(8) + "global @g : %g = { 0: i32 3 }, align 1\n", "i32", 0, 8), "ret i32 3")
+    assert_eq(load_at(lay(4) + "global @g : %g = { 0: i32 3 }, align 16\n", "i32", 0, 16), "ret i32 3")
+    assert_eq(load_at(lay(4) + "global @g : %g = { 0: i32 3 }, align 16\n", "i32", 0, 32),
+        "UB 2 (misaligned access) at nowhere in @main: load: the address 0x10010 (@g) is not a multiple of 32")
+
+// A constant layout global is read but not written; the others are written.
+@test
+a_constant_layout_global_is_read_but_not_written()
+    val d = "emit 1\nlayout %g = struct { i32 @0 } size 4 align 4\nglobal @g : %g = { 0: i32 1 }, align 4, constant\n"
+
+    assert_eq(run(d + "func @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n"), "ret i32 1")
+    assert_eq(run(d + "func @main() {\n    store i32 2, @g, align 4  #2:5\n    ret\n}\n"),
+        "UB 1 (out-of-provenance or dead access) at 2:5 in @main: store: @g is constant")
+    assert_eq(run(d + "func @main() {\n    fill @g, i8 0, i64 1, align 1\n    ret\n}\n"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: fill: its destination: @g is constant")
+    assert_eq(run("emit 1\nlayout %g = struct { i32 @0 } size 4 align 4\nglobal @g : %g = { 0: i32 1 }, align 4\nfunc @main() -> i32 {\n    store i32 2, @g, align 4\n    %x = load i32, @g, align 4\n    ret %x\n}\n"),
+        "ret i32 2")
+
+// A layout global defined elsewhere has an address but no bytes.
+@test
+an_extern_layout_globals_bytes_are_not_interpreted()
+    assert_eq(run("emit 1\nlayout %g = struct { i32 @0 } size 4 align 4\nglobal @e : %g, align 4, extern\nfunc @main() -> i32 {\n    %x = load i32, @e, align 4  #6:2\n    ret %x\n}\n"),
+        "error: @e is defined outside the module, and its bytes are not interpreted; 6:2 in @main")
+
+// A layout global counts against the memory limit by its layout's size.
+@test
+a_layout_global_counts_its_layouts_size()
+    val m = "emit 1\nlayout %g = array 16 x i8 size 16 align 1\nglobal @g : %g = {}, align 1\nfunc @main() {\n    ret\n}\n"
+
+    assert_eq(run_small(m, 16), "ret")
+    assert_eq(run_small(m, 15), "inconclusive: the memory limit of 15 bytes was reached")
+
+@test
+a_global_of_a_vector_type_holds_its_lanes_in_order()
+    val read = "func @main() -> i32 {\n    %x = load i32, @v, align 4\n    ret %x\n}\n"
+
+    assert_eq(run("emit 1\nglobal @v : <4 x i8> = <4 x i8> [1, 2, 3, 4], align 4\n" + read), "ret i32 67305985")
+    assert_eq(run("emit 1\nglobal @v : <2 x i16> = <2 x i16> [1, _], align 4\n" + read), "ret poison i32")
+    assert_eq(run("emit 1\nglobal @v : <2 x i16> = poison <2 x i16>, align 4\n" + read), "ret poison i32")
+    assert_eq(run("emit 1\nglobal @v : <1 x f32> = <1 x f32> [1], align 4\n" + read), "ret i32 1065353216")
+
+@test
+a_vector_piece_of_a_global_holds_its_lanes_in_order()
+    val made = (piece: string) -> run(s"emit 1\nlayout %g = struct { i8 @0, <2 x i8> @1 } size 4 align 1\nglobal @g : %g = { 1: ${piece} }, align 4\n" +
+        "func @main() -> i32 {\n    %x = load i32, @g, align 4\n    ret %x\n}\n")
+
+    assert_eq(made("<2 x i8> [1, 2]"), "ret i32 131328")
+    assert_eq(made("poison <2 x i8>"), "ret poison i32")
+
+// -- the memory limit ------------------------------------------------------------------------------
+
+private run_small(text: string, bytes: u64) -> string = run_text(text, Options("main", false, 0, 1000000, 100, bytes)).text()
+
+@test
+memory_past_the_limit_makes_a_run_inconclusive()
+    val slot = (n: u32) -> s"emit 1\nfunc @main() {\n    slot $$s : ${n} align 1\n    ret\n}\n"
+
+    assert_eq(run_small(slot(100), 100), "ret")
+    assert_eq(run_small(slot(101), 100), "inconclusive: the memory limit of 100 bytes was reached")
+    assert_eq(run_small("emit 1\nglobal @g : i64 = i64 0, align 8\nfunc @main() {\n    ret\n}\n", 7), "inconclusive: the memory limit of 7 bytes was reached")
+
+private val BYVAL = raw"""
+    emit 1
+    layout %p = struct { i64 @0, i64 @8 } size 16 align 8
+    func @g(%s: byval %p) -> ptr {
+        %a = load i64, %s, align 8
+        %b = add.wrap %a, i64 1
+        store %b, %s, align 8
+        ret %s
+    }
+    """
+
+// A `byval` parameter is the callee's own copy: its writes do not reach the caller's struct, and the
+// copy dies with the callee.
+@test
+byval_is_the_callee_s_own_copy()
+    val caller = "func @main() -> i64 {\n    slot $x : 16 align 8\n\n    %x = addr $x\n    store i64 41, %x, align 8\n    %c = call @g(%x)\n    %v = load i64, %x, align 8\n    ret %v\n}\n"
+
+    assert_eq(run(BYVAL + caller), "ret i64 41")
+
+    val dangling = "func @main() -> i64 {\n    slot $x : 16 align 8\n\n    %x = addr $x\n    store i64 41, %x, align 8\n    %c = call @g(%x)\n    %v = load i64, %c, align 8\n    ret %v\n}\n"
+
+    assert(run(BYVAL + dangling).starts_with("UB "))
+    // The copy is made from the caller's bytes: copying from a pointer to nothing is undefined.
+    assert(run(BYVAL + "func @main() -> i64 {\n    %c = call @g(ptr null)\n    ret i64 0\n}\n").starts_with("UB "))
+
+// A 16-bit address space fills up long before the memory limit: it holds a function, and a slot of
+// 61,000 bytes past `0x1000`, and not one of 61,500.
+@test
+the_address_space_can_fill()
+    val fits = "emit 1\nfunc @main() -> i8 {\n    slot $x : 61000 align 1\n\n    ret i8 7\n}\n"
+    val full = "emit 1\nfunc @main() -> i8 {\n    slot $x : 61500 align 1\n\n    ret i8 7\n}\n"
+
+    assert_eq(run_func(parse_module(fits, 16).unwrap(), "main", buf(), default_options()).text(), "ret i8 7")
+    assert_eq(run_func(parse_module(full, 16).unwrap(), "main", buf(), default_options()).text(), "inconclusive: the 16-bit address space is full")
+
+// The first address an allocation may take: `0x10000` from 20-bit spaces up, a sixteenth of a smaller
+// one, so `null` and small integers reach nothing in every space.
+@test
+the_first_address_suits_the_space()
+    assert_eq(first_address(64), 0x10000)
+    assert_eq(first_address(32), 0x10000)
+    assert_eq(first_address(20), 0x10000)
+    assert_eq(first_address(19), 0x8000)
+    assert_eq(first_address(16), 0x1000)
+    assert_eq(first_address(8), 0x10)
+
+// A 16-bit module runs, its allocations low: `@main`'s address past the first gap after `0x1000`
+// (`0x1014`, a multiple of 4 and not of 8), and its slots each past the gap after the last.
+@test
+a_16_bit_module_runs_with_its_allocations_low()
+    val text = "emit 1\nfunc @main() -> (ptr, ptr) {\n    slot $x : 1 align 1\n    slot $y : 1 align 1\n\n    %x = addr $x\n    %y = addr $y\n    ret %x, %y\n}\n"
+
+    assert_eq(run_func(parse_module(text, 16).unwrap(), "main", buf(), default_options()).text(), "ret ptr 0x1025 ($x in @main), ptr 0x1037 ($y in @main)")

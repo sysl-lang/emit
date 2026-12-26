@@ -1,0 +1,300 @@
+module org.emitcode.driver
+@tests
+
+import sysl.fs.{remove_dir_all}
+
+// Loops done in vectors, through cmit (D2563–D2574): one of each kind as `--emit-ir -O2` prints it, and what they do.
+
+private val LOOPS = "int printf(const char *f, ...);\n\n" +
+    "void add(int *restrict a, const int *restrict b, const int *restrict c, int n) {\n    for (int i = 0; i < n; i++)\n        a[i] = b[i] + c[i];\n}\n\n" +
+    "int sum(const unsigned char *p, int n) {\n    int s = 0;\n    for (int i = 0; i < n; i++)\n        s += p[i];\n    return s;\n}\n\n" +
+    "void known(int *a) {\n    for (int i = 0; i < 64; i++)\n        a[i] = a[i] * 3 + 1;\n}\n\n" +
+    "float fsum(const float *p, int n) {\n    float s = 0;\n    for (int i = 0; i < n; i++)\n        s += p[i];\n    return s;\n}\n\n" +
+    "static int a[70], b[70], c[70];\nstatic unsigned char p[70];\n\n" +
+    "int main(void) {\n    for (int i = 0; i < 70; i++) {\n        b[i] = i;\n        c[i] = 2 * i;\n        p[i] = (unsigned char)(3 * i);\n    }\n" +
+    "    add(a, b, c, 67);\n    known(a);\n    printf(\"%d %d %d %d %d\\n\", a[63], a[64], a[66], a[67], sum(p, 67));\n    return 0;\n}\n"
+
+// The lines of function `name` in module text `ir`, without where each came from.
+private lines_of(ir: string, name: string) -> string
+    var out = ""
+    var inside = false
+
+    for line in ir.split("\n")
+        if line.starts_with(s"func @${name}(") then inside = true
+
+        if inside
+            out = out + line.split("  #")[0] + "\n"
+
+            if line == "}" then return out
+
+    out
+end lines_of
+
+// `a[i] = b[i] + c[i]`: fewer than four trips leave at once for the loop as it was. Else eight sums a trip, each lane one
+// trip's own and so in the mode it had, then four if four are left, and the last four, whose sums are read before any
+// is stored, whichever of them have been done.
+private val ADD = raw"""
+    func @add(%a: ptr noalias, %b: ptr noalias, %c: ptr noalias, %n: i32) export effects(reads, writes, control, exposes) file "t.c" {
+        %0 = cmp.sge i32 0, %n
+        if %0 {
+            yield
+        } else {
+            block '0 {
+                %1 = sub.wrap %n, i32 1
+                block {
+                    %2 = cmp.slt %n, i32 4
+                    if %2 {
+                        break
+                    }
+                    %3 = sub.wrap %n, i32 4
+                    %4 = ext.s i64, %3
+                    %5 = shl.mod %4, i64 2
+                    %6 = ptr.add.inbounds %b, %5
+                    %7 = load.indet <4 x i32>, %6, align 4
+                    %8 = ptr.add.inbounds %c, %5
+                    %9 = load.indet <4 x i32>, %8, align 4
+                    %10 = and %1, i32 -8
+                    %11 = cmp.uge %1, i32 8
+                    if %11 {
+                        %12 = loop (%13 = i32 0, %14 = i64 0) -> i32 {
+                            %15 = ptr.add.inbounds %b, %14
+                            %16 = load.indet <8 x i32>, %15, align 4
+                            %17 = ptr.add.inbounds %c, %14
+                            %18 = load.indet <8 x i32>, %17, align 4
+                            %19 = add.poison.s %16, %18
+                            %20 = ptr.add.inbounds %a, %14
+                            store %19, %20, align 4
+                            %21 = add.poison.s %13, i32 8
+                            %22 = cmp.eq %21, %10
+                            if %22 {
+                                break %21
+                            }
+                            %23 = add.wrap %14, i64 32
+                            continue %21, %23
+                        }
+                        yield
+                    }
+                    %24 = and %1, i32 4
+                    %25 = cmp.ne %24, i32 0
+                    if %25 {
+                        %26 = ext.s i64, %10
+                        %27 = shl.mod %26, i64 2
+                        %28 = ptr.add.inbounds %b, %27
+                        %29 = load.indet <4 x i32>, %28, align 4
+                        %30 = ptr.add.inbounds %c, %27
+                        %31 = load.indet <4 x i32>, %30, align 4
+                        %32 = add.poison.s %29, %31
+                        %33 = ptr.add.inbounds %a, %27
+                        store %32, %33, align 4
+                        yield
+                    }
+                    %34 = add.poison.s %7, %9
+                    %35 = ptr.add.inbounds %a, %5
+                    store %34, %35, align 4
+                    break '0
+                }
+                %36 = ext.u i64, %1
+                %37 = shl.mod %36, i64 2
+                loop 'for (%38 = i64 0) {
+                    %39 = ptr.add.inbounds %b, %38
+                    %40 = load.indet i32, %39, align 4
+                    %41 = ptr.add.inbounds %c, %38
+                    %42 = load.indet i32, %41, align 4
+                    %43 = add.poison.s %40, %42
+                    %44 = ptr.add.inbounds %a, %38
+                    store %43, %44, align 4
+                    %45 = cmp.eq %38, %37
+                    if %45 {
+                        break 'for
+                    }
+                    %46 = add.wrap %38, i64 4
+                    continue 'for %46
+                }
+                yield
+            }
+            yield
+        }
+        ret
+    }
+    """
+
+// `s += p[i]`, bytes into an `int`: sixteen partial sums, which the program never makes and which therefore wrap,
+// folded into eight after the loop. Eight more are added where there are, and the lanes are then one sum, from which the loop as
+// it was goes on: a sum's trips are done once.
+private val SUM = raw"""
+    func @sum(%p: ptr, %n: i32) -> i32 export effects(reads, control, exposes) file "t.c" {
+        %0 = cmp.sge i32 0, %n
+        %s = if %0 -> i32 {
+            yield i32 0
+        } else {
+            %1 = block '0 -> i32 {
+                %2, %3 = block -> (i32, i32) {
+                    %4 = cmp.slt %n, i32 8
+                    if %4 {
+                        break i32 0, i32 0
+                    }
+                    %5 = and %n, i32 -16
+                    %6 = cmp.uge %n, i32 16
+                    %7 = if %6 -> <8 x i32> {
+                        %8, %9 = loop (%10 = <16 x i32> [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], %11 = i32 0) -> (<16 x i32>, i32) {
+                            %12 = ext.s i64, %11
+                            %13 = ptr.add.inbounds %p, %12
+                            %14 = load.indet <16 x i8>, %13, align 1
+                            %15 = ext.u <16 x i32>, %14
+                            %16 = add.wrap %10, %15
+                            %17 = add.poison.s %11, i32 16
+                            %18 = cmp.eq %5, %17
+                            if %18 {
+                                break %16, %17
+                            }
+                            continue %16, %17
+                        }
+                        %19 = vec.shuffle %8, %8, [0, 1, 2, 3, 4, 5, 6, 7]
+                        %20 = vec.shuffle %8, %8, [8, 9, 10, 11, 12, 13, 14, 15]
+                        %21 = add.wrap %19, %20
+                        yield %21
+                    } else {
+                        yield <8 x i32> [0, 0, 0, 0, 0, 0, 0, 0]
+                    }
+                    %22 = and %n, i32 8
+                    %23 = cmp.ne %22, i32 0
+                    %24 = if %23 -> <8 x i32> {
+                        %25 = ext.s i64, %5
+                        %26 = ptr.add.inbounds %p, %25
+                        %27 = load.indet <8 x i8>, %26, align 1
+                        %28 = ext.u <8 x i32>, %27
+                        %29 = add.wrap %7, %28
+                        yield %29
+                    } else {
+                        yield %7
+                    }
+                    %30 = and %n, i32 -8
+                    %31 = vec.shuffle %24, %24, [0, 1, 2, 3]
+                    %32 = vec.shuffle %24, %24, [4, 5, 6, 7]
+                    %33 = add.wrap %31, %32
+                    %34 = vec.extract %33, i32 0
+                    %35 = vec.extract %33, i32 1
+                    %36 = add.wrap %35, %34
+                    %37 = vec.extract %33, i32 2
+                    %38 = add.wrap %37, %36
+                    %39 = vec.extract %33, i32 3
+                    %40 = add.wrap %39, %38
+                    %41 = cmp.eq %n, %30
+                    if %41 {
+                        break '0 %40
+                    }
+                    yield %40, %30
+                }
+                %42 = loop 'for (%s.1 = %2, %i = %3) -> i32 {
+                    %43 = ext.s i64, %i
+                    %44 = ptr.add.inbounds %p, %43
+                    %45 = load.indet i8, %44, align 1
+                    %46 = ext.u i32, %45
+                    %s.2 = add.poison.s %s.1, %46
+                    %47 = add.poison.s %i, i32 1
+                    %48 = cmp.sge %47, %n
+                    if %48 {
+                        break 'for %s.2
+                    }
+                    continue 'for %s.2, %47
+                }
+                yield %42
+            }
+            yield %1
+        }
+        ret %s
+    }
+    """
+
+// Sixty-four trips are eight of eight lanes: nothing is tested before them and nothing is left after them, and a loop
+// of eight is written whole (D2592).
+private known() -> string
+    var out = "func @known(%a: ptr) export effects(reads, writes, control, exposes) file \"t.c\" {\n"
+
+    for k in 0..<8
+        val n = k * 4
+
+        out = out + s"    %${n} = ptr.add.inbounds %a, i64 ${k * 32}\n    %${n + 1} = load.indet <8 x i32>, %${n}, align 4\n" +
+            s"    %${n + 2} = mul.poison.s %${n + 1}, <8 x i32> [3, 3, 3, 3, 3, 3, 3, 3]\n" +
+            s"    %${n + 3} = add.poison.s %${n + 2}, <8 x i32> [1, 1, 1, 1, 1, 1, 1, 1]\n    store %${n + 3}, %${n}, align 4\n"
+
+    out + "    ret\n}\n"
+
+@test
+cli_o2_does_loops_in_vectors()
+    val d = dir_with([("t.c", LOOPS)])
+    val r = cmit_in(d, ["--emit-ir", "-O2", "t.c"])
+
+    assert_eq(r.err, "")
+    assert_eq(r.code, 0)
+    assert_eq(lines_of(r.out, "add"), ADD)
+    assert_eq(lines_of(r.out, "sum"), SUM)
+    assert_eq(lines_of(r.out, "known"), known())
+
+    // The order of a float sum is the program's (D2571).
+    assert(!lines_of(r.out, "fsum").contains(" x f32>"))
+
+    // At `-O1` there is no vector.
+    val one = cmit_in(d, ["--emit-ir", "-O1", "t.c"]).out
+
+    for name in ["add", "sum", "known"]
+        assert(lines_of(one, name) != "" && !lines_of(one, name).contains(" x i32>"))
+
+    // 189 * 3 + 1, two sums past what `known` changes, one past what `add` does, and 3 * (0 + … + 66) with none wrapped.
+    for flag in ["-O0", "-O1", "-O2"]
+        assert_eq(cmit_in(d, [flag, "t.c", "-o", "p"]).code, 0)
+        assert_eq(run_tool(d + "/p", []), "exit 0\n568 192 198 0 6633\n")
+
+    remove_dir_all(d).unwrap()
+end cli_o2_does_loops_in_vectors
+
+// Loops of every number of trips about a vector's, over arrays that meet at every distance either way, and what else could
+// tell: a counter that wraps, no trip and fewer than none, a volatile access, and floats in their order. What each writes and answers is
+// hashed, and the hash is the same without vectors.
+private val MEETING = "int printf(const char *f, ...);\n" +
+    "static void add(int *a, int *b, int *c, int n) { for (int i = 0; i < n; i++) a[i] = b[i] + c[i]; }\n" +
+    "static void bytes(signed char *a, signed char *b, signed char *c, int n) { for (int i = 0; i < n; i++) a[i] = b[i] - c[i]; }\n" +
+    "static void longs(long *a, long *b, long *c, int n) { for (int i = 0; i < n; i++) a[i] = b[i] ^ c[i]; }\n" +
+    "static void wraps(int *a, int *b, int *c, int n) { unsigned e = (unsigned)(n < 0 ? 0 : n) - 3u; for (unsigned i = -3u; i != e; i++) *a++ = *b++ + 1; }\n" +
+    "static void two(int *a, int *b, int *c, int n) { for (int i = 0; i < n; i++) { a[i + 1] = b[i]; a[i] = c[i]; } }\n" +
+    "static void widen(int *a, signed char *b, int *c, int n) { for (int i = 0; i < n; i++) a[i] = b[i]; }\n" +
+    "static void seen(volatile int *a, int *b, int *c, int n) { for (int i = 0; i < n; i++) a[i] = b[i]; }\n" +
+    "static void after(int *a, int *b, int *c, int n) { for (int i = 0; i < n; i++) { a[i] = 5; c[i] = b[i]; } }\n" +
+    "static int sum(int *a, int n) { unsigned s = 9; for (int i = 0; i < n; i++) s += a[i]; return s; }\n" +
+    "static int most(int *a, int n) { int s = -9; for (int i = 0; i < n; i++) if (a[i] > s) s = a[i]; return s; }\n" +
+    "static int least(signed char *a, int n) { signed char s = 100; for (int i = 0; i < n; i++) if (a[i] < s) s = a[i]; return s; }\n" +
+    "static int bits(int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s |= a[i] & 65793; return s; }\n" +
+    "static int floats(int *a, int n) { float s = 0; for (int i = 0; i < n; i++) s += (float)(a[i] & 1023) * 0.1f; return (int)(s * 64); }\n" +
+    "static long at[300];\nstatic unsigned h = 5381;\n" +
+    "static void fill(void) { unsigned r = 1; for (int i = 0; i < 300; i++) { r = r * 1103515245u + 12345u; at[i] = (long)(r >> 3) * 1000003; } }\n" +
+    "static void hash(void) { for (int i = 0; i < 300; i++) h = h * 33 + (unsigned)(at[i] ^ at[i] >> 32); }\n" +
+    "int main(void) {\n    static const int apart[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 36};\n    typedef void F(void *, void *, void *, int);\n" +
+    "    F *fs[] = {(F *)add, (F *)bytes, (F *)longs, (F *)wraps, (F *)two, (F *)widen, (F *)seen, (F *)after};\n    static const int sizes[] = {4, 1, 8, 4, 4, 4, 4, 4};\n" +
+    "    for (int k = 0; k < 8; k++) {\n        for (int n = -2; n <= 36; n++)\n            for (int d = 0; d < 14; d++)\n                for (int s = -1; s <= 1; s += 2) {\n" +
+    "                    char *m = (char *)(at + 120);\n                    fill();\n                    fs[k](m, m + s * sizes[k] * apart[d], m + 400 * (d & 1) - s * sizes[k] * apart[13 - d], n);\n                    hash();\n                }\n" +
+    "        printf(\"%u \", h);\n    }\n    fill();\n    for (int n = -2; n <= 200; n++)\n        h = h * 31 + sum((int *)at, n) + 3 * most((int *)at, n) + 5 * least((signed char *)at, n) + 7 * bits((int *)at, n) + 11 * floats((int *)at, n);\n" +
+    "    printf(\"%u\\n\", h);\n    return 0;\n}\n"
+
+@test(timeout: 200000)
+cli_vectors_do_what_the_loops_do_natively()
+    val d = dir_with([("m.c", MEETING)])
+
+    for flag in ["-O0", "-O1", "-O2"]
+        assert_eq(cmit_in(d, [flag, "m.c", "-o", s"p${flag}"]).code, 0)
+
+    val want = run_tool(d + "/p-O0", [])
+
+    // As clang has them.
+    assert_eq(want, "exit 0\n3152447813 3590634989 3339746164 1715491335 208159270 1584495269 2048306149 3182727228 4094164071\n")
+    assert_eq(run_tool(d + "/p-O1", []), want)
+    assert_eq(run_tool(d + "/p-O2", []), want)
+
+    // All but the volatile one and the floats' are done in vectors.
+    val ir = cmit_in(d, ["--emit-ir", "-O2", "m.c"]).out
+
+    for name in ["add", "bytes", "longs", "wraps", "two", "widen", "after"]
+        assert(lines_of(ir, name).contains(" x i"))
+
+    assert(lines_of(ir, "seen") != "" && !lines_of(ir, "seen").contains(" x i"))
+    remove_dir_all(d).unwrap()
+end cli_vectors_do_what_the_loops_do_natively

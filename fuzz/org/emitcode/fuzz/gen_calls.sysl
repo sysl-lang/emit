@@ -1,0 +1,204 @@
+module org.emitcode.fuzz
+
+import sysl.buf.{Buf, buf}
+
+// Functions that call themselves (D2747), which `selfcalls` makes loops of. The last parameter says how many more
+// calls may be made: whoever calls the function passes at most `Sig.deep`, the function passes itself less, and at 0 it
+// calls nothing, so the calls end however the rest of the program goes.
+//
+// What stands between a call and the `ret` is what decides whether it is another trip: nothing, a join of the
+// answer with another number, or something no trip may be made of, a store after the call or joins of two kinds.
+
+// A loop of two to four trips round one of two to six, known, that calls a function that only computes on the inner
+// one's counter and on what the outer one does not change, and adds up its answers: what `unroll` writes a trip at a
+// time, so that each call is made once.
+table_stmt(g: *Gen)
+    var pure: Buf[usize] = buf()
+
+    for k in (g.fi + 1)..<g.sigs.len()
+        if g.sigs[k].pure then pure.push(k)
+
+    val j = pure[usize(g.below(u64(pure.len())))]
+    val s = g.sigs[j]
+    val (t, rt, w) = (s.params[0], s.results[0], TInt(64))
+    val fixed = g.pick_clean(t)
+
+    // `v` from 0 up by 1 to `most`, tested at the bottom, with a sum `acc` carried from `from`.
+    val loop_of = (most: u64, t: Ty, rt: Ty, from: Arg, body: &Fn(Arg, Arg) -> Arg) ->
+        val i = g.fresh(t)
+        val acc = g.fresh(rt)
+        val label = g.label("t")
+        val r = Region(two_vals(i, acc), buf())
+        val saved = g.enter(r)
+        val sum = body(AVal(i), AVal(acc))
+        val next = g.def2(t, false, "add.wrap {0}, {1}", AVal(i), int_const(int_bits(t), 1))
+        val done = g.def2(TInt(1), false, "cmp.eq {0}, {1}", next, int_const(int_bits(t), u128(most)))
+        val arm = Region(buf(), buf())
+        val saved_arm = g.enter(arm)
+
+        g.emit(op(buf(), s"break '${label} {*}", buf(), one(sum)))
+        g.leave(saved_arm)
+        g.emit(Inst(KIf, buf(), g.weights(2), buf(), one(done), buf(), one_region(arm), ""))
+        g.emit(op(buf(), s"continue '${label} {*}", buf(), two(next, sum)))
+        g.leave(saved)
+
+        val out = g.fresh(rt)
+
+        g.emit(Inst(KLoop, one_val(out), "", buf(), two(int_const(int_bits(t), 0), from), buf(), one_region(r), label))
+        AVal(out)
+    val inner = 2 + g.below(5)
+    val outer = 2 + g.below(3)
+
+    g.called[j] += g.times * inner * outer
+
+    val out = loop_of(outer, w, rt, int_const(int_bits(rt), 0), (n: Arg, all: Arg) ->
+        loop_of(inner, t, rt, all, (i: Arg, acc: Arg) ->
+            val x = g.fresh(rt)
+
+            g.emit(op(one_val(x), s"call @${s.name}({*})", buf(), if g.chance(50) then two(i, fixed) else two(fixed, i)))
+            g.def2(rt, false, "add.wrap {0}, {1}", acc, AVal(x))))
+
+    out match
+        AVal(v) -> g.scope.push(Avail(v, false))
+        _ -> ()
+end table_stmt
+
+private val JOINS: [10]string = ["add.wrap", "add.wrap", "add.wrap", "mul.wrap", "xor", "and", "or", "min.s", "max.u", "sub.wrap"]
+
+// The body of function `s`, whose parameters are `ps`, to its end.
+self_calling(g: *Gen, s: Sig, ps: Buf[Val])
+    val left = ps[ps.len() - 1]
+    val n = int_bits(left.ty)
+
+    // Two calls each time are made on one less and on two less, so both are above nothing.
+    val twice = s.deep <= 7 && g.chance(35)
+    val done = g.def2(TInt(1), false, "cmp.ule {0}, {1}", AVal(left), int_const(n, if twice then 1 else 0))
+    val r = Region(buf(), buf())
+    val saved = g.enter(r)
+
+    if g.chance(40) then g.some()
+
+    g.finish_helper(s)
+    g.leave(saved)
+    g.emit(Inst(KIf, buf(), g.weights(2), buf(), one(done), buf(), one_region(r), ""))
+    g.stmts(g.left)
+
+    val one_result = s.results.len() == 1 && int_bits(s.results[0]) > 0
+
+    // Called in one arm alone, the answer goes to the `ret` through a result.
+    if !twice && g.chance(20)
+        arm_calls(g, s, ps, left)
+        return
+
+    val first = call_self(g, s, ps, left, 1)
+
+    if !one_result
+        // An effect of its own after the call, which a trip would do too early.
+        if g.chance(20) then g.some()
+
+        ret_self(g, s, first)
+        return
+
+    val t = s.results[0]
+    val kind = JOINS[usize(g.below(10))]
+    var out = AVal(first[0])
+
+    for _ in 0..<g.below(3)
+        out = join(g, t, kind, out, g.pick_clean(t))
+
+    if twice then out = join(g, t, kind, out, AVal(call_self(g, s, ps, left, 2)[0]))
+
+    if g.chance(12) then g.some()
+
+    // One of another kind now and then.
+    if g.chance(12) then out = join(g, t, JOINS[usize(g.below(10))], out, g.pick_clean(t))
+
+    g.emit(op(buf(), "ret {*}", buf(), one(out)))
+end self_calling
+
+// `a` and `b` joined, in either order where that says the same.
+private join(g: *Gen, t: Ty, kind: string, a: Arg, b: Arg) -> Arg =
+    if kind != "sub.wrap" && g.chance(40) then g.def2(t, false, kind + " {0}, {1}", b, a) else g.def2(t, false, kind + " {0}, {1}", a, b)
+
+// A call `s` makes of itself with `less` less left: its results, in scope.
+private call_self(g: *Gen, s: Sig, ps: Buf[Val], left: Val, less: u32) -> Buf[Val]
+    val n = int_bits(left.ty)
+    val rest = g.def2(left.ty, false, if g.chance(50) then "sub.poison.u {0}, {1}" else "sub.wrap {0}, {1}", AVal(left), int_const(n, u128(less)))
+    var xs: Buf[Arg] = buf()
+
+    for k in 0..<(ps.len() - 1)
+        // A pointer is passed on; a number as it came, half the time, or as any other.
+        xs.push(if ps[k].ty == TPtr || g.chance(50) then AVal(ps[k]) else g.pick_clean(ps[k].ty))
+
+    xs.push(rest)
+
+    var rs: Buf[Val] = buf()
+
+    for t in s.results
+        rs.push(g.fresh(t))
+
+    g.emit(op(rs, s"call @${s.name}({*})", buf(), xs))
+
+    for r in rs
+        g.scope.push(Avail(r, false))
+
+    rs
+end call_self
+
+private ret_self(g: *Gen, s: Sig, rs: Buf[Val])
+    var out: Buf[Arg] = buf()
+
+    for r in rs
+        out.push(AVal(r))
+
+    g.emit(op(buf(), "ret {*}", buf(), out))
+
+// `if c { r = call; yield r } else { yield x }`, then `ret`.
+private arm_calls(g: *Gen, s: Sig, ps: Buf[Val], left: Val)
+    val c = g.cond()
+    var arms: Buf[Region] = buf()
+    var mp: Buf[bool] = buf()
+
+    for _ in s.results
+        mp.push(false)
+
+    val called = Region(buf(), buf())
+    val saved = g.enter(called)
+    val rs = call_self(g, s, ps, left, 1)
+    var out: Buf[Arg] = buf()
+
+    for r in rs
+        out.push(AVal(r))
+
+    g.emit(op(buf(), "yield {*}", buf(), out))
+    g.leave(saved)
+
+    val other = Region(buf(), buf())
+    val saved_other = g.enter(other)
+    var vs: Buf[Arg] = buf()
+
+    for t in s.results
+        vs.push(g.pick_clean(t))
+
+    g.emit(op(buf(), "yield {*}", buf(), vs))
+    g.leave(saved_other)
+
+    // Which arm calls.
+    if g.chance(50)
+        arms.push(called)
+        arms.push(other)
+    else
+        arms.push(other)
+        arms.push(called)
+
+    val mark = g.scope.len()
+
+    g.finish_region(KIf, s.results.copy(), mp, one(c), arms, "")
+
+    var given: Buf[Val] = buf()
+
+    for k in mark..<g.scope.len()
+        given.push(g.scope[k].v)
+
+    ret_self(g, s, given)
+end arm_calls

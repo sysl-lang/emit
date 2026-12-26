@@ -1,0 +1,499 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fenv.{RoundingMode, NearestEven, Upward, Downward, TowardZero}
+import sysl.math.bigint.BigInt
+import sh.sysl.parsing.Span
+
+// The C syntax tree.
+//
+// **It mirrors the syntax, not the types.** A declarator is kept the way C writes it — `*p[3]` is a
+// pointer declarator around an array declarator around the name — so the printer can write back what
+// was read and the type checker, which reads declarators inside out, has the shape the standard
+// describes. Every node carries the span it was read from. A node a parse error left behind is a
+// `Bad` variant, so the tree keeps its shape and the parse goes on.
+//
+// Operators are their spellings (`"+="`, `"->"`), which is what both the printer and a diagnostic
+// want.
+
+// -- expressions ----------------------------------------------------------------------------------
+
+struct Expr
+    span: Span
+    kind: &ExprKind
+end Expr
+
+enum ExprKind
+    Name(name: string)
+    // An integer constant: its spelling (suffix included) and its value, at any width (a `wb` one may
+    // pass 64 bits).
+    IntLit(text: string, value: BigInt)
+    FloatLit(text: string)
+    // A character constant: its spelling and its value.
+    CharLit(text: string, value: u64)
+    // C23's `true` or `false` (§6.4.4.6), a constant of type `bool`.
+    BoolLit(value: bool)
+    // C23's `nullptr` (§6.4.4.6): the null pointer constant of type `nullptr_t`.
+    NullptrLit
+    // A string literal, adjacent literals joined: its bytes, without the terminating NUL. How its
+    // elements are stored is `enc`: a `u` one (an array of `char16_t`) holds 16-bit code units, a `U` one
+    // (`char32_t`) 32-bit ones and an `L` one units as wide as the target's `wchar_t`, each low byte
+    // first.
+    StrLit(bytes: Buf[u8], enc: StrEnc)
+    // A prefix operator: `- + ! ~ * & ++ --`.
+    Unary(op: string, operand: Expr)
+    // A postfix `++` or `--`.
+    Postfix(op: string, operand: Expr)
+    // A binary operator, the comma among them.
+    Binary(op: string, left: Expr, right: Expr)
+    // `=` or a compound assignment.
+    Assign(op: string, target: Expr, value: Expr)
+    Cond(test: Expr, yes: Expr, no: Expr)
+    // GNU's `test ?: no`: `test ? test : no` with `test` evaluated once. `colon` is where its `:` is.
+    CondOmitted(test: Expr, no: Expr, colon: Span)
+    Cast(ty: TypeName, operand: Expr)
+    SizeofExpr(operand: Expr)
+    SizeofType(ty: TypeName)
+    // `_Alignof(type)` (C11 §6.5.3.4).
+    AlignofType(ty: TypeName)
+    // `__builtin_offsetof(type, m.n[i])`: the member designator as `.m`, `.n` and `[i]` in turn,
+    // the first always a member.
+    Offsetof(ty: TypeName, path: Buf[Designator])
+    // `__builtin_va_arg(ap, type)`, what `stdarg.h`'s `va_arg` is. The other `va_` builtins take no
+    // type name, so they are calls of their names.
+    VaArg(ap: Expr, ty: TypeName)
+    Call(callee: Expr, args: Buf[Expr])
+    Index(base: Expr, index: Expr)
+    // `base.name`, or `base->name` when `arrow`.
+    Member(base: Expr, name: string, arrow: bool)
+    // `(type){ … }`.
+    CompoundLit(ty: TypeName, init: Init)
+    // `_Generic(control, type: e, …, default: e)` (C11 §6.5.1.1): the associations in the order
+    // written.
+    Generic(control: Expr, assocs: Buf[GenericAssoc])
+    // GNU's statement expression `({ … })` (D830): the compound statement `body`, whose value is its
+    // last expression statement's.
+    StmtExpr(body: Stmt)
+    // GNU's `&&label` (D2460): the address of a label of the function it is in. `at` is the label's name.
+    LabelAddr(label: string, at: Span)
+    Bad
+end ExprKind
+
+expr(span: Span, kind: ExprKind) -> Expr = Expr(span, kind)
+
+// One association of a generic selection: its type name, none for `default`, and its expression.
+// `span` is the type name's, or the `default` keyword's.
+struct GenericAssoc
+    span: Span
+    ty: Option[TypeName]
+    value: Expr
+end GenericAssoc
+
+// -- declarations ---------------------------------------------------------------------------------
+
+// The type specifier of a declaration.
+enum BaseType
+    // The keywords, in a canonical order: `"unsigned long"`, `"long double"`, `"_Bool"`, `"void"`.
+    Builtin(words: string)
+    TypedefName(name: string)
+    // `struct tag` or `union tag`, with its members when it is a definition. `tag` is `""` for an
+    // anonymous one.
+    Record(is_union: bool, tag: string, members: Option[Buf[MemberDecl]])
+    // `enum tag`, with its enumerators when it is a definition, and the underlying type C23 lets it
+    // fix (§6.7.2.2), `enum tag : unsigned char`, when one is written (D810).
+    EnumType(tag: string, items: Option[Buf[Enumerator]], under: Option[&TypeName])
+    // The atomic type specifier `_Atomic ( type-name )` (C11 §6.7.2.4); `span` is the keyword's.
+    AtomicOf(ty: &TypeName, span: Span)
+    // GNU's `__typeof__ ( type-name )` and `__typeof__ ( expression )`, C23's `typeof` (D769): the
+    // type named, or the expression's type, which is evaluated only when that type is variably
+    // modified (§6.7.3.6p4). `unqual` is `typeof_unqual`, which drops every qualifier.
+    TypeofType(ty: &TypeName, unqual: bool)
+    TypeofExpr(value: Expr, unqual: bool)
+    // C23's `auto` with no type specifier (§6.7.10): the type each declarator's initializer gives it.
+    AutoType
+    // C23's bit-precise integer type `_BitInt ( width )` (§6.7.3.1), `unsigned` when that is written
+    // beside it; `span` is the keyword's.
+    BitIntOf(unsigned: bool, width: Expr, span: Span)
+    // No type specifier was written, which C99 does not allow; already reported.
+    NoType
+end BaseType
+
+// Storage class, function specifier, qualifiers and type specifier: everything before the declarators.
+struct Specs
+    span: Span
+    // `""`, `"typedef"`, `"extern"`, `"static"`, `"auto"` or `"register"`.
+    storage: string
+    inline: bool
+    is_const: bool
+    is_volatile: bool
+    is_restrict: bool
+    base: BaseType
+    // Where the storage class, `inline`, the first `const` and the first `volatile` were written,
+    // when they were.
+    storage_span: Span
+    inline_span: Span
+    const_span: Span
+    volatile_span: Span
+    // `_Noreturn` (C11 §6.7.4), and where its first was written.
+    noreturn: bool
+    noreturn_span: Span
+    // Each alignment specifier, in order (C11 §6.7.5).
+    aligns: Buf[AlignSpec]
+    // The `_Atomic` qualifier (C11 §6.7.3), and where its first was written.
+    is_atomic: bool = false
+    atomic_span: Span = Span(0, 0)
+    // `_Thread_local` (C11 §6.7.1), a storage class that may go with `static` or `extern`, and where it
+    // was written.
+    thread_local: bool = false
+    thread_span: Span = Span(0, 0)
+    // The GNU attributes written among the specifiers, which appertain to what is declared (D766).
+    attrs: Buf[Attr] = buf()
+    // The attributes of the struct, union or enum the specifiers name: those between its keyword and
+    // its tag and those right after its `}`; and the largest alignment `#pragma pack` let a member have
+    // where a struct or union was named, 0 for none (D768).
+    record_attrs: Buf[Attr] = buf()
+    pack: u64 = 0
+    // C23's `constexpr` (§6.7.2), a storage-class specifier that stands alone or beside `auto`,
+    // `register` or `static` (`storage` keeps that one), and where it was written.
+    is_constexpr: bool = false
+    constexpr_span: Span = Span(0, 0)
+    // The typedef name, or the tag of the struct, union or enum, the specifiers name: where a use of a
+    // deprecated one is reported (§6.7.13.3).
+    name_span: Span = Span(0, 0)
+    // Whether `#pragma ms_struct` was on where a struct or union was named (D2490).
+    ms: bool = false
+    // Whether GNU's `__auto_type` was written, which makes `base` `AutoType` in every edition (D2663),
+    // and where.
+    gnu_auto: bool = false
+    gnu_auto_span: Span = Span(0, 0)
+    // The first token of the type specifier, whatever stands before it.
+    base_span: Span = Span(0, 0)
+end Specs
+
+// One attribute of a GNU `__attribute__((…))` list (D766): its name as written, where it was written,
+// and its arguments, each the preprocessing tokens between two commas, read as the attribute needs
+// them (`dialect.sysl`'s `attr_use`).
+struct Attr
+    name: string
+    span: Span
+    args: Buf[Buf[Token]]
+    // The argument of `aligned(n)`, `constructor(n)` or `destructor(n)`, read by the parser as a constant
+    // expression where the attribute was written, so a typedef name in it is the one in scope there.
+    value: Option[Expr] = None
+    // The argument of `section("…")` (D834) when it is one narrow string literal, adjacent ones joined.
+    text: Option[string] = None
+    // The prefix of a `[[prefix::name]]` attribute as written (`gnu`, `__gnu__`), empty for none and for
+    // every GNU `__attribute__` (D1860).
+    prefix: string = ""
+    // Whether it was written in `[[ ]]` (C23 §6.7.13.2) and not in `__attribute__((…))`. An unprefixed
+    // one is then one of the standard attributes or unknown: the GNU names are `gnu::`'s.
+    std_syntax: bool = false
+    // What the attribute was written on, which decides which standard attributes may appear (D1860).
+    slot: AttrSlot = AttrSlot.Entity
+    // Whether the name was followed by parentheses, `deprecated()` having them with no argument.
+    parens: bool = false
+    // The arguments of `nonnull(m, n, …)`, each read as `value` is.
+    values: Buf[Expr] = buf()
+end Attr
+
+// Whether `a` is the `fallthrough` attribute: `[[fallthrough]]`, `[[gnu::fallthrough]]` and
+// `[[clang::fallthrough]]`, or GNU's `__attribute__((fallthrough))`.
+is_fallthrough(a: Attr) -> bool =
+    attr_name(a.name) == "fallthrough" && (a.prefix == "" || attr_name(a.prefix) == "gnu" || attr_name(a.prefix) == "clang")
+
+// Where a `[[ ]]` attribute-specifier was written, as far as which standard attributes it admits.
+enum AttrSlot
+    // On a declaration, a declarator's name, a member, a parameter, an enumerator, a tag or a label:
+    // what the attribute appertains to is an entity.
+    Entity
+    // After a type specifier, a pointer's `*`, or a function or array declarator: it appertains to a
+    // type (§6.7.13.2p4).
+    Type
+    // At the start of a statement that is not a declaration: it appertains to the statement.
+    Statement
+end AttrSlot
+
+// `_Alignas(type)` or `_Alignas(constant-expression)`.
+struct AlignSpec
+    span: Span
+    ty: Option[TypeName]
+    value: Option[Expr]
+end AlignSpec
+
+// `_Static_assert(condition, message)` (C11 §6.7.10): a declaration, a member declaration or the first
+// clause of a `for`. `message` is the string literal, absent where none was written.
+struct StaticAssert
+    span: Span
+    cond: Expr
+    message: Option[Expr]
+end StaticAssert
+
+// `const`, `volatile`, `restrict` and `_Atomic` on a type, a pointer or an array parameter. `_Atomic`
+// designates an atomic type (C11 §6.2.5p27): unlike the other three it may change the size and the
+// alignment (`c17.md` § 3.2), so it is part of a type's identity wherever a type's outermost
+// qualifiers are set aside (D500).
+struct Quals
+    is_const: bool
+    is_volatile: bool
+    is_restrict: bool
+    is_atomic: bool = false
+
+    any(self) -> bool = self.is_const || self.is_volatile || self.is_restrict || self.is_atomic
+end Quals
+
+no_quals() -> Quals = Quals(false, false, false)
+
+struct Decl
+    span: Span
+    kind: &DeclKind
+    // An assembler label after the declarator, `__asm("_name")`: the symbol as written, the target's
+    // prefix still on it (D770); `None` where none was written. And the attributes written after it.
+    label: Option[string] = None
+    label_span: Span = Span(0, 0)
+    attrs: Buf[Attr] = buf()
+end Decl
+
+// A declarator, as written.
+enum DeclKind
+    // The name, or `""` in an abstract declarator.
+    DName(name: string)
+    // `* quals inner`.
+    DPointer(quals: Quals, inner: Decl)
+    // `inner [ static quals size ]`; `size` is absent for `[]` and for `[*]`, whose `[` is at `star`
+    // (§6.7.5.2p4: a variable-length array of unspecified size, in a prototype alone).
+    DArray(inner: Decl, quals: Quals, is_static: bool, size: Option[Expr], star: Option[Span])
+    // `inner ( params )`. `prototype` is false for `()`, which says nothing about the parameters;
+    // `(void)` is a prototype with no parameters. Parameters with `prototype` false are an identifier
+    // list (§6.7.5.3p3): each an `int` named as written until a definition's declaration list gives it
+    // its specifiers and declarator (§6.9.1p6).
+    DFunc(inner: Decl, params: Buf[Param], variadic: bool, prototype: bool)
+end DeclKind
+
+decl(span: Span, kind: DeclKind) -> Decl = Decl(span, kind)
+
+// One parameter of a prototype: `const char *s`, or `int` with no name; or a name of an identifier
+// list, with the declaration that gives it its type.
+struct Param
+    span: Span
+    specs: Specs
+    decl: Decl
+end Param
+
+// A type with no name declared: what a cast, `sizeof` and a compound literal name.
+struct TypeName
+    span: Span
+    specs: Specs
+    decl: Decl
+end TypeName
+
+// One declarator of a struct member, with its bit-field width if it has one.
+struct MemberDeclarator
+    decl: Option[Decl]
+    width: Option[Expr]
+end MemberDeclarator
+
+// One member declaration of a struct or union. A `_Static_assert` is one with `assertion`, its
+// specifiers empty and no declarators.
+struct MemberDecl
+    span: Span
+    specs: Specs
+    items: Buf[MemberDeclarator]
+    assertion: Option[StaticAssert] = None
+end MemberDecl
+
+// One enumerator, with its value if one is written.
+struct Enumerator
+    span: Span
+    name: string
+    value: Option[Expr]
+    // The attributes written between its name and its value (§6.7.13.2).
+    attrs: Buf[Attr] = buf()
+end Enumerator
+
+struct Init
+    span: Span
+    kind: &InitKind
+end Init
+
+enum InitKind
+    IExpr(value: Expr)
+    // `{ … }`, each item possibly designated.
+    IList(items: Buf[InitItem])
+    // `{ … }` holding only the bytes `#embed` read. The checker keeps it for an array of a character
+    // type they fit, and writes it out as an `IList` of constants for any other object (D1961).
+    IEmbed(data: Buf[u8])
+end InitKind
+
+// One item of a brace-enclosed initializer.
+struct InitItem
+    designators: Buf[Designator]
+    init: Init
+end InitItem
+
+// `.name` or `[index]`, before the `=` of a designated initializer.
+enum Designator
+    // `.name`, with where the name was written.
+    Field(name: string, at: Span)
+    At(index: Expr)
+    // GNU's `[first ... last]`, every element from `first` to `last`, with where the `...` was written.
+    Range(first: Expr, last: Expr, dots: Span)
+end Designator
+
+// The `... last` of GNU's `case first ... last:`, with where the `...` was written.
+struct CaseEnd
+    value: Expr
+    dots: Span
+end CaseEnd
+
+// One declarator of a declaration and its initializer.
+struct InitDeclarator
+    decl: Decl
+    init: Option[Init]
+end InitDeclarator
+
+// A declaration: specifiers and any number of declarators (`struct s { int x; };` has none). A
+// `_Static_assert` is one with `assertion`, its specifiers empty and no declarators.
+struct Declaration
+    span: Span
+    specs: Specs
+    items: Buf[InitDeclarator]
+    assertion: Option[StaticAssert] = None
+end Declaration
+
+// -- statements -----------------------------------------------------------------------------------
+
+struct Stmt
+    span: Span
+    kind: &StmtKind
+    // For the statement `[[fallthrough]];` (or GNU's `__attribute__((fallthrough));`): where the
+    // attribute's name was written (§6.7.13.6). Its kind is the empty statement.
+    fall: Option[Span] = None
+end Stmt
+
+enum StmtKind
+    Compound(items: Buf[BlockItem])
+    // An expression statement; `None` is the empty statement `;`.
+    ExprStmt(value: Option[Expr])
+    If(test: Expr, yes: Stmt, no: Option[Stmt])
+    Switch(value: Expr, body: Stmt)
+    While(test: Expr, body: Stmt)
+    DoWhile(body: Stmt, test: Expr)
+    For(init: ForInit, test: Option[Expr], step: Option[Expr], body: Stmt)
+    Goto(label: string)
+    // GNU's `goto *e;` (D2460): to the label whose address `e` is.
+    GotoStar(target: Expr)
+    Continue
+    Break
+    Return(value: Option[Expr])
+    Labeled(label: string, body: Stmt)
+    Case(value: Expr, last: Option[CaseEnd], body: Stmt)
+    Default(body: Stmt)
+    // A standard pragma at the start of a compound statement, before every declaration and statement
+    // of it (C17 §6.10.6p2, §7.6.1p2): it holds until the compound statement ends.
+    Pragma(p: StdcPragma)
+    BadStmt
+end StmtKind
+
+// The standard pragmas (C17 §6.10.6p2).
+enum PragmaName
+    // `FENV_ACCESS` (§7.6.1): whether the program reads the flags or runs in another rounding mode.
+    PnFenvAccess
+    // `FP_CONTRACT` (§7.12.2): whether a product may be fused into a sum.
+    PnFpContract
+    // `CX_LIMITED_RANGE` (§7.3.4): whether complex arithmetic may use the textbook formulas.
+    PnCxLimitedRange
+    // `FENV_ROUND` (C23 §7.6.2): the mode the operations in its scope round in.
+    PnFenvRound
+
+enum PragmaState
+    PsOn
+    PsOff
+    PsDefault
+    // The states of `FENV_ROUND`: the mode in force as the program runs, or one of the constant modes.
+    PsDynamic
+    PsToNearest
+    PsUpward
+    PsDownward
+    PsTowardZero
+end PragmaState
+
+struct StdcPragma
+    span: Span
+    name: PragmaName
+    state: PragmaState
+
+// The spelling of a pragma's name, as its diagnostics write it.
+pragma_name_text(n: PragmaName) -> string = n match
+    PnFenvAccess -> "FENV_ACCESS"
+    PnFpContract -> "FP_CONTRACT"
+    PnCxLimitedRange -> "CX_LIMITED_RANGE"
+    PnFenvRound -> "FENV_ROUND"
+
+pragma_state_text(s: PragmaState) -> string = s match
+    PsOn -> "ON"
+    PsOff -> "OFF"
+    PsDefault -> "DEFAULT"
+    PsDynamic -> "FE_DYNAMIC"
+    PsToNearest -> "FE_TONEAREST"
+    PsUpward -> "FE_UPWARD"
+    PsDownward -> "FE_DOWNWARD"
+    PsTowardZero -> "FE_TOWARDZERO"
+
+// The state `pragma_state_text` spells as `text`.
+pragma_state(text: string) -> Option[PragmaState]
+    for s in [PsOn, PsOff, PsDefault, PsDynamic, PsToNearest, PsUpward, PsDownward, PsTowardZero]
+        if pragma_state_text(s) == text then return Some(s)
+
+    None
+
+// The constant rounding mode `s` establishes; `None` for `FE_DYNAMIC`, and for a switch.
+constant_round(s: PragmaState) -> Option[RoundingMode] = s match
+    PsToNearest -> Some(NearestEven)
+    PsUpward -> Some(Upward)
+    PsDownward -> Some(Downward)
+    PsTowardZero -> Some(TowardZero)
+    _ -> None
+
+stmt(span: Span, kind: StmtKind) -> Stmt = Stmt(span, kind)
+
+enum BlockItem
+    BDecl(d: Declaration)
+    BStmt(s: Stmt)
+end BlockItem
+
+enum ForInit
+    NoInit
+    InitExpr(value: Expr)
+    InitDecl(d: Declaration)
+end ForInit
+
+// -- the translation unit -------------------------------------------------------------------------
+
+struct FuncDef
+    span: Span
+    specs: Specs
+    decl: Decl
+    body: Stmt
+end FuncDef
+
+enum External
+    ExtDecl(d: Declaration)
+    ExtFunc(f: FuncDef)
+    // A standard pragma outside every external declaration: it holds until another of its name, or
+    // the end of the translation unit.
+    ExtPragma(p: StdcPragma)
+end External
+
+struct Unit
+    items: Buf[External]
+    // Attributes written where none of them changes anything — after a pointer's `*`, before a
+    // statement — each still checked, so a refused one is refused there too (D766).
+    loose_attrs: Buf[Attr] = buf()
+    // Each name a `#pragma weak` gave (D2493).
+    weak_names: Buf[WeakName] = buf()
+    // Each function name written in parentheses of its own and then called, `(sin)(x)`, by identity: the
+    // call is of the function and never of a macro (C17 §7.1.4), so no constant rounding mode bears on
+    // it (C23 §7.6.2p4).
+    plain_callees: Map[&ExprKind, bool] = map()
+end Unit

@@ -1781,7 +1781,7 @@ form's cost and its size, and the growth budget; the graph and the rules are the
 - `CodegenOptions` (D195) gains `opt: OptLevel` (`O0`, `O1`, `O2`; the default is `O0`, as
   clang's is), `prefer: Speed | Size`, and `profile: Option[…]`. It already travels through the `Backend` seam (D186), whose three methods
   do not change.
-- The optimiser is one workspace member, `opt/` (module `sh.sysl.emit.opt`), independent of any
+- The optimiser is one workspace member, `opt/` (module `org.emitcode.opt`), independent of any
   target. It takes a module and a view of the target description: the rule table, the cost
   table and the legal table. A client with no target (an IR-to-IR tool, a test) passes a generic
   view with unit costs.

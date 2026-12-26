@@ -1,0 +1,549 @@
+module org.emitcode.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.BigInt
+import sysl.slices.contains
+import sh.sysl.parsing.Span
+
+// Statements (C99 §6.8): conditions, `break` and `continue` inside what they leave, `case` and
+// `default` inside a `switch` and its case values distinct, `return` against the function's type,
+// and every `goto` to a label of the function.
+
+impl Checker
+    // The items of a compound statement, at whose end the rounding mode is again the one outside it.
+    block_items(*self, items: Buf[BlockItem])
+        val round = self.round
+
+        for i in 0..<items.len()
+            items[i] match
+                BDecl(d) -> self.declaration(d, false)
+                BStmt(s) -> self.statement(s)
+
+        self.round = round
+    end block_items
+
+    statement(*self, s: Stmt)
+        s.kind match
+            Compound(items) ->
+                val vms = self.vm_scope.len()
+
+                self.names.open()
+                self.tags.open()
+                self.block_items(items)
+                self.tags.close()
+                self.names.close()
+                self.vm_scope.truncate(vms)
+            ExprStmt(value) -> value match
+                Some(e) ->
+                    val _ = self.expr(e)
+
+                    self.discarded(e)
+                None -> self.fallthrough_stmt(s)
+            If(test, yes, no) ->
+                self.condition(test, "if")
+                self.statement(yes)
+
+                no match
+                    Some(n) -> self.statement(n)
+                    None -> ()
+            Switch(value, body) ->
+                val v = self.rvalue(value)
+                var t = t_error()
+
+                if !is_error(v.ty) then
+                    if is_integer(v.ty) then
+                        t = self.promoted(v)
+                    elif is_vector(v.ty) then
+                        self.err(value.span, s"statement requires expression of integer type (${self.tables.named(v.ty)} invalid)")
+                    else
+                        self.err(value.span, s"the value of 'switch' has the type '${self.show(v.ty)}', which is not an integer type")
+
+                self.switches.push(SwitchCtx(t, buf(), false, self.vm_snapshot()))
+                self.fallthrough_scan(body, false)
+                self.statement(body)
+
+                val _ = self.switches.pop()
+            While(test, body) ->
+                self.head_of_loop(true)
+                self.condition(test, "while")
+                self.head_of_loop(false)
+                self.loop_body(body)
+            DoWhile(body, test) ->
+                self.loop_body(body)
+                self.head_of_loop(true)
+                self.condition(test, "do")
+                self.head_of_loop(false)
+            For(init, test, step, body) ->
+                val vms = self.vm_scope.len()
+
+                self.names.open()
+                self.tags.open()
+
+                init match
+                    NoInit -> ()
+                    InitExpr(e) ->
+                        val _ = self.expr(e)
+
+                        self.discarded(e)
+                    InitDecl(d) -> self.declaration(d, false)
+
+                self.head_of_loop(true)
+
+                test match
+                    Some(e) -> self.condition(e, "for")
+                    None -> ()
+
+                step match
+                    Some(e) ->
+                        val _ = self.expr(e)
+
+                        self.discarded(e)
+                    None -> ()
+
+                self.head_of_loop(false)
+                self.loop_body(body)
+                self.tags.close()
+                self.names.close()
+                self.vm_scope.truncate(vms)
+            Goto(label) ->
+                self.gotos.push(label)
+                self.goto_spans.push(s.span)
+                self.goto_vms.push(self.vm_snapshot())
+            GotoStar(e) -> self.goto_star(e, s)
+            Continue ->
+                if self.binds_in_head(false)
+                    self.err(s.span, "'continue' in the condition or step of a loop: clang binds it to this loop and GCC to the enclosing one")
+                elif self.loops == 0
+                    self.err(s.span, "'continue' is not in a loop")
+            Break ->
+                if self.binds_in_head(true)
+                    self.err(s.span, "'break' in the condition or step of a loop: clang binds it to this loop and GCC to the enclosing one")
+                elif self.loops == 0 && self.switches.is_empty()
+                    self.err(s.span, "'break' is not in a loop or a 'switch'")
+            Return(value) -> self.return_stmt(value, s)
+            Labeled(label, body) ->
+                self.label(label, s)
+                self.statement(body)
+            Case(value, last, body) ->
+                if self.switches.is_empty() then
+                    self.err(s.span, "'case' is not in a 'switch'")
+                else
+                    val sw = self.switches[self.switches.len() - 1]
+
+                    self.case_scope(sw, s)
+
+                    // Converted to the controlling expression's promoted type (§6.8.4.2p5), at any width.
+                    val first = self.case_value(sw, value)
+
+                    last match
+                        Some(l) ->
+                            // Silent in every edition, as clang is; `-pedantic-errors` refuses it.
+                            if self.tables.target.pedantic_errors then self.err(l.dots, "case ranges are a C2y extension")
+
+                            val end = self.case_value(sw, l.value)
+
+                            if first.is_some() && end.is_some() then self.case_range(sw, first.unwrap(), end.unwrap(), value.span)
+                        None -> if first.is_some() then self.case_range(sw, first.unwrap(), first.unwrap(), value.span)
+
+                self.statement(body)
+            Default(body) ->
+                if self.switches.is_empty() then
+                    self.err(s.span, "'default' is not in a 'switch'")
+                else
+                    val sw = self.switches[self.switches.len() - 1]
+
+                    if sw.has_default then self.err(s.span, "a second 'default' in one 'switch'")
+
+                    sw.has_default = true
+                    self.case_scope(sw, s)
+
+                self.statement(body)
+            // A standard pragma checks nothing; lowering follows it (D550).
+            Pragma(p) -> self.pragma(p)
+            BadStmt -> ()
+    end statement
+
+    // The identifiers of variably modified type in scope here.
+    private vm_snapshot(self) -> Buf[usize]
+        var b: Buf[usize] = buf()
+
+        b.extend(self.vm_scope.view())
+        b
+    end vm_snapshot
+
+    // The label `label` on the statement `s`: one of its name per function, and where it is, which a
+    // `goto` must not jump into.
+    private label(*self, label: string, s: Stmt)
+        if contains(self.labels.view(), label) then self.err(s.span, s"the label '${label}' is already defined in this function")
+
+        self.labels.push(label)
+        self.label_vms.push(self.vm_snapshot())
+
+    // GNU's `goto *e;` `s` (D2460): `e` is converted to `const void *` as an argument is. `goto *&&l;` names
+    // its label, so it is `goto l;`, as clang has it.
+    private goto_star(*self, e: Expr, s: Stmt)
+        e.kind match
+            LabelAddr(l, _) ->
+                self.star_direct.push(l)
+                self.gotos.push(l)
+                self.goto_spans.push(s.span)
+                self.goto_vms.push(self.vm_snapshot())
+                return
+            _ -> ()
+
+        val _ = self.assignable(ptr_to(qualified(t_void(), Quals(true, false, false, false))), self.rvalue(e), "goto *", e.span)
+
+        self.stars.push((s.span, self.vm_snapshot()))
+    end goto_star
+
+    // GNU's `&&l` at `at`: a `void *`, and an address constant.
+    label_addr(*self, l: string, at: Span) -> EInfo
+        if self.func.is_none()
+            self.err(at, "use of address-of-label extension outside of a function body")
+            return einfo(t_error())
+
+        self.label_uses.push((l, at))
+        EInfo(ptr_to(t_void()), addr = true, label = true)
+    end label_addr
+
+    // The function `name`'s labels whose addresses are taken, each of which it has; and its `goto *`s, each
+    // of which may go to any of them, so none may be in the scope of an identifier of variably modified
+    // type, or in a statement expression, that the `goto *` is not in (§6.8.6.1p1, D831). clang's texts.
+    computed_gotos(*self, name: string)
+        var taken: Buf[string] = buf()
+
+        for (l, at) in self.label_uses
+            if !contains(self.labels.view(), l)
+                self.err(at, s"the label '${l}' is not defined in the function '${name}'")
+            elif !contains(taken.view(), l)
+                taken.push(l)
+
+        // `goto *&&l;` takes `l`'s address for every other `goto *`.
+        if !self.stars.is_empty()
+            for l in self.star_direct
+                if contains(self.labels.view(), l) && !contains(taken.view(), l) then taken.push(l)
+
+        for (at, vms) in self.stars
+            if self.label_uses.is_empty() && self.star_direct.is_empty()
+                self.err(at, "indirect goto in function with no address-of-label expressions")
+                continue
+
+            for j in 0..<self.labels.len()
+                if contains(taken.view(), self.labels[j]) && !vm_prefix(self.label_vms[j], vms)
+                    self.err(at, "cannot jump from this indirect goto statement to one of its possible targets")
+                    break
+
+        self.taken_labels.put(name, taken)
+    end computed_gotos
+
+    // The start (`on`) or the end of the condition and step of a loop, which a statement expression can
+    // hold. A `break` or `continue` there is refused (D831).
+    private head_of_loop(*self, on: bool)
+        if on
+            self.heads.push((self.loops, self.switches.len()))
+        else
+            val _ = self.heads.pop()
+
+    // Whether a `break` (`is_break`) or a `continue` here would leave the loop whose condition or step
+    // it is in, which clang and GCC do not agree on: no loop (and for a `break`, no `switch`) has begun
+    // inside that condition or step.
+    private binds_in_head(self, is_break: bool) -> bool
+        if self.heads.is_empty() then return false
+
+        val (loops, switches) = self.heads[self.heads.len() - 1]
+
+        self.loops == loops && (!is_break || self.switches.len() == switches)
+    end binds_in_head
+
+    // GNU's statement expression `({ … })` `e` (D830): only in a function's body. Its block is a scope,
+    // and a place no jump may enter (a `goto` to a label inside it, a `case` inside it of a `switch`
+    // outside), so it joins the places `vm_scope` names. Its value is that of the expression statement
+    // its last item is, labels looked through, converted as an operand is: a non-lvalue, never a
+    // constant expression, of type `void` when the last item is anything else. Kept out of line, as the
+    // lowerer's is, so that `expr` keeps its frame.
+    @noinline
+    stmt_expr(*self, e: Expr) -> EInfo
+        if self.func.is_none()
+            self.err(e.span, "statement expression not allowed at file scope")
+            return einfo(t_error())
+
+        val body = e.kind match
+            StmtExpr(b) -> b
+            _ -> return einfo(t_error())
+        val items = body.kind match
+            Compound(xs) -> xs
+            _ -> return einfo(t_error())
+        val vms = self.vm_scope.len()
+        val round = self.round
+
+        self.vm_scope.push(self.vm_count)
+        self.vm_count += 1
+        self.names.open()
+        self.tags.open()
+
+        var v = einfo(t_void())
+
+        for i in 0..<items.len()
+            items[i] match
+                BDecl(d) -> self.declaration(d, false)
+                BStmt(s) -> if i + 1 == items.len() then v = self.result_of(s) else self.statement(s)
+
+        self.tags.close()
+        self.names.close()
+        self.vm_scope.truncate(vms)
+        self.round = round
+        v
+    end stmt_expr
+
+    // The last statement `s` of a statement expression checked, and the expression's value.
+    private result_of(*self, s: Stmt) -> EInfo = s.kind match
+        Labeled(label, body) ->
+            self.label(label, s)
+            self.result_of(body)
+        ExprStmt(Some(x)) ->
+            einfo(self.rvalue(x).ty)
+        _ ->
+            self.statement(s)
+            einfo(t_void())
+
+    // The value of a `case` label's expression `e`, converted to the controlling expression's promoted
+    // type (§6.8.4.2p5), at any width; `None` where it is no integer constant.
+    private case_value(*self, sw: &SwitchCtx, e: Expr) -> Option[BigInt] =
+        self.big_constant(e, "a case label") match
+            Some((n, _)) -> Some(if is_error(sw.ty) then n else self.tables.target.wrap_value(self.tables.int_kind(sw.ty), n))
+            None -> None
+
+    // Takes the values `lo` to `hi` for the label at `at` of the `switch` `sw`, none of which another of
+    // its labels may have: the error names the least they share. A range whose `lo` is past its `hi`
+    // holds none, with clang's warning.
+    private case_range(*self, sw: &SwitchCtx, lo: BigInt, hi: BigInt, at: Span)
+        if hi < lo then
+            self.warn(at, "empty case range specified")
+            return
+
+        var shared: Option[BigInt] = None
+
+        for (a, b) in sw.values
+            if a <= hi && lo <= b then
+                val v = if a < lo then lo else a
+
+                if shared.is_none() || v < shared.unwrap() then shared = Some(v)
+
+        shared match
+            Some(v) -> self.err(at, s"the case value ${v} is already in this 'switch'")
+            None -> ()
+
+        sw.values.push((lo, hi))
+    end case_range
+
+    // A `case` or `default` label `s` of the `switch` `sw` may not be in the scope of an identifier of
+    // variably modified type the `switch` is not (§6.8.4.2p2); clang's text, at the label.
+    private case_scope(*self, sw: &SwitchCtx, s: Stmt)
+        if !vm_prefix(self.vm_snapshot(), sw.vms) then self.err(s.span, "cannot jump from switch statement to this case label")
+
+    private loop_body(*self, body: Stmt)
+        self.loops += 1
+        self.statement(body)
+        self.loops -= 1
+
+    // The controlling expression of `what`, which must be a scalar.
+    private condition(*self, e: Expr, what: string)
+        val v = self.rvalue(e)
+
+        if is_vector(v.ty) then
+            self.err(e.span, s"statement requires expression of scalar type (${self.tables.named(v.ty)} invalid)")
+            return
+
+        if !is_error(v.ty) && !is_scalar(v.ty) then
+            self.err(e.span, s"the condition of '${what}' has the type '${self.show(v.ty)}', which is not a scalar type")
+
+    private return_stmt(*self, value: Option[Expr], s: Stmt)
+        // A `return` in a `_Noreturn` function (C11 §6.7.4p8): clang's warning, at each.
+        self.func match
+            Some(f) ->
+                if f < self.syms.len() && self.syms[f].noreturn_seen then
+                    self.warn(s.span, s"function '${self.syms[f].name}' declared 'noreturn' should not return")
+            None -> ()
+
+        value match
+            Some(e) ->
+                val v = self.rvalue(e)
+
+                if is_void(self.ret) then
+                    if !is_error(v.ty) then self.err(e.span, "the function returns 'void', so 'return' takes no value")
+                else
+                    self.assignable(self.ret, v, "return", e.span)
+                    self.null_return(v, e.span)
+            None ->
+                if !is_void(self.ret) && !is_error(self.ret) then
+                    self.err(s.span, s"the function returns '${self.show(self.ret)}', so 'return' needs a value")
+    end return_stmt
+
+    // Whether the checked expression `e` is a call of a function declared `_Noreturn`, cast or not,
+    // chosen by a generic selection or not.
+    never_returns(self, e: Expr) -> bool = self.selected(e).kind match
+        Cast(_, x) -> self.never_returns(x)
+        Call(callee, _) -> self.nodes.get(callee.kind) match
+            Some(i) -> self.typed[i].sym match
+                Some(k) -> self.syms[k].kind == SymKind.Function && self.syms[k].noreturn_seen
+                None -> false
+            None -> false
+        _ -> false
+
+    // -- the standard attributes' effects on statements (§6.7.13) --------------------------------------
+
+    // `s`, a `[[fallthrough]];`, reached where it stands (§6.7.13.6): outside every `switch` it is an
+    // error, and inside one it must directly precede a label of it, which `fallthrough_scan` has
+    // recorded. Clang's texts: the first at the attribute's name, the second at the statement.
+    private fallthrough_stmt(*self, s: Stmt)
+        s.fall match
+            Some(at) ->
+                if self.switches.is_empty() then
+                    self.err(at, "fallthrough annotation is outside switch statement")
+                elif self.fall_ok.get(s.span.start).is_none() then
+                    self.err(s.span, "fallthrough annotation does not directly precede switch label")
+            None -> ()
+
+    // The `[[fallthrough]];` statements of `s`, a part of the body of a `switch`, that directly precede
+    // a `case` or `default` label of that `switch`, recorded in `fall_ok`. `then_label` says a label
+    // of it follows `s` with nothing between: what follows a compound statement's last statement is
+    // what follows the compound statement, an `if` leaves its branches to what follows it, and a loop
+    // body is followed by the loop. Empty statements and empty blocks between are no statement, and a
+    // nested `switch` is scanned when it is reached.
+    private fallthrough_scan(*self, s: Stmt, then_label: bool)
+        s.kind match
+            Compound(items) ->
+                for i in 0..<items.len()
+                    items[i] match
+                        BStmt(x) -> self.fallthrough_scan(x, label_ahead(items, i + 1).unwrap_or(then_label))
+                        BDecl(_) -> ()
+            ExprStmt(None) -> if s.fall.is_some() && then_label then self.fall_ok.put(s.span.start, true)
+            If(_, yes, no) ->
+                self.fallthrough_scan(yes, then_label)
+
+                no match
+                    Some(n) -> self.fallthrough_scan(n, then_label)
+                    None -> ()
+            Labeled(_, body) -> self.fallthrough_scan(body, then_label)
+            Case(_, _, body) -> self.fallthrough_scan(body, then_label)
+            Default(body) -> self.fallthrough_scan(body, then_label)
+            While(_, body) -> self.fallthrough_scan(body, false)
+            DoWhile(body, _) -> self.fallthrough_scan(body, false)
+            For(_, _, _, body) -> self.fallthrough_scan(body, false)
+            _ -> ()
+
+    // The expression `e`, checked, has its value discarded (§6.7.13.5): a statement's, a `for`'s first
+    // or third clause, or the left operand of a comma (which `chained` reports as it checks the comma).
+    // A call in it of a `nodiscard` function or of one returning a `nodiscard` type draws clang's
+    // warning, which a cast to `void` silences. The value of a comma is its right operand's.
+    discarded(*self, e: Expr)
+        val warning = e.kind match
+            Binary(",", _, r) -> self.discard_warning(r)
+            _ -> self.discard_warning(e)
+
+        warning match
+            Some((at, text)) -> self.warn(at, text)
+            None -> ()
+
+    // What discarding the value of `e` draws, and where. A cast to another type than `void` is warned
+    // of at the cast, and a conditional only when both its arms are, at the second.
+    private discard_warning(self, e0: Expr) -> Option[(Span, string)]
+        val e = self.selected(e0)
+
+        e.kind match
+            Call(callee, _) ->
+                val named = self.callee_sym(callee)
+
+                named match
+                    Some(k) ->
+                        self.syms[k].nodiscard match
+                            Some(why) -> return Some((e.span, discard_text("function declared with 'nodiscard' attribute", why)))
+                            None -> ()
+                    None -> ()
+
+                val ty = self.checked_type(e) match
+                    Some(t) -> t
+                    None -> return None
+
+                // A function that says nothing takes the rule of the type it returns (§6.7.13.5).
+                val rule: Option[(string, string)] = ty.kind match
+                    TRecord(id) ->
+                        val rec = self.tables.records[id]
+
+                        rec.nodiscard match
+                            Some(why) -> Some((rec.tag, why))
+                            None -> None
+                    TEnum(id) ->
+                        val en = self.tables.enums[id]
+
+                        en.nodiscard match
+                            Some(why) -> Some((en.tag, why))
+                            None -> None
+                    _ -> None
+
+                rule match
+                    Some((tag, why)) -> Some((e.span, discard_text(s"type '${tag}' declared with 'nodiscard' attribute", why)))
+                    None -> None
+            Cast(_, x) ->
+                val ty = self.checked_type(e) match
+                    Some(t) -> t
+                    None -> return None
+
+                if is_void(ty) then return None
+
+                self.discard_warning(x) match
+                    Some((_, text)) -> Some((e.span, text))
+                    None -> None
+            Cond(_, yes, no) ->
+                if self.discard_warning(yes).is_some() then self.discard_warning(no) else None
+            // The test's value is used, as the test, so the other operand's alone can be discarded.
+            CondOmitted(_, no, _) -> self.discard_warning(no)
+            Binary(",", _, r) -> self.discard_warning(r)
+            _ -> None
+    end discard_warning
+
+    // The symbol the callee `e` of a call names: `f` itself, or through `*` and `&`, as in `(*f)()`.
+    private callee_sym(self, e: Expr) -> Option[usize]
+        val x = self.selected(e)
+
+        x.kind match
+            Unary("*", y) -> self.callee_sym(y)
+            Unary("&", y) -> self.callee_sym(y)
+            Name(_) -> self.nodes.get(x.kind) match
+                Some(i) -> self.typed[i].sym
+                None -> None
+            _ -> None
+
+    // The type the checked expression `e` was given.
+    private checked_type(self, e: Expr) -> Option[CType] = self.nodes.get(e.kind) match
+        Some(i) -> Some(self.typed[i].ty)
+        None -> None
+end Checker
+
+// Whether a `case` or `default` label is the first thing among `items[from..]` that is a statement, a
+// declaration or a block with anything in it: `None` when nothing is, and what follows is what follows
+// the block holding them.
+private label_ahead(items: Buf[BlockItem], from: usize) -> Option[bool]
+    var k = from
+
+    while k < items.len()
+        items[k] match
+            BDecl(_) -> return Some(false)
+            BStmt(x) ->
+                x.kind match
+                    ExprStmt(None) -> if x.fall.is_some() then return Some(false)
+                    Compound(inner) -> label_ahead(inner, 0) match
+                        Some(b) -> return Some(b)
+                        None -> ()
+                    Case(_, _, _) -> return Some(true)
+                    Default(_) -> return Some(true)
+                    _ -> return Some(false)
+
+        k += 1
+
+    None
+end label_ahead
+
+// Clang's text for a discarded result: `what` followed by `: why` for a message.
+private discard_text(what: string, why: string) -> string =
+    if why == "" then s"ignoring return value of ${what}" else s"ignoring return value of ${what}: ${why}"

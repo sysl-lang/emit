@@ -1947,7 +1947,7 @@ leave empty, or when a tool must load targets as plugins.
 ## D130. The shared back-end member is `backend`; its `Target` trait is the part allocation reads
 *2026-12-11 · `mir.md` § SSA in MIR, and register allocation; `backends.md` § Roles and the closed set of hooks*
 
-**Decision:** The shared member D129 names is `backend/` (module `sh.sysl.emit.backend`). It depends on
+**Decision:** The shared member D129 names is `backend/` (module `org.emitcode.backend`). It depends on
 `ir` only and imports no target. Its `Target` trait holds only what the allocator and the checker of
 allocated code read: the associated `Level`; the banks and each value's bank; the allocatable,
 callee-saved, reserved and call-clobbered registers per bank; which operations are calls; the fixed
@@ -2607,7 +2607,7 @@ for `[x1, #8]`.
 ## D179. Object files are a member of their own, `obj`, shared by every target and format
 *2026-12-11 · `backends.md` § Assembler and objects; `aarch64.md` § Mach-O*
 
-**Decision:** a workspace member `obj/` (module `sh.sysl.emit.obj`) holds the object model (sections by
+**Decision:** a workspace member `obj/` (module `org.emitcode.obj`) holds the object model (sections by
 kind, symbols by C name, relocations already in a format's numbers), the assembly of a module's code
 and data into one object, and the Mach-O writer; ELF will sit beside it. It imports `ir` and no
 target. A target contributes exactly three things: its encoded text (bytes, function places, and one
@@ -2703,7 +2703,7 @@ relocation, which the target passes in.
 ## D185. The driver is a member of its own, and the writer is proved by linking and running
 *2026-12-11 · `design.md` § The repository; `aarch64.md` § Mach-O*
 
-**Decision:** a member `driver/` (module `sh.sysl.emit.driver`) is the one member that requires `os`: it
+**Decision:** a member `driver/` (module `org.emitcode.driver`) is the one member that requires `os`: it
 compiles a module (`a64.macho_object`: legalise, flatten, select, allocate, frame, encode, assemble,
 write), writes the object, and links through `clang -arch arm64`, which finds the SDK and `libSystem` and
 signs the executable (D37). Its tests link each object with the system linker, run it, and assert the
@@ -2968,7 +2968,7 @@ count mismatch* — stricter than the compiler cmit is held against, and the che
 ## D199. The benchmark harness is a member of its own, measuring CPU time against clang -O0/-O1/-O2
 *2026-12-11 · `bench/`, `docs/bench.md` · Decided (Claude, 2026-12-11, D199)*
 
-**Decision:** a workspace member `bench/` (module `sh.sysl.emit.bench`, command `bench/emit-bench`)
+**Decision:** a workspace member `bench/` (module `org.emitcode.bench`, command `bench/emit-bench`)
 holds the C corpus (`bench/programs/`) and the harness. Each program is built five ways — cmit, cmit
 `--no-verify`, clang `-O0`, `-O1`, `-O2` — each to an object first (`-c`), so the `__text` measured is
 the code linked, and then linked by `clang -arch arm64`. **Times are the child's CPU time, user plus
@@ -3402,7 +3402,7 @@ weights, not the level.
 *2026-12-11 · `optimizer.md` § Opt levels · Decided (Claude, 2026-12-11, D271)*
 
 **Decision:** `CodegenOptions` gains `opt: OptLevel` (default `O0`), `prefer: Speed | Size` and an
-optional profile; the `Backend` trait's methods (D186) are unchanged. `opt/` (`sh.sysl.emit.opt`) is
+optional profile; the `Backend` trait's methods (D186) are unchanged. `opt/` (`org.emitcode.opt`) is
 target-independent and reads a view of the description: rule, cost and legal tables. D158's hook
 list does not grow. `--emit=ir` at a level prints the last IR-producing stage's output.
 **Alternatives:** *An optimiser per target member* — duplication. *A `TargetTransformInfo`-style
@@ -8758,7 +8758,7 @@ the only user of the shape.
 *2026-12-16 · `interpreter.md` § The fuzzer · closes `foundation.md` C7*
 
 **Question:** where does D272 item 6's fuzzer live?
-**Decision:** in its own member, `fuzz/` (module `sh.sysl.emit.fuzz`), which depends on `ir`,
+**Decision:** in its own member, `fuzz/` (module `org.emitcode.fuzz`), which depends on `ir`,
 `interp`, `opt`, `a64`, `obj` and `ld`, and builds the program `emit-fuzz`.
 **Alternatives:** *Inside `opt/`'s tests.* The oracle runs every stage down to a linked executable,
 and `opt` must not depend on the back end. *Inside `driver/`.* That ties the fuzzer to cmit's C
@@ -10068,7 +10068,7 @@ shared member naming a target again?
 same data, named `wide64`, shaped like a 64-bit machine's table and belonging to none. The layering
 is a test, `driver/tests_layering.sysl`: no manifest of `ir`, `interp`, `opt`, `legal`, `backend` or
 `obj` declares `a64`, `k48` or `b8` as a dependency, and no source file of them names a module
-`sh.sysl.emit.<target>`. The scan is textual and skips comment lines, and its own checks run on
+`org.emitcode.<target>`. The scan is textual and skips comment lines, and its own checks run on
 strings both ways (a hit, and the near misses `a64x` and a comment). Comments in shared members that
 say "on AArch64" as an example are reworded in `legal/`; the ones in `opt/`, `ir/` and `interp/` are
 other jobs' files and are left. `backend.sysl`'s `Aarch64` is a variant of the architecture a
@@ -12581,7 +12581,7 @@ input outside them refuses correct optimisations, and every whole-module fact a 
 
 **Question:** where does the shared suite live: in `driver/` beside the native tests, in `bench/`
 beside the other C corpus, or in a member of its own?
-**Decision:** a member of its own, `conform` (module `sh.sysl.emit.conform`): the corpus under
+**Decision:** a member of its own, `conform` (module `org.emitcode.conform`): the corpus under
 `conform/corpus/`, embedded with `embed_dir` so the test needs no path at run time, and the runner.
 Its core imports no target; A64's machine and paths sit in one file of it, and a retro target's
 runner member (`b8run/`, `k48run/`) depends on `conform` and builds its own `Machine`.
@@ -12613,7 +12613,7 @@ emulator's).
 **Why:** the interface every path already has, and the one whose cost a 64 KiB machine can pay.
 
 ## D1552. The corpus's file conventions: `<name>.expect`, the `// needs:` line, and five features
-*2026-12-17 · `conform/sh/sysl/emit/conform/corpus.sysl`*
+*2026-12-17 · `conform/org/emitcode/conform/corpus.sysl`*
 
 **Question:** how is a program's expected outcome recorded, and how does it say what it needs?
 **Decision:** beside `<name>.c` or `<name>.ir` sits `<name>.expect`: its first line is `exit <0–255>`
@@ -12632,7 +12632,7 @@ would silently run a program on a machine that lacks what it needs.
 **Why:** one file, one fact, readable in a diff; and an oracle independent of the thing it checks.
 
 ## D1553. A machine is data plus a list of paths behind one trait
-*2026-12-17 · `conform/sh/sysl/emit/conform/runner.sysl`*
+*2026-12-17 · `conform/org/emitcode/conform/runner.sysl`*
 
 **Question:** how does a target plug its paths — its derived MIR simulator, its emulator — into the
 runner without editing the runner?
@@ -12649,7 +12649,7 @@ runner. *Paths taking the source* — each would repeat the front end.
 **Why:** the one dynamic seam D129 (3) allows, placed where targets differ, and nowhere else.
 
 ## D1554. The interpreter path runs the module the optimiser leaves, at the machine's costs
-*2026-12-17 · `conform/sh/sysl/emit/conform/paths.sysl`*
+*2026-12-17 · `conform/org/emitcode/conform/paths.sysl`*
 
 **Question:** at -O1 and -O2, what does the interpreter path run: the unoptimised module, or the
 optimised one?
@@ -12663,7 +12663,7 @@ fuzzer, and it would make the suite slow without checking the programs further.
 **Why:** each path should add exactly one stage over the last.
 
 ## D1555. A64's native path: an EMIT object, EMIT's linker, and the program run on this Mac
-*2026-12-17 · `conform/sh/sysl/emit/conform/paths.sysl`*
+*2026-12-17 · `conform/org/emitcode/conform/paths.sysl`*
 
 **Question:** which build does the native path make: cmit's default (Mach-O, the system's linker) or
 EMIT's own object and linker?
@@ -12676,7 +12676,7 @@ driver's tests already hold to each other (D572).
 targets' runners will have (EMIT object, `emit-ld`, run).
 
 ## D1556. Endings, and the budget each run gets
-*2026-12-17 · `conform/sh/sysl/emit/conform/runner.sysl`, `paths.sysl`*
+*2026-12-17 · `conform/org/emitcode/conform/runner.sysl`, `paths.sysl`*
 
 **Question:** how are the ways a run can end compared across paths, and how long may a run take?
 **Decision:** a run ends in `Exit(code)`, `Trapped`, `Crashed`, `Exhausted` or `Broken`, each but the
@@ -12692,7 +12692,7 @@ miscompiled loop hangs the suite.
 **Why:** the comparison is of what the program did, in the terms every path can state.
 
 ## D1557. A target's known gaps are listed, still run, and must still fail
-*2026-12-17 · `conform/sh/sysl/emit/conform/runner.sysl`, `paths.sysl`*
+*2026-12-17 · `conform/org/emitcode/conform/runner.sysl`, `paths.sysl`*
 
 **Question:** what does the suite do with a program a target cannot run yet — A64 refusing `popcnt`
 (no SIMD in selection) and wide integers in a signature?
@@ -12706,7 +12706,7 @@ target's unfinished work.
 are both caught.
 
 ## D1570. The frame pass gives its own register operands their values
-*2026-12-17 · `backend/sh/sysl/emit/backend/frame.sysl`, `check.sysl`*
+*2026-12-17 · `backend/org/emitcode/backend/frame.sysl`, `check.sysl`*
 
 **Question:** a final form may name the stack pointer as a register operand (the 48K's `[r15+o]`), and a
 save or restore of the frame may be a value form (Bitty8's `PUSH p` reads `p`, `POP p` writes it). The
@@ -12723,7 +12723,7 @@ semantics read it. *Reserve a value for it in the allocator* — the allocator d
 **Why:** SSA all the way to the final form, so the final checker and the semantics see what the machine does.
 
 ## D1571. A register file made of others is allocated a block at a time, by units
-*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`, `alloc.sysl`*
+*2026-12-17 · `backend/org/emitcode/backend/alloc_local.sysl`, `alloc.sysl`*
 
 **Question:** Bitty8's D is A and B, an 8-bit value lives in A or B, a pointer in X or Y, and an
 operand may want A alone. The decoupled allocator (D31) counts registers per part, which on such a file
@@ -12745,7 +12745,7 @@ the search here is its block-local core.
 in memory, which the exact solver of R12 removes.
 
 ## D1572. State binds operations into one group where an allocator's move would break it
-*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`*
+*2026-12-17 · `backend/org/emitcode/backend/alloc_local.sysl`*
 
 **Question:** a reload on Bitty8 sets N, Z and V. Where may the allocator put its moves?
 **Decision:** an operation reading a state unit that a reload, spill or copy role writes is grouped with
@@ -12758,7 +12758,7 @@ flag-setting reloads* — the machine has no other.
 **Why:** the semantics already says what each form reads; the allocator asks it rather than a list.
 
 ## D1573. A file with parts owes no copy between classes; completeness asks spills, reloads and a jump
-*2026-12-17 · `backend/sh/sysl/emit/backend/verify_roles.sysl` (spec change to D1224)*
+*2026-12-17 · `backend/org/emitcode/backend/verify_roles.sysl` (spec change to D1224)*
 
 **Question:** D1224 required a copy role between every two classes of one bank and width. Bitty8 copies
 only A↔B and D↔pointer; there is no X↔Y, and no copy of a class to itself.
@@ -12770,7 +12770,7 @@ leave Bitty8 unallocated* — the rule was the decoupled allocator's, not the ma
 **Why:** the rule followed from the allocator; with another allocator it follows from that one.
 
 ## D1574. The local allocator deletes same-class copies before it allocates
-*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`*
+*2026-12-17 · `backend/org/emitcode/backend/alloc_local.sysl`*
 
 **Question:** the selector writes a copy as one fixed-register form (`LD A, B`), which would pin both
 values to A and B and force swaps around a join.
@@ -12781,7 +12781,7 @@ copies after it allocates, where both sides ended in one register.)
 instructions instead of eleven.
 
 ## D1575. An argument, a join and a part write no bytes
-*2026-12-17 · `backend/sh/sysl/emit/backend/asm.sysl`*
+*2026-12-17 · `backend/org/emitcode/backend/asm.sysl`*
 
 **Question:** the selector's arg role (`ARG Y`), join (`PAIR D, A, B`) and parts (`HI A, D`) are pseudo
 forms. The assembler refused every form with no encoding.
@@ -12793,7 +12793,7 @@ empty encodings* — the decoder and the table tests read encodings as instructi
 **Why:** the same as A64's `MArg`, stated once for every described target.
 
 ## D1576. A twin may name its symbol by number and carry placement operands
-*2026-12-17 · `backend/sh/sysl/emit/backend/asm_desc.sysl`, `asm_check.sysl`, `b8/…/describe.sysl` (spec change to D1493)*
+*2026-12-17 · `backend/org/emitcode/backend/asm_desc.sysl`, `asm_check.sysl`, `b8/…/describe.sysl` (spec change to D1493)*
 
 **Question:** the selector's call (`BCallV`) and symbol address (`BLdWSym`) name their symbol by the
 module's number for it; the text assembler's twins (`BCallS`, `BLdWImmS`) by name. The brief asked to
@@ -12809,7 +12809,7 @@ MIR names symbols by number and assembly text by name, and each twin is the one 
 **Why:** one relocation path, one final form, two spellings of the operand.
 
 ## D1577. Bitty8's frame hook finishes the pseudo forms only the laid-out frame can
-*2026-12-17 · `b8/sh/sysl/emit/b8/finish.sysl`*
+*2026-12-17 · `b8/org/emitcode/b8/finish.sysl`*
 
 **Question:** `RET D: %x` and `LD r, [ARGS+o]` need the frame's size.
 **Decision:** after the shared frame pass, Bitty8's `frame` hook makes a return of values `RET`, and a read

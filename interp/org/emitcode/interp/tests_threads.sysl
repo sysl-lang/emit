@@ -1,0 +1,491 @@
+module org.emitcode.interp
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Runs of several threads (`docs/interpreter.md § Threads`, D2250–D2252, D2258): how they start, take
+// turns, wait and end, the pthread host functions, and each thread's own thread-locals and floating-point
+// environment. What orders their accesses is `tests_races.sysl`'s.
+
+private val PTHREADS = "decl @pthread_create(ptr, ptr, ptr, ptr) -> i32\ndecl @pthread_join(ptr, ptr) -> i32\ndecl @pthread_detach(ptr) -> i32\n" +
+    "decl @pthread_exit(ptr)\ndecl @pthread_self() -> ptr\ndecl @pthread_equal(ptr, ptr) -> i32\ndecl @putchar(i32) -> i32\ndecl @exit(i32)\n" +
+    "decl @malloc(i64) -> ptr\ndecl @calloc(i64, i64) -> ptr\ndecl @realloc(ptr, i64) -> ptr\ndecl @free(ptr)\n"
+
+// `@main` with slots `%h` and `%v` for a handle and a value, then `body`; before it `rest`.
+private program(rest: string, body: string, result: string = "i32") -> string =
+    s"emit 1\n${PTHREADS}${rest}func @main() -> ${result} {\n    slot $$h : 8 align 8\n    slot $$v : 8 align 8\n    %h = addr $$h\n    %v = addr $$v\n${body}\n}\n"
+
+private val START = "    %e = call @pthread_create(%h, ptr null, @t, ptr null)  #9:1\n    %t = load ptr, %h, align 8\n"
+private val JOIN = "    %j = call @pthread_join(%t, %v)  #9:2\n"
+
+// Each outcome of `@main` over every schedule, with what it wrote.
+private mains(text: string) -> string = shown(enumerate(threaded(text), "main", buf(), every_schedule(), 100000))
+
+private with_seed(seed: u64, steps: u64 = 1000000) -> Options
+    var o = default_options()
+
+    o.seed = seed
+    o.max_steps = steps
+    o
+
+// A thread that gives its argument back.
+private val ECHO = "func @t(%a: ptr) -> ptr {\n    ret %a\n}\n"
+
+// -- creating and joining ----------------------------------------------------------------------------
+
+@test
+threads_a_joined_thread_gives_what_it_returned()
+    val give = "func @t(%a: ptr) -> ptr {\n    %p = ptr.add %a, i64 4\n    ret %p\n}\n"
+    val body = "    %e = call @pthread_create(%h, ptr null, @t, @g)\n    %t = load ptr, %h, align 8\n" + JOIN +
+        "    %p = load ptr, %v, align 8\n    %x = load i32, %p, align 4\n    ret %e, %j, %x"
+
+    assert_eq(mains(program("global @g : i64 = i64 0x700000000, align 8\n" + give, body, "(i32, i32, i32)")), "ret i32 0, i32 0, i32 7")
+
+// All a thread did happens before what follows its join, and all its maker did happens before it.
+@test
+threads_create_and_join_order_plain_accesses()
+    val add = "global @g : i32 = i32 1, align 4\nfunc @t(%a: ptr) -> ptr {\n    %x = load i32, @g, align 4\n    %y = mul.wrap %x, i32 10\n    store %y, @g, align 4\n    ret ptr null\n}\n"
+    val body = "    store i32 2, @g, align 4\n" + START + "    %j = call @pthread_join(%t, ptr null)\n    %x = load i32, @g, align 4\n    ret %x"
+
+    assert_eq(mains(program(add, body)), "ret i32 20")
+
+// What the maker did after it made one thread, and before it made another, happens before the other's work.
+@test
+threads_a_later_create_orders_what_came_before_it()
+    val add = "global @g : i32 = i32 1, align 4\nfunc @u(%a: ptr) -> ptr {\n    %x = load i32, @g, align 4\n    %y = mul.wrap %x, i32 10\n    store %y, @g, align 4\n    ret ptr null\n}\n"
+    val body = START + "    store i32 2, @g, align 4\n    %f = call @pthread_create(%h, ptr null, @u, ptr null)\n    %u = load ptr, %h, align 8\n" + JOIN +
+        "    %k = call @pthread_join(%u, ptr null)\n    %x = load i32, @g, align 4\n    ret %x"
+
+    assert_eq(mains(program(ECHO + add, body)), "ret i32 20")
+
+// Without the join nothing orders them, nor what the maker does after it makes the thread.
+@test
+threads_what_follows_the_create_is_not_ordered()
+    val add = "global @g : i32 = i32 1, align 4\nfunc @t(%a: ptr) -> ptr {\n    store i32 5, @g, align 4  #3:3\n    ret ptr null\n}\n"
+    val load = "    %x = load i32, @g, align 4  #4:4\n"
+
+    // The maker goes on until its next call, so without one its load always comes first.
+    val first = "UB 4 (data race) at 3:3 in @t: store: thread 2's write of 4 bytes at offset 0 of @g is not ordered with thread 1's read of 4 bytes at offset 0 at 4:4 in @main: load"
+    val second = "UB 4 (data race) at 4:4 in @main: load: thread 1's read of 4 bytes at offset 0 of @g is not ordered with thread 2's write of 4 bytes at offset 0 at 3:3 in @t: store"
+
+    assert_eq(mains(program(add, START + load + JOIN + "    ret %x")), first)
+    assert_eq(mains(program(add, START + "    fence seq_cst\n" + load + JOIN + "    ret %x")), first + "\n" + second)
+
+// `pthread_create` writes the handle once the thread may run, so the thread's own reading of it races.
+@test
+threads_the_handle_is_written_beside_the_thread()
+    val peek = "global @h : ptr = ptr null, align 8\nfunc @t(%a: ptr) -> ptr {\n    %x = load ptr, @h, align 8  #3:3\n    ret ptr null\n}\n"
+    val got = mains(program(peek, "    %e = call @pthread_create(@h, ptr null, @t, ptr null)  #9:1\n    %t = load ptr, @h, align 8\n" + JOIN + "    ret i32 0"))
+
+    assert_eq(got, "UB 4 (data race) at 3:3 in @t: load: thread 2's read of 8 bytes at offset 0 of @h is not ordered with thread 1's write of 8 bytes at offset 0 at 9:1 in @main: call")
+
+@test
+threads_the_run_ends_when_main_returns()
+    val chatty = "func @t(%a: ptr) -> ptr {\n    %x = call @putchar(i32 65)\n    ret ptr null\n}\n"
+
+    assert_eq(mains(program(chatty, START + "    ret i32 3")), "ret i32 3\nwrote \"A\", then ret i32 3")
+    assert_eq(mains(program(chatty, START + JOIN + "    ret i32 3")), "wrote \"A\", then ret i32 3")
+
+// `exit` and a trap end every thread, whichever makes them; each other thread may go first.
+@test
+threads_exit_and_a_trap_end_the_run()
+    val quit = "func @t(%a: ptr) -> ptr {\n    call @exit(i32 4)\n    ret ptr null\n}\n"
+    val trap = "func @t(%a: ptr) -> ptr {\n    trap  #3:3\n}\n"
+
+    assert_eq(mains(program(quit, START + JOIN + "    ret i32 3")), "exit 4")
+    assert_eq(mains(program(trap, START + "    ret i32 3")), "ret i32 3\ntrap (trap) at 3:3 in @t: trap")
+
+// `pthread_exit` ends its thread from any depth, its slots with it, and its value goes to the join.
+@test
+threads_pthread_exit_ends_one_thread()
+    val deep = "global @p : ptr = ptr null, align 8\nfunc @inner(%a: ptr) {\n    slot $s : 4 align 4\n    %s = addr $s\n    store i32 1, %s, align 4\n    store %s, @p, align 8\n    call @pthread_exit(%a)\n    unreachable\n}\n" +
+        "func @t(%a: ptr) -> ptr {\n    call @inner(@p)\n    ret ptr null\n}\n"
+    val value = "    %p = load ptr, %v, align 8\n    %c = cmp.eq %p, @p\n    %r = select %c, i32 1, i32 0\n    ret %r"
+    val dead = "    %p = load ptr, @p, align 8\n    %x = load i32, %p, align 4\n    ret %x"
+
+    assert_eq(mains(program(deep, START + JOIN + value)), "ret i32 1")
+    assert_eq(mains(program(deep, START + JOIN + dead)), "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: $s in @inner is dead: its call returned")
+
+    // A tail call of it from the thread's first function leaves no frame.
+    assert_eq(mains(program("global @p : i32 = i32 0, align 4\nfunc @t(%a: ptr) -> ptr {\n    call @last(@p)\n    unreachable\n}\nfunc @last(%a: ptr) {\n    tail call @pthread_exit(%a)\n}\n", START + JOIN + value)), "ret i32 1")
+
+// From the first thread it leaves the others running, and the run ends with status 0 after the last.
+@test
+threads_pthread_exit_in_main_waits_for_the_rest()
+    val chatty = "func @t(%a: ptr) -> ptr {\n    %x = call @putchar(i32 65)\n    ret ptr null\n}\n"
+
+    assert_eq(mains(program(chatty, START + "    call @pthread_exit(ptr null)\n    ret i32 3")), "wrote \"A\", then exit 0")
+    assert_eq(run(program("", "    call @pthread_exit(ptr null)\n    ret i32 3")), "exit 0")
+
+@test
+threads_handles_name_their_threads()
+    val own = "func @t(%a: ptr) -> ptr {\n    %s = call @pthread_self()\n    ret %s\n}\n"
+    val body = START + JOIN + "    %p = load ptr, %v, align 8\n    %a = call @pthread_equal(%t, %p)\n    %m = call @pthread_self()\n    %n = call @pthread_self()\n" +
+        "    %b = call @pthread_equal(%m, %n)\n    %c = call @pthread_equal(%m, %t)\n    ret %a, %b, %c"
+
+    assert_eq(mains(program(own, body, "(i32, i32, i32)")), "ret i32 1, i32 1, i32 0")
+    assert_eq(run(program("", "    %m = call @pthread_self()\n    %x = load i8, %m, align 1\n    ret i32 0")),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 0 leave thread 1, which has 0")
+
+// The host does as Darwin does for a thread that joins itself: it answers `EDEADLK`.
+@test
+threads_a_thread_that_joins_itself_is_told()
+    assert_eq(run(program("", "    %m = call @pthread_self()\n    %j = call @pthread_join(%m, ptr null)\n    ret %j")), "ret i32 11")
+
+@test
+threads_misused_handles_are_broken_promises()
+    val ub = (f: string, why: string) -> s"UB 7 (a broken promise) at 9:9 in @main: call: @${f}${why}"
+
+    check_all([
+        ("joined twice", mains(program(ECHO, START + JOIN + "    %k = call @pthread_join(%t, %v)  #9:9\n    ret %k")), ub("pthread_join", " of thread 2, which was joined already")),
+        ("detached then joined", mains(program(ECHO, START + "    %d = call @pthread_detach(%t)\n    %k = call @pthread_join(%t, %v)  #9:9\n    ret %k")), ub("pthread_join", " of thread 2, which was detached")),
+        ("joined then detached", mains(program(ECHO, START + JOIN + "    %k = call @pthread_detach(%t)  #9:9\n    ret %k")), ub("pthread_detach", " of thread 2, which was joined already")),
+        ("detached twice", mains(program(ECHO, START + "    %d = call @pthread_detach(%t)\n    %k = call @pthread_detach(%t)  #9:9\n    ret %k")), ub("pthread_detach", " of thread 2, which was detached")),
+        ("null", run(program("", "    %k = call @pthread_join(ptr null, %v)  #9:9\n    ret %k")), ub("pthread_join", "'s argument is not a thread's handle")),
+        ("some memory", run(program("", "    %k = call @pthread_detach(%v)  #9:9\n    ret %k")), ub("pthread_detach", "'s argument is not a thread's handle")),
+        ("past a handle", mains(program(ECHO, START + "    %p = ptr.add %t, i64 1\n    %k = call @pthread_join(%p, %v)  #9:9\n    ret %k")), ub("pthread_join", "'s argument is not a thread's handle")),
+    ])
+
+    assert_eq(mains(program(ECHO, START + "    %d = call @pthread_detach(%t)\n    ret %d")), "ret i32 0")
+
+@test
+threads_a_start_routine_is_checked()
+    val make = (rest: string, how: string) -> run(program(rest, s"    %e = call @pthread_create(%h, ${how}, ptr null)  #9:9\n    ret %e"))
+    val at = "at 9:9 in @main: call: "
+
+    check_all([
+        ("null", make("", "ptr null, ptr null"), s"UB 6 (a call that does not match its callee) ${at}the start routine is null"),
+        ("another signature", make("func @t(%a: i32) -> ptr {\n    ret ptr null\n}\n", "ptr null, @t"),
+            s"UB 6 (a call that does not match its callee) ${at}@t is (i32) -> ptr, but a thread starts in a (ptr) -> ptr"),
+        ("no body", make("decl @t(ptr) -> ptr\n", "ptr null, @t"), "error: @t has no body, and a thread cannot start in it; 9:9 in @main"),
+        ("attributes", make(ECHO, "%v, @t"), "error: `@pthread_create` with attributes is not interpreted yet; 9:9 in @main"),
+    ])
+
+    assert(make("global @g : i32 = i32 0, align 4\n", "ptr null, @g").ends_with(" is not a function"))
+    assert_eq(run("emit 1\ndecl @pthread_self() -> i64\nfunc @main() -> i64 {\n    %x = call @pthread_self()\n    ret %x\n}\n"),
+        "UB 6 (a call that does not match its callee) at nowhere in @main: call: @pthread_self is declared () -> i64, but the host's is () -> ptr")
+
+// A call through a pointer waits as a direct one does.
+@test
+threads_an_indirect_join_waits()
+    val chatty = "global @f : ptr = @pthread_join, align 8\nfunc @t(%a: ptr) -> ptr {\n    %x = call @putchar(i32 65)\n    ret ptr null\n}\n"
+
+    assert_eq(mains(program(chatty, START + "    %f = load ptr, @f, align 8\n    %j = call.indirect (ptr, ptr) -> i32, %f(%t, ptr null)\n    ret %j")), "wrote \"A\", then ret i32 0")
+
+// -- waiting for ever --------------------------------------------------------------------------------
+
+// Two threads that join each other: neither can go on, which is no outcome, as a loop for ever is none.
+@test
+threads_a_deadlock_names_each_thread_and_what_it_waits_for()
+    val back = "func @t(%a: ptr) -> ptr {\n    %j = call @pthread_join(%a, ptr null)  #3:3\n    ret ptr null\n}\n"
+    val body = "    %m = call @pthread_self()\n    %e = call @pthread_create(%h, ptr null, @t, %m)\n    %t = load ptr, %h, align 8\n" + JOIN + "    ret %j"
+
+    assert_eq(run_text(program(back, body), with_seed(1)).text(),
+        "inconclusive: deadlock: thread 1 at 9:2 in @main: call, which waits for thread 2; thread 2 at 3:3 in @t: call, which waits for thread 1")
+
+// A lock never released is waited for until the steps run out, and the report says where each thread is.
+@test
+threads_a_spin_that_never_ends_reports_each_place()
+    val text = "emit 1\nglobal @l : i32 = i32 1, align 4\nfunc @a() {\n    br ^spin\n^spin:\n    %o = rmw.xchg acquire @l, i32 1, align 4  #2:2\n    %c = cmp.eq %o, i32 0  #2:2\n    br.if %c, ^got, ^spin  #2:2\n^got:\n    ret\n}\nfunc @b() {\n    ret\n}\n"
+    val got = run_threads(threaded(text), thread_entries(["a", "b"]), with_seed(0, 100)).outcome.text()
+
+    assert(got.starts_with("inconclusive: the step limit of 100 operations was reached: thread 1 at 2:2 in @a: "), got)
+    assert(!got.contains("thread 2"), got)
+
+// A thread waiting for a plain variable races with the one that sets it. It has no operation another
+// could notice, so only the end of its turn lets the other reach the store.
+@test
+threads_a_plain_spin_is_found_to_race()
+    val text = "emit 1\nglobal @go : i32 = i32 0, align 4\nfunc @a() {\n    br ^spin\n^spin:\n    %o = load i32, @go, align 4  #2:2\n    %c = cmp.eq %o, i32 1\n    br.if %c, ^got, ^spin\n^got:\n    ret\n}\nfunc @b() {\n    store i32 1, @go, align 4  #3:3\n    ret\n}\n"
+    val m = threaded(text)
+
+    for seed in 0u64..<8
+        assert(run_threads(m, thread_entries(["a", "b"]), with_seed(seed)).outcome.text().starts_with("UB 4 (data race) at "), s"seed ${seed}")
+
+// -- schedules ---------------------------------------------------------------------------------------
+
+private val PRINTERS = "emit 1\ndecl @putchar(i32) -> i32\nfunc @a() -> i32 {\n    %x = call @putchar(i32 97)\n    %y = call @putchar(i32 97)\n    ret %x\n}\nfunc @b() -> i32 {\n    %x = call @putchar(i32 98)\n    %y = call @putchar(i32 98)\n    ret %x\n}\n"
+
+private printed(seed: u64) -> string = run_threads(threaded(PRINTERS), thread_entries(["a", "b"]), with_seed(seed)).outcome.output_text()
+
+@test
+threads_a_seed_replays_its_schedule()
+    var seen_all: Buf[string] = buf()
+
+    for seed in 0u64..<200
+        val once = printed(seed)
+
+        assert_eq(printed(seed), once)
+
+        if !seen_all.contains(once) then seen_all.push(once)
+
+    // Each of the six ways to interleave two writes with two is some seed's.
+    assert_eq(seen_all.len(), 6)
+
+@test
+threads_every_schedule_is_enumerated()
+    val all = outcomes(PRINTERS, ["a", "b"])
+
+    for w in ["aabb", "abab", "abba", "baab", "baba", "bbaa"]
+        assert(all.contains(s"wrote \"${w}\", then ret i32 97, i32 98"), all)
+
+    assert_eq(all.split("\n").len, 6)
+
+// A seeded run took one schedule of many, so its set is never complete; one thread has no schedule.
+@test
+threads_a_seeded_schedule_is_a_sampled_choice()
+    val m = threaded(PRINTERS)
+    val b = enumerate_threads(m, thread_entries(["a", "b"]), with_seed(0), 100)
+
+    assert_eq(b.runs.len(), 1)
+    assert_eq(b.unknown, "a thread schedule is sampled")
+    assert_eq(b.runs[0].outcome.choices, 1)
+
+    val alone = enumerate_threads(m, thread_entries(["a"]), with_seed(0), 100)
+
+    assert_eq(alone.text(), "wrote \"aa\", then ret i32 97")
+    assert(alone.complete())
+    assert_eq(alone.runs[0].outcome.choices, 0)
+
+// The seed picks the schedule from numbers of its own, so the values `freeze` picks from the same seed
+// are those of a run of one thread.
+@test
+threads_the_schedule_does_not_disturb_freeze()
+    val text = "emit 1\ndecl @putchar(i32) -> i32\nfunc @a() -> i64 {\n    %x = freeze poison i64\n    ret %x\n}\nfunc @b() {\n    %x = call @putchar(i32 98)\n    ret\n}\n"
+    val m = threaded(text)
+
+    for seed in 0u64..<8
+        var o = with_seed(seed)
+
+        o.freeze_random = true
+        assert_eq(run_threads(m, thread_entries(["a", "b"]), o).outcome.text(), run_func(m, "a", buf(), o).text())
+
+// Under `preempt` a thread may also be stopped before a plain access, so more schedules can be told
+// apart; here by which race is met first.
+@test
+threads_preempt_switches_at_memory_accesses()
+    val two = (n: string, x: string, y: string, l: int) -> s"func @${n}() {\n    store i32 1, @${x}, align 4  #${l}:1\n    store i32 1, @${y}, align 4  #${l}:2\n    ret\n}\n"
+    val m = threaded("emit 1\nglobal @x : i32 = i32 0, align 4\nglobal @y : i32 = i32 0, align 4\n" + two("a", "x", "y", 2) + two("b", "y", "x", 3))
+    val race = (at: string, t: int, g: string, u: int, on: string) -> s"UB 4 (data race) at ${at}: store: thread ${t}'s write of 4 bytes at offset 0 of @${g} is not ordered with thread ${u}'s write of 4 bytes at offset 0 at ${on}: store"
+    val sync = race("3:1 in @b", 2, "y", 1, "2:2 in @a") + "\n" + race("2:1 in @a", 1, "x", 2, "3:2 in @b")
+    var o = every_schedule()
+
+    assert_eq(enumerate_threads(m, thread_entries(["a", "b"]), o, 1000).text(), sync)
+
+    o.preempt = true
+
+    val got = enumerate_threads(m, thread_entries(["a", "b"]), o, 1000).text()
+
+    assert_eq(got.split("\n").len, 4)
+    assert(got.contains(race("3:2 in @b", 2, "x", 1, "2:1 in @a")), got)
+    assert(got.contains(race("2:2 in @a", 1, "y", 2, "3:1 in @b")), got)
+
+// A lock made of a `cmpxchg` and a releasing store keeps a plain counter whole under every seed; with the
+// store relaxed the same counter races under each.
+@test
+threads_a_cmpxchg_lock_guards_a_counter()
+    val text = (unlock: string) -> raw"""
+        emit 1
+
+        global @l : i32 = i32 0, align 4
+        global @n : i32 = i32 0, align 4
+
+        func @a() -> i32 {
+            br ^take(i32 0)
+        ^take(%i: i32):
+            %o, %k = cmpxchg.weak acquire relaxed @l, i32 0, i32 1, align 4
+            br.if %k, ^got, ^take(%i)
+        ^got:
+            %x = load i32, @n, align 4
+            %y = add.wrap %x, i32 1
+            store %y, @n, align 4
+            store.atomic UNLOCK i32 0, @l, align 4
+            %j = add.wrap %i, i32 1
+            %c = cmp.eq %j, i32 20
+            br.if %c, ^out, ^take(%j)
+        ^out:
+            ret %j
+        }
+
+        func @total() -> i32 {
+            %x = load i32, @n, align 4
+            ret %x
+        }
+        """.replace_all("UNLOCK", unlock)
+    val good = threaded(text("release"))
+    val bad = threaded(text("relaxed"))
+
+    for seed in 0u64..<16
+        val r = run_threads(good, thread_entries(["a", "a", "a"]), with_seed(seed))
+
+        assert_eq(r.outcome.text(), "ret i32 20, i32 20, i32 20")
+        // The bytes of `@n` when the run ends.
+        assert_eq((r.images[1].name, r.images[1].data[0], r.images[1].data[1]), ("@n", 60, 0))
+        assert(run_threads(bad, thread_entries(["a", "a", "a"]), with_seed(seed)).outcome.text().starts_with("UB 4 (data race) at nowhere in @a: load: thread "))
+
+// -- what each thread has of its own -----------------------------------------------------------------
+
+private val LOCAL = "global @l : i32 = i32 5, align 4, thread_local\nglobal @where : ptr = ptr null, align 8\n"
+
+@test
+threads_each_has_its_own_thread_locals()
+    val bump = "func @bump() -> i32 {\n    %x = load i32, @l, align 4\n    %y = add.wrap %x, i32 1\n    store %y, @l, align 4\n    ret %y\n}\n"
+    val a = "func @a() -> (i32, i32) {\n    %x = call @bump()\n    fence seq_cst\n    %y = call @bump()\n    ret %x, %y\n}\n"
+
+    assert_eq(outcomes("emit 1\n" + LOCAL + bump + a, ["a", "a", "a"]), "ret i32 6, i32 7, i32 6, i32 7, i32 6, i32 7")
+
+    // A made thread starts from the initialiser, not from its maker's copy.
+    val made = LOCAL + "func @t(%a: ptr) -> ptr {\n    %x = load i32, @l, align 4\n    store %x, %a, align 4\n    ret @l\n}\nglobal @r : i64 = i64 0, align 8\n"
+    val body = "    store i32 8, @l, align 4\n    %e = call @pthread_create(%h, ptr null, @t, @r)\n    %t = load ptr, %h, align 8\n" + JOIN + "    %x = load i32, @r, align 4\n    %y = load i32, @l, align 4\n"
+
+    assert_eq(mains(program(made, body + "    ret %x, %y", "(i32, i32)")), "ret i32 5, i32 8")
+    // The copy ends with its thread.
+    assert_eq(mains(program(made, body + "    %p = load ptr, %v, align 8\n    %q = load i32, %p, align 4\n    ret %q")),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: @l of thread 2 is dead: its thread ended")
+
+// Another thread's copy may be reached through a pointer, and races as any memory does.
+@test
+threads_a_thread_local_reached_from_another_thread_races()
+    val text = "emit 1\n" + LOCAL + "func @a() {\n    store.atomic release @l, @where, align 8\n    store i32 1, @l, align 4  #2:1\n    fence seq_cst\n    ret\n}\n" +
+        "func @b() {\n    %p = load.atomic acquire ptr, @where, align 8\n    %c = cmp.eq %p, ptr null\n    br.if %c, ^no, ^go\n^go:\n    store i32 2, %p, align 4  #3:1\n    ret\n^no:\n    ret\n}\n"
+    val got = outcomes(text, ["a", "b"])
+
+    assert(got.contains("UB 4 (data race) at 3:1 in @b: store: thread 2's write of 4 bytes at offset 0 of @l is not ordered with thread 1's write of 4 bytes at offset 0 at 2:1 in @a: store"), got)
+
+    val other = outcomes(text, ["b", "a"])
+
+    assert(other.contains("thread 1's write of 4 bytes at offset 0 of @l of thread 2 is not ordered with thread 2's write"), other)
+
+// A thread starts in its maker's rounding mode and flags (C17 § 7.6p2), and changes only its own.
+@test
+threads_each_has_its_own_floating_point_environment()
+    val set = "global @r : i32 = i32 0, align 4\nfunc @t(%a: ptr) -> ptr {\n    %m = fenv.round\n    store %m, @r, align 4\n    fenv.set.round i32 2\n    %x = call @putchar(i32 65)\n    fenv.set.flags i32 1\n    ret ptr null\n}\n"
+    val body = "    fenv.set.round i32 1\n" + START + JOIN + "    %x = load i32, @r, align 4\n    %m = fenv.round\n    %f = fenv.flags\n    ret %x, %m, %f"
+
+    assert_eq(mains(program(set, body, "(i32, i32, i32)")), "wrote \"A\", then ret i32 1, i32 1, i32 0")
+
+// -- memory shared ------------------------------------------------------------------------------------
+
+// Freeing memory conflicts with every access to it, and `calloc`'s zeros are its caller's writes.
+@test
+threads_the_heap_races_as_memory_does()
+    val hand = (o: string, make: string) -> s"emit 1\n${PTHREADS}global @p : ptr = ptr null, align 8\nfunc @a() {\n    %m = ${make}  #2:1\n    store.atomic ${o} %m, @p, align 8\n    ret\n}\n"
+    val take = (body: string) -> s"func @b() {\n    %p = load.atomic acquire ptr, @p, align 8\n    %c = cmp.eq %p, ptr null\n    br.if %c, ^no, ^go\n^go:\n${body}\n    ret\n^no:\n    ret\n}\n"
+    val zeroed = "call @calloc(i64 1, i64 4)"
+
+    assert_eq(outcomes(hand("release", zeroed) + take("    %x = load i32, %p, align 4  #3:1"), ["a", "b"]), "ret")
+
+    val late = outcomes(hand("relaxed", zeroed) + take("    %x = load i32, %p, align 4  #3:1"), ["a", "b"])
+
+    assert(late.contains("UB 4 (data race) at 3:1 in @b: load: thread 2's read of 4 bytes at offset 0 of @calloc #"), late)
+    assert(late.contains("is not ordered with thread 1's write of 4 bytes at offset 0 at 2:1 in @a: call"), late)
+
+    val freed = "func @a() {\n    %m = call @malloc(i64 4)\n    store i32 1, %m, align 4\n    store.atomic release %m, @p, align 8\n    %x = load i32, %m, align 4  #2:1\n    fence seq_cst\n    ret\n}\n"
+
+    for (f, call) in [("@free", "    call @free(%p)  #3:1"), ("@realloc", "    %q = call @realloc(%p, i64 8)  #3:1")]
+        val got = outcomes(s"emit 1\n${PTHREADS}global @p : ptr = ptr null, align 8\n" + freed + take(call), ["a", "b"])
+
+        assert(got.contains(s"UB 4 (data race) at 3:1 in @b: call: ${f}: thread 2's write of 4 bytes at offset 0 of @malloc #"), got)
+        assert(got.contains("is not ordered with thread 1's read of 4 bytes at offset 0 at 2:1 in @a: load"), got)
+
+    // An empty allocation has no byte to race for.
+    assert_eq(outcomes(s"emit 1\n${PTHREADS}func @a() {\n    %m = call @malloc(i64 0)\n    call @free(%m)\n    ret\n}\n", ["a", "a"]), "ret")
+
+// -- running by name ---------------------------------------------------------------------------------
+
+// Each function takes its own arguments, and objects are named by the thread that was given them.
+@test
+threads_each_function_takes_its_arguments()
+    val m = threaded("emit 1\nglobal @g : i64 = i64 0x900000000, align 8\nfunc @a(%x: i32, %p: ptr) -> i32 {\n    %y = load i32, %p, align 4\n    %z = add.wrap %x, %y\n    ret %z\n}\nfunc @b(%p: ptr) -> ptr {\n    ret %p\n}\n")
+    val bytes: Buf[u8] = buf()
+
+    for _ in 0..<4
+        bytes.push(1)
+
+    val one_arg = (a: RunArg) ->
+        val args: Buf[RunArg] = buf()
+
+        args.push(a)
+        args
+    val first: Buf[RunArg] = buf()
+
+    first.push(RaValue(int_val(32, of_u64(32, 30))))
+    first.push(RaGlobal(0, 4))
+
+    val es: Buf[ThreadEntry] = buf()
+
+    es.push(ThreadEntry("a", first))
+    es.push(ThreadEntry("b", one_arg(RaObject(bytes, 4))))
+
+    val r = run_threads(m, es, default_options())
+
+    assert(r.outcome.text().starts_with("ret i32 39, ptr 0x"), r.outcome.text())
+    assert(r.outcome.text().ends_with("(the object of thread 2's argument 0)"), r.outcome.text())
+    assert_eq(r.images[1].name, "the object of thread 2's argument 0")
+
+    es[1] = ThreadEntry("b", one_arg(RaAlias(0, 0)))
+    assert_eq(run_threads(m, es, default_options()).outcome.text(), "error: thread 2's argument 0 names argument 0, which made no object before it")
+
+    es[1] = ThreadEntry("b", one_arg(RaGlobal(1, 0)))
+    assert_eq(run_threads(m, es, default_options()).outcome.text(), "error: thread 2's argument 0 names global 1, and the module has 1")
+
+    es[1] = ThreadEntry("b", buf())
+    assert_eq(run_threads(m, es, default_options()).outcome.text(), "error: @b takes 1 parameters, and 0 were given")
+
+    es[1] = ThreadEntry("c", buf())
+    assert_eq(run_threads(m, es, default_options()).outcome.text(), "error: there is no function @c")
+    assert_eq(run_threads(m, buf(), default_options()).outcome.text(), "error: no function was given to run")
+
+// The run returns when every function it was given has, and a thread one of them made does not hold it.
+@test
+threads_the_run_waits_for_each_function_it_was_given()
+    val text = s"emit 1\n${PTHREADS}${ECHO}func @a() -> i32 {\n    slot $$h : 8 align 8\n    %h = addr $$h\n    %e = call @pthread_create(%h, ptr null, @t, ptr null)\n    ret i32 1\n}\nfunc @b() -> i32 {\n    %x = call @putchar(i32 66)\n    ret i32 2\n}\n" +
+        "func @c() -> i32 {\n    call @pthread_exit(ptr null)\n    ret i32 3\n}\n"
+
+    assert_eq(outcomes(text, ["a", "b"]), "wrote \"B\", then ret i32 1, i32 2")
+    assert_eq(outcomes(text, ["c", "b"]), "wrote \"B\", then exit 0")
+
+@test
+threads_limits_make_a_run_inconclusive()
+    val many = raw"""
+        func @main() -> i32 {
+            slot $h : 8 align 8
+            %h = addr $h
+            br ^next(i32 0)
+        ^next(%i: i32):
+            %e = call @pthread_create(%h, ptr null, @t, ptr null)
+            %j = add.wrap %i, i32 1
+            %c = cmp.eq %j, i32 COUNT
+            br.if %c, ^out, ^next(%j)
+        ^out:
+            ret %j
+        }
+        """
+    val made = (n: string) -> run_text(s"emit 1\n${PTHREADS}${ECHO}" + many.replace_all("COUNT", n), with_seed(0)).text()
+
+    assert_eq(made("255"), "ret i32 255")
+    assert_eq(made("256"), "inconclusive: the limit of 256 threads was reached")
+
+    // A thread's copies of the thread-locals count against the memory limit.
+    var o = with_seed(0)
+
+    o.max_bytes = 8
+    assert_eq(run_threads(threaded("emit 1\nglobal @l : i64 = i64 0, align 8, thread_local\nfunc @a() {\n    ret\n}\n"), thread_entries(["a", "a"]), o).outcome.text(),
+        "inconclusive: the memory limit of 8 bytes was reached")
+
+// A run of one function is the run `run_func` makes, whatever the scheduling options.
+@test
+threads_one_thread_runs_as_ever()
+    val m = threaded(GUARDED)
+    var o = default_options()
+
+    o.preempt = true
+    o.all_schedules = true
+    o.freeze_random = true
+
+    val one = run_threads(m, thread_entries(["main"]), o).outcome
+
+    assert_eq(one.text(), run_func(m, "main", buf(), o).text())
+    assert_eq((one.choices, one.places.len()), (1, run_func(m, "main", buf(), default_options()).places.len()))
+
+private val GUARDED = "emit 1\nglobal @g : i64 = i64 3, align 8\nfunc @main() -> i64 {\n    %f = freeze poison i64\n    store.atomic seq_cst %f, @g, align 8\n    fence seq_cst\n    %x = load i64, @g, align 8\n    ret %x\n}\n"

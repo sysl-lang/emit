@@ -1,0 +1,273 @@
+module org.emitcode.conform
+
+import sysl.buf.{Buf, buf}
+import org.emitcode.ir.{Module, parse_module, verify_text}
+import org.emitcode.opt.{OptLevel, Costs, module_phase, opt_level_name, rule_table, validation_off}
+import org.emitcode.cmit.{Target, CStd, MemoryFiles, memory_files, include_dir, check_file, lower, LowerOptions}
+
+// The runner (D1553–D1557): each program of a corpus lowered for a machine at one optimisation level,
+// run on each of the machine's paths, and the run held to the program's expectation. The runner's core
+// knows no target: a machine is data — its features, its C target, its pointer width, its costs — and a
+// list of paths, each a `RunPath` the target's own member supplies.
+
+// How a run ended. Every ending but an exit carries its whole text, so a report shows what the path
+// said in its own words: the interpreter's outcome line, or the signal the native program died of.
+enum Ending
+    // The program exited, by returning from `main` or calling `exit`, with this status (0–255).
+    Exit(code: int)
+    // The program stopped at a trap: the IR's `trap`, a `trap`-mode operation, or the machine's.
+    Trapped(text: string)
+    // The program went wrong without trapping: undefined behaviour the interpreter caught, or a signal
+    // other than a trap's.
+    Crashed(text: string)
+    // The program used up its budget: the interpreter's step or depth limit, or the native time limit.
+    Exhausted(text: string)
+    // No run could be made: the program did not compile, link or load.
+    Broken(text: string)
+
+// An ending as a report writes it: `exit 3`, or the text the ending carries.
+ending_text(e: Ending) -> string = e match
+    Exit(c) -> s"exit ${c}"
+    Trapped(t) -> t
+    Crashed(t) -> t
+    Exhausted(t) -> t
+    Broken(t) -> t
+
+// What one run did: how it ended, and every byte it wrote to standard output.
+struct Ran
+    ending: Ending
+    out: string
+
+// How much one run may use: the interpreter's steps, and the native program's milliseconds.
+struct Budget
+    steps: u64
+    ms: int
+
+// The budget each run of the suite gets (D1556): fifty million interpreter steps, and twenty seconds.
+default_budget() -> Budget = Budget(50000000, 20000)
+
+// One way of running a program on a machine: the IR interpreter, the native program, a target's derived
+// simulator, its emulator. A target's member implements this for each path it has, and lists them in
+// its `Machine`; the runner calls nothing else.
+trait RunPath
+    // The path's name in a report: `interp`, `a64`, `b8sim`.
+    name(self) -> string
+
+    // Module `m`, the program as the machine's front end left it at `level` (the module phase done, the
+    // function passes not), run within `budget`. The module is this run's own: the path may change it. A machine
+    // holds its paths by reference, so a run may keep what its path is made of, its costs among it.
+    @keeps(self)
+    run(self, m: &Module, level: OptLevel, budget: Budget) -> Ran
+end RunPath
+
+// A machine the suite runs on: what it supports, how its C is lowered, and its paths.
+struct Machine
+    // The name in a report: `a64`.
+    name: string
+    // The features it has, each one of `FEATURES`.
+    features: Buf[string]
+    // The width of its pointers, which an IR program is read with.
+    ptr_bits: u32
+    // cmit's description of its C: the sizes of the types, the ABI.
+    c: Target
+    // The compiler's own headers for it.
+    headers: MemoryFiles
+    // The costs its optimiser works to.
+    costs: Costs
+    paths: Buf[&RunPath]
+    // The runs known not to conform yet, each with why.
+    known: Buf[Known]
+
+// A program known not to conform on one path of a machine, at every level, and why (D1557): a gap of
+// the target's that is reported, not hidden. The run must still fail; one that conforms is a failure
+// of the suite, so the entry is removed the day the gap closes.
+struct Known
+    program: string
+    path: string
+    why: string
+
+// The directory every corpus file is read from, so a program's `#include "conform.h"` finds the header
+// beside it.
+val CORPUS_DIR = "corpus"
+
+// The C target machine `mc` compiles `p` for: the machine's own, read as C23 when `p` needs
+// `c23` and as C17 otherwise (D1720, D2692), so the corpus runs both editions whichever is cmit's default. The edition is a field of cmit's `Target`, so no command line is built or read.
+target_of(mc: &Machine, p: Program) -> Target
+    var t = mc.c
+
+    t.std = if reads_as_c23(p.needs.view()) then CStd.C23 else CStd.C17
+
+    t
+end target_of
+
+// Program `p` of a corpus whose headers are `headers`, made into a module for machine `mc` at `level`:
+// a C program lowered by cmit and through the module phase, an IR program read; or why it could not be.
+module_of(mc: &Machine, headers: []const (string, string), p: Program, level: OptLevel) -> Result[&Module, string]
+    val m = p.lang match
+        LangIr -> parse_module(p.text, mc.ptr_bits) match
+            Ok(m) -> m
+            Err(d) -> return Err(s"the IR does not read: ${d.message}")
+        LangC ->
+            var files = memory_files()
+
+            for i in 0..<mc.headers.names.len()
+                files.add(mc.headers.names[i], mc.headers.texts[i])
+
+            for (name, text) in headers
+                files.add(s"${CORPUS_DIR}/${name}", text)
+
+            val path = s"${CORPUS_DIR}/${p.name}.c"
+
+            files.add(path, p.text)
+
+            var dirs: Buf[string] = buf()
+
+            dirs.push(include_dir)
+
+            val l = lower(check_file(&files, path, dirs, "", target_of(mc, p)), LowerOptions())
+
+            if !l.ok() then return Err(s"cmit refuses it:\n${l.diagnostics()}")
+
+            val r = module_phase(l.m, level, mc.costs, true, rule_table(), validation_off())
+
+            if r.refused != "" then return Err(s"the module phase refuses it: ${r.refused}")
+
+            l.m
+
+    val v = verify_text(m)
+
+    if v == "" then Ok(m) else Err(s"the IR verifier refuses it:\n${v}")
+end module_of
+
+// `s` with every byte a report could not show plainly escaped, quoted.
+shown(s: string) -> string = s.debug_string()
+
+// How run `got` differs from expectation `e`, or "" where it conforms: the ending first, then the first
+// byte where the output differs. A run that could not be made has no output to compare.
+differences(e: Expectation, got: Ran) -> string
+    var ds: Buf[string] = buf()
+    val same_end = e.ending match
+        ExpExit(c) -> got.ending match
+            Exit(g) -> g == c
+            _ -> false
+        ExpTrap -> got.ending match
+            Trapped(_) -> true
+            _ -> false
+
+    if !same_end then ds.push(s"${ending_text(got.ending)}, expected ${expected_text(e.ending)}")
+
+    val broken = got.ending match
+        Broken(_) -> true
+        _ -> false
+
+    if !broken && got.out != e.out then
+        var k: usize = 0
+        val eb = e.out.bytes
+        val gb = got.out.bytes
+
+        while k < eb.len && k < gb.len && eb[k] == gb[k]
+            k += 1
+
+        ds.push(s"the output differs at byte ${k}: expected ${shown(e.out)}, got ${shown(got.out)}")
+
+    ds.join("; ")
+end differences
+
+// The features of `needs` that machine `mc` lacks, in `needs`'s order.
+missing_features(needs: []const string, mc: &Machine) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for n in needs
+        if !mc.features.contains(n) then out.push(n)
+
+    out
+end missing_features
+
+// What a run of the suite found: how many runs conformed, each failure, each known failure, and each
+// program skipped.
+struct Report
+    // `a64 at -O1`.
+    head: string
+    passed: int
+    failures: Buf[string]
+    known: Buf[string]
+    skips: Buf[string]
+
+    // `a64 at -O1: 40 passed, 0 failed, 1 known, 2 skipped`.
+    summary(self) -> string = s"${self.head}: ${self.passed} passed, ${self.failures.len()} failed, ${self.known.len()} known, ${self.skips.len()} skipped"
+
+    // The summary, then each failure, each known failure and each skip, a line each.
+    text(self) -> string
+        var b: Buf[string] = buf()
+
+        b.push(self.summary())
+        b.extend(self.failures.view())
+        b.extend(self.known.view())
+        b.extend(self.skips.view())
+        b.join("\n") + "\n"
+    end text
+end Report
+
+// The entry of `mc.known` for program `program` on path `path`, if any.
+known_entry(mc: &Machine, program: string, path: string) -> Option[Known]
+    for k in mc.known
+        if k.program == program && k.path == path then return Some(k)
+
+    None
+end known_entry
+
+// Why each entry of `mc.known` names nothing the run could meet: a program not in `c`, or a path the
+// machine does not have.
+known_problems(c: Corpus, mc: &Machine) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for k in mc.known
+        var program = false
+        var path = false
+
+        for p in c.programs
+            if p.name == k.program then program = true
+
+        for q in mc.paths
+            if q.name() == k.path then path = true
+
+        if !program then out.push(s"known failure ${k.program} on ${k.path}: no program ${k.program} in the corpus")
+        else if !path then out.push(s"known failure ${k.program} on ${k.path}: ${mc.name} has no path ${k.path}")
+
+    out
+end known_problems
+
+// The command-line flag of `level`: `-O1`.
+level_flag(level: OptLevel) -> string = "-" + opt_level_name(level)
+
+// Corpus `c` run on every path of machine `mc` at `level`, each run within `budget`. A corpus problem is a
+// failure, and so is a known failure that names nothing or that conforms; a program needing a feature the
+// machine lacks is a skip, with the features named.
+run_suite(c: Corpus, mc: &Machine, level: OptLevel, budget: Budget) -> Report
+    var r = Report(s"${mc.name} at ${level_flag(level)}", 0, buf(), buf(), buf())
+
+    r.failures.extend(c.problems.view())
+    r.failures.extend(known_problems(c, mc).view())
+
+    for p in c.programs
+        val missing = missing_features(p.needs.view(), mc)
+
+        if missing.len() > 0 then
+            r.skips.push(s"${p.name}${ext_of(p.lang)}: skipped: needs ${missing.join(", ")}, which ${mc.name} lacks")
+            continue
+
+        for path in mc.paths
+            val got = module_of(mc, c.headers.view(), p, level) match
+                Ok(m) -> path.run(m, level, budget)
+                Err(e) -> Ran(Broken(s"error: ${e}"), "")
+            val d = differences(p.expect, got)
+            val at = s"${p.name}${ext_of(p.lang)} at ${level_flag(level)} on ${path.name()}"
+
+            known_entry(mc, p.name, path.name()) match
+                Some(k) ->
+                    if d == "" then r.failures.push(s"${at}: conforms, but is listed as a known failure (${k.why}); remove the entry")
+                    else r.known.push(s"${at}: known failure (${k.why}): ${d}")
+                None -> if d == "" then r.passed += 1 else r.failures.push(s"${at}: ${d}")
+
+    r
+end run_suite

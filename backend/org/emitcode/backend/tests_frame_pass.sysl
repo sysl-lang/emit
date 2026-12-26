@@ -1,0 +1,1294 @@
+module org.emitcode.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.{align_up}
+import org.emitcode.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, SlotId, Func, new_func, SigId, LkInternal, NOWHERE,
+    EFF_READS, EFF_WRITES, EFF_CONTROL, EFF_ALL}
+
+// The shared frame pass (`frame.sysl`, `frame_code.sysl`, D996, D1350–D1359) on a toy target of its own,
+// `ft`, whose stack is reached the way the retro machines reach theirs: by offset-addressed forms whose
+// stack pointer is implicit, a short encoding for the near words and a long one past them. Its frame
+// objects are reached through twins that name a slot (`ld.s`, `st.s`, `addr.s`), which the frame pass
+// makes the final forms at a distance from the stack pointer, or, past every encoding's reach, an address
+// computed on a value before allocation and an access through it. It saves by pushing one register at a
+// time, has a link register a call overwrites and no frame record, and moves the stack pointer by
+// immediates of a plain range.
+
+enum PxCls derives Hash
+    PxReg
+
+enum PxOp derives Eq, Hash
+    // `d = imm`.
+    PxLi(@immediate imm: i64)
+    // `d = n + m`.
+    PxAdd
+    PxCopy
+    // A word at `sp + off`, and a store of one there.
+    PxLd(@immediate off: i64)
+    PxSt(@immediate off: i64)
+    // The same, `off` bytes into slot `s`: the twins the frame pass resolves.
+    PxLdS(@operand s: SlotId, @immediate off: i64)
+    PxStS(@operand s: SlotId, @immediate off: i64)
+    // `d = sp + off`, and its twin, the address `off` bytes into slot `s`.
+    PxAddr(@immediate off: i64)
+    PxAddrS(@operand s: SlotId, @immediate off: i64)
+    // The same with its offset named `k`, as the 48K's `ADDI` names its `imm`.
+    PxAddrK(@immediate k: i64)
+    PxAddrKS(@operand s: SlotId, @immediate k: i64)
+    // `d = n + imm`, `d = n - imm`.
+    PxAddI(@immediate imm: i64)
+    PxSubI(@immediate imm: i64)
+    // A value arriving in register `r` (the arg role).
+    PxArg(@operand r: u8)
+    // A word at `base + off`, and a store of one there.
+    PxLdX(@immediate off: i64)
+    PxStX(@immediate off: i64)
+    // A push and a pop of register `r`.
+    PxPush(@operand r: u8)
+    PxPop(@operand r: u8)
+    // `sp -= n`, `sp += n`.
+    PxSpSub(@immediate n: i64)
+    PxSpAdd(@immediate n: i64)
+    // `LINK r7, n` (push r7, r7 = sp, sp += n) and `UNLK r7`; `r7 = sp + n`, `sp = r7 - n`; a probe of
+    // `n` bytes below the stack pointer.
+    PxLink(@immediate n: i64)
+    PxUnlk
+    PxSetFp(@immediate n: i64)
+    PxSpFromFp(@immediate n: i64)
+    PxProbe(@immediate n: i64)
+    // A call, which writes the link register; an allocation that moves the stack pointer at run time.
+    PxCall
+    PxDyn
+    // Returns `n` in `r0`.
+    PxRet
+    PxJmp
+    // To `t` or to `e`, as the toy pleases.
+    PxBr
+
+private f_shape(op: PxOp) -> Desc[PxCls]
+    val d = def("d", PxReg)
+    val n = use("n", PxReg)
+
+    op match
+        PxLi(_) -> syntax_desc([d, imm[PxCls]("imm", -128, 127)], "li {d}, {imm}")
+        PxAdd -> syntax_desc([d, n, use("m", PxReg)], "add {d}, {n}, {m}")
+        PxCopy -> syntax_desc([d, n], "mov {d}, {n}")
+        // A word within 60 bytes in two bytes, within 4095 in four.
+        PxLd(_) ->
+            desc([d, imm("off", 0, 4095)], "ld {d}, [sp+{off}]", rep_bits("o", 12) + "ddd" + "00000000000000001", [bind("o", "off"), bind("d", "d")])
+                .encoded("oooo" + "ddd" + "000000100", [bind_part("o", "off", 0, 4), bind("d", "d")], [within("off", 0, 60, 4)])
+        PxSt(_) ->
+            desc([use("v", PxReg), imm("off", 0, 4095)], "st {v}, [sp+{off}]", rep_bits("o", 12) + "vvv" + "00000000000000010", [bind("o", "off"), bind("v", "v")])
+                .encoded("oooo" + "vvv" + "000000101", [bind_part("o", "off", 0, 4), bind("v", "v")], [within("off", 0, 60, 4)])
+        PxLdS(_, _) -> syntax_desc([d, slot[PxCls]("s"), imm("off", 0, 65535)], "ld {d}, [{s}+{off}]")
+        PxStS(_, _) -> syntax_desc([use("v", PxReg), slot[PxCls]("s"), imm("off", 0, 65535)], "st {v}, [{s}+{off}]")
+        PxAddr(_) -> desc([d, imm("off", 0, 4095)], "addr {d}, sp+{off}", rep_bits("o", 12) + "ddd" + "00000000000000011", [bind("o", "off"), bind("d", "d")])
+        PxAddrS(_, _) -> syntax_desc([d, slot[PxCls]("s"), imm("off", 0, 65535)], "addr {d}, {s}+{off}")
+        PxAddrK(_) -> syntax_desc([d, imm("k", 0, 4095)], "addk {d}, sp+{k}")
+        PxAddrKS(_, _) -> syntax_desc([d, slot[PxCls]("s"), imm("k", 0, 65535)], "addk {d}, {s}+{k}")
+        PxAddI(_) -> syntax_desc([d, n, imm("imm", 0, 4095)], "addi {d}, {n}, {imm}")
+        PxSubI(_) -> syntax_desc([d, n, imm("imm", 0, 4095)], "subi {d}, {n}, {imm}")
+        PxArg(_) -> syntax_desc([def_any[PxCls]("d"), preg[PxCls]("r", PxReg)], "arg {d}, r{r}", [Placed("d", "r")])
+        PxLdX(_) -> syntax_desc([d, use("base", PxReg), imm("off", -2048, 2047)], "ld {d}, [{base}+{off}]")
+        PxStX(_) -> syntax_desc([use("v", PxReg), use("base", PxReg), imm("off", -2048, 2047)], "st {v}, [{base}+{off}]")
+        PxPush(_) -> syntax_desc([preg[PxCls]("r", PxReg)], "push r{r}")
+        PxPop(_) -> syntax_desc([preg[PxCls]("r", PxReg)], "pop r{r}")
+        PxSpSub(_) -> syntax_desc([imm[PxCls]("n", 0, 4092, 4)], "sub sp, {n}")
+        PxSpAdd(_) -> syntax_desc([imm[PxCls]("n", 0, 4092, 4)], "add sp, {n}")
+        PxLink(_) -> syntax_desc([imm[PxCls]("n", -65536, 0)], "link r7, {n}")
+        PxUnlk -> syntax_desc[PxCls]([], "unlk r7")
+        PxSetFp(_) -> syntax_desc([imm[PxCls]("n", 0, 4095)], "add r7, sp, {n}")
+        PxSpFromFp(_) -> syntax_desc([imm[PxCls]("n", 0, 4095)], "sub sp, r7, {n}")
+        PxProbe(_) -> syntax_desc([imm[PxCls]("n", 0, 1048576)], "probe {n}")
+        PxCall -> syntax_desc[PxCls]([], "call")
+        PxDyn -> syntax_desc[PxCls]([], "dyn")
+        PxRet -> syntax_desc([n], "ret {n}", [Fixed("n", 0)])
+        PxJmp -> syntax_desc([label[PxCls]("t", -512, 508, 4)], "jmp {t}")
+        PxBr -> syntax_desc([label[PxCls]("t", -512, 508, 4), label[PxCls]("e", -512, 508, 4)], "br {t}, {e}")
+
+private rep_bits(c: string, n: u32) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+private f_banks() -> Buf[BankDesc]
+    var out: Buf[BankDesc] = buf()
+
+    // `r0`–`r5` the allocator's, `r4` and `r5` kept by a call; `r6`, the link register, and `r7` reserved.
+    out.push(bank_desc("r", [0, 1, 2, 3, 4, 5], [6, 7], [4, 5]))
+    out
+
+private f_classes() -> Buf[ClassDesc[PxCls]]
+    var out: Buf[ClassDesc[PxCls]] = buf()
+
+    out.push(class_desc(PxReg, "reg", 0, [0, 1, 2, 3, 4, 5, 6, 7], 32))
+    out
+
+private f_roles() -> Roles[PxOp, PxCls]
+    var r: Roles[PxOp, PxCls] = Roles()
+
+    r.copies.push(copy_role(Some(PxReg), Some(PxReg), PxCopy))
+    r.spills.push(slot_role(Some(PxReg), PxStS(SlotId(0), 0)))
+    r.reloads.push(slot_role(Some(PxReg), PxLdS(SlotId(0), 0)))
+    r.jump = Some(PxJmp)
+    r.calls.push(call_role(PxCall))
+    r.moves_sp.push(PxDyn)
+    r.save_set = Some(set_role(PxPush(0), ["r"], 1))
+    r.restore_set = Some(set_role(PxPop(0), ["r"], 1).moving(SmPop))
+    r.returns.push(PxRet)
+    r.sp_moves.push(frame_role(PxSpSub(0), "n").subtracting())
+    r.sp_moves.push(frame_role(PxSpAdd(0), "n"))
+    r.frame_access.push(access_role(PxLdS(SlotId(0), 0), PxLd(0), "off").through(PxLdX(0), "base"))
+    r.frame_access.push(access_role(PxStS(SlotId(0), 0), PxSt(0), "off").through(PxStX(0), "base"))
+    r.frame_addr = Some(access_role(PxAddrS(SlotId(0), 0), PxAddr(0), "off"))
+    r.addr_add = Some(frame_role(PxAddI(0), "imm").on_addr(["d", "n"]))
+    r
+
+// The toy: a 4-byte stack, `r6` the link register, no frame pointer and no scratch register.
+private f_target() -> TargetDesc[PxOp, PxCls]
+    var t = TargetDesc("ft", f_banks(), f_classes(), describe_forms(op -> f_shape(op)))
+
+    t.roles = f_roles()
+    t.frame = FrameDesc(4, 0, false, None, Some(6), None)
+    t.allocates = true
+    t.frames = true
+    t
+
+struct PxL
+end PxL
+
+impl Level for PxL
+    type Op = PxOp
+    type Ty = PxCls
+    type Rule = PxCls
+    type Env = u32
+
+    desc(op: PxOp) -> OpDesc[PxCls]
+        val effects = op match
+            PxLd(_) | PxLdS(_, _) | PxLdX(_) | PxPop(_) -> EFF_READS
+            PxSt(_) | PxStS(_, _) | PxStX(_) | PxPush(_) -> EFF_WRITES
+            PxCall | PxDyn -> EFF_ALL
+            PxRet | PxJmp | PxBr -> EFF_CONTROL
+            _ -> 0
+        val term = op == PxRet || op == PxJmp || op == PxBr
+
+        OpDesc(effects, false, term, op == PxJmp || op == PxBr, RkNone, 0, 0, false, use_count(f_shape(op)), PxReg)
+
+    word(op: PxOp) -> string = op_word(f_shape(op), op)
+
+    ty_text(env: u32, t: PxCls) -> string = "reg"
+
+    refers(c: *Checker[PxL], i: InstId) -> string = ""
+
+    check(c: *Checker[PxL], b: BlockId, i: InstId) = ()
+end Level
+
+// The description each test frames with; a test that changes it says so.
+@thread_local
+var PX_DESC: Option[TargetDesc[PxOp, PxCls]] = None
+
+struct PxT
+end PxT
+
+impl Target for PxT
+    type L = PxL
+
+    description() -> TargetDesc[PxOp, PxCls] = PX_DESC match
+        Some(t) -> t
+        None -> f_target()
+end Target
+
+// -- building and printing toy functions --------------------------------------------------------------
+
+private ff() -> &Func[PxL]
+    PX_DESC = None
+    new_func[PxL]("t", SigId(0), LkInternal, [])
+
+// An operation at the end of block `b` with as many results as its form writes; its first, or an invalid
+// value.
+private fi(f: &Func[PxL], b: BlockId, op: PxOp, args: []const ValueId) -> ValueId
+    var rs: Buf[PxCls] = buf()
+
+    for o in f_shape(op).operands
+        if writes_value(o) then rs.push(PxReg)
+
+    val i = f.inst(b, op, args, rs.view(), [], 0, "", NOWHERE)
+
+    if rs.is_empty() then ValueId(0) else f.inst_at(i).result(0)
+
+private fbr(f: &Func[PxL], b: BlockId, op: PxOp, to: []const BlockId)
+    var ss: Buf[(BlockId, []const ValueId)] = buf()
+
+    for t in to
+        ss.push((t, []))
+
+    f.inst(b, op, [], [], ss.view(), 0, "", NOWHERE)
+
+// Instance `i` of `f` in the toy's syntax: a value by its register where `reg` gives one, else `v` and
+// its number; a slot by its name.
+private inst_text(f: &Func[PxL], reg: Buf[PReg], i: InstId) -> string
+    val n = f.inst_at(i)
+    val d = desc_of(PxT.description(), n.op)
+    var names: Buf[string] = buf()
+    var texts: Buf[string] = buf()
+    var a: u32 = 0
+    var r: u32 = 0
+
+    for o in d.operands
+        names.push(o.name)
+
+        val v = if is_value_kind(o.kind)
+            val id = if writes_value(o) then n.result(r) else f.arg(i, a)
+
+            if writes_value(o) then r += 1 else a += 1
+
+            if id.ix() < reg.len() && reg[id.ix()] != NOREG then s"r${reg[id.ix()]}" else s"v${id.ix()}"
+        else
+            operand_value(n.op, o.name) match
+                Some(OvInt(x)) -> s"${x}"
+                Some(OvId(_, k)) -> "$" + f.slots[usize(k)].name
+                _ -> "L"
+
+        texts.push(v)
+
+    render_syntax(parse_syntax(d.syntax).unwrap(), p -> p match
+        SHole(name, _) ->
+            var out = HoleText("", false)
+
+            for k in 0..<names.len()
+                if names[k] == name then out = HoleText(texts[k], true)
+
+            out
+        _ -> HoleText("", false))
+
+// Every block of `f`, its instances one to a line.
+private f_text(f: &Func[PxL], reg: Buf[PReg]) -> string
+    var out: Buf[string] = buf()
+
+    for bi in 0..<f.blocks.len()
+        for i in f.blocks[bi].insts
+            out.push(inst_text(f, reg, i))
+
+    out.join("\n")
+
+private no_regs() -> Buf[PReg] = buf()
+
+// The frame pass on `f` as allocated by `reg`, its frame saving `saved`: the text, or the refusal.
+private framed(f: &Func[PxL], reg: Buf[PReg], saved: []const PReg) -> string
+    var s: Buf[PReg] = buf()
+
+    s.extend(saved)
+
+    frame[PxT](f, reg, s) match
+        Ok(_) -> f_text(f, reg)
+        Err(e) -> "refused: " + e
+
+// `f` allocated, then framed with the callee-saved registers it uses.
+private allocated(f: &Func[PxL]) -> string
+    val asg = allocate[PxT](f) match
+        Ok(a) -> a
+        Err(e) -> return "refused: " + e
+    var saved: Buf[PReg] = buf()
+
+    for r in asg.reg
+        if (r == 4 || r == 5) && !saved.contains(r) then saved.push(r)
+
+    framed(f, asg.reg, saved.view())
+
+private bound_text(f: &Func[PxL]) -> string = bound_frame[PxT](f) match
+    Ok(_) -> "ok"
+    Err(e) -> e
+
+private code_err(r: Result[FrameCode[PxOp], string]) -> string = r match
+    Ok(_) -> "ok"
+    Err(e) -> e
+
+private tiers_text(ts: Buf[Tier]) -> string
+    var out: Buf[string] = buf()
+
+    for x in ts
+        out.push(s"${x.lo}..${x.hi}/${x.scale} in ${x.bytes}")
+
+    out.join("; ")
+
+// -- the description ------------------------------------------------------------------------------------
+
+private defects_in(t: TargetDesc[PxOp, PxCls]) -> string = lines(verify_target(t))
+
+@test
+frame_pass_the_toy_is_sound()
+    assert_eq(defects_in(f_target()), "")
+
+@test
+frame_pass_a_set_that_moves_the_stack_pointer_the_wrong_way_is_refused()
+    var t = f_target()
+
+    t.roles.save_set = Some(set_role(PxPush(0), ["r"], 1).moving(SmPop))
+    t.roles.restore_set = Some(set_role(PxPop(0), ["r"], 1).moving(SmPre).at("r", SmPre))
+    t.roles.restore_set_and_return = Some(set_role(PxPop(0), ["r"], 1))
+    t.roles.save_set_first = Some(set_role(PxPush(0), ["r"], 1).at("r", SmAt))
+    t.roles.restore_set_last = Some(set_role(PxPop(0), ["r"], 1).moving(SmPost))
+    assert_eq(defects_in(t),
+        "the save set, form 'PxPush', moves the stack pointer up by what it pops, which the save set does not\n" +
+        "the restore set, form 'PxPop', moves the stack pointer by its offset before it stores, which the restore set does not\n" +
+        "the restore set, form 'PxPop', names offset 'r', a physical register; its offset is an immediate\n" +
+        "the restore set that returns, form 'PxPop', moves the stack pointer down by what it pushes, which the restore set that returns does not\n" +
+        "the save that allocates, form 'PxPush', moves the stack pointer at an offset, which the save that allocates does not\n" +
+        "the save that allocates, form 'PxPush', names offset 'r', a physical register; its offset is an immediate\n" +
+        "the restore that frees, form 'PxPop', is placed by an offset from the stack pointer and names none\n")
+
+@test
+frame_pass_a_save_set_and_a_restore_set_that_do_not_mirror_are_refused()
+    var t = f_target()
+
+    t.roles.restore_set = Some(set_role(PxLdS(SlotId(0), 0), ["d"], 1).at("off", SmAt))
+    assert_eq(defects_in(t), "the save set and the restore set do not mirror: one pushes or pops, the other stores or loads at an offset\n")
+
+@test
+frame_pass_a_set_whose_register_operand_is_neither_a_register_nor_the_stack_pointer_is_refused()
+    // `addi d, n, imm` as a save set of `n`.
+    var t = f_target()
+
+    t.roles.save_set = Some(set_role(PxAddI(0), ["n"], 1).on_sp(["d", "q", "imm"]))
+    assert_eq(defects_in(t),
+        "the save set, form 'PxAddI', has no operand 'q'\n" +
+        "the save set, form 'PxAddI', names 'imm' as the stack pointer, an immediate; it is a register operand\n" +
+        "the save set, form 'PxAddI', reads the stack pointer as a register, and the frame names none\n")
+    t.roles.save_set = Some(set_role(PxAddI(0), ["n"], 1))
+    assert_eq(defects_in(t), "the save set, form 'PxAddI', has register operand 'd', which is neither one of its registers nor the stack pointer\n")
+    t.frame.stack_pointer = Some(7)
+    t.roles.save_set = Some(set_role(PxAddI(0), ["n"], 1).on_sp(["d"]))
+    assert_eq(defects_in(t), "")
+
+@test
+frame_pass_an_amount_a_predicate_tests_must_be_stated()
+    var t = f_target()
+
+    t.forms[form_index(PxSpSub(0))].desc = syntax_desc([pred[PxCls]("n", "near")], "sub sp, {n}")
+    assert_eq(defects_in(t), "the stack pointer move, form 'PxSpSub', tests its amount 'n' by predicate 'near', which the description does not state\n")
+
+@test
+frame_pass_an_offset_with_no_field_of_the_op_is_refused()
+    var t = f_target()
+
+    t.forms[form_index(PxSpSub(0))].desc = syntax_desc([imm[PxCls]("n", 0, 4092, 4), imm[PxCls]("k", 0, 8)], "sub sp, {n}, {k}")
+    t.roles.sp_moves[0] = frame_role(PxSpSub(0), "k").subtracting()
+    assert_eq(defects_in(t), "the stack pointer move, form 'PxSpSub', cannot hold a number in its amount 'k'\n" +
+        "form 'PxSpSub': immediate 'k' is no @immediate of the op\n")
+
+@test
+frame_pass_a_frame_role_of_the_wrong_shape_is_refused()
+    var t = f_target()
+
+    t.roles.sp_moves.push(frame_role(PxSpSub(0)))
+    t.roles.sp_moves.push(frame_role(PxSpSub(0), "x"))
+    t.roles.sp_moves.push(frame_role(PxRet, "n"))
+    t.roles.set_fp = Some(frame_role(PxAdd, "imm").on_fp(["d"]).on_sp(["n"]))
+    t.roles.unlink = Some(frame_role(PxUnlk))
+    t.roles.probe = Some(frame_role(PxCopy, "n"))
+    assert_eq(defects_in(t),
+        "the stack pointer move, form 'PxSpSub', names no immediate for its amount\n" +
+        "the stack pointer move, form 'PxSpSub', has no operand 'x'\n" +
+        "the stack pointer move, form 'PxRet', names amount 'n', a register; its amount is an immediate\n" +
+        "the stack pointer move, form 'PxRet', has register operand 'n', which is neither the stack pointer, the frame pointer nor its address\n" +
+        "the frame pointer set, form 'PxAdd', has no operand 'imm'\n" +
+        "the frame pointer set, form 'PxAdd', reads the stack pointer as a register, and the frame names none\n" +
+        "the frame pointer set, form 'PxAdd', reads the frame pointer as a register, and the frame names none\n" +
+        "the frame pointer set, form 'PxAdd', has register operand 'm', which is neither the stack pointer, the frame pointer nor its address\n" +
+        "the probe, form 'PxCopy', names amount 'n', a register; its amount is an immediate\n" +
+        "the probe, form 'PxCopy', has register operand 'd', which is neither the stack pointer, the frame pointer nor its address\n" +
+        "the probe, form 'PxCopy', has register operand 'n', which is neither the stack pointer, the frame pointer nor its address\n")
+
+@test
+frame_pass_a_frame_access_of_the_wrong_shape_is_refused()
+    var t = f_target()
+
+    // No frame object; a final form with other registers; through a form whose base is no register it reads.
+    t.roles.frame_access[0] = access_role(PxLd(0), PxSt(0), "off").through(PxLdS(SlotId(0), 0), "s")
+    // A final form with no offset, and a twin with two results' worth of difference.
+    t.roles.frame_access[1] = access_role(PxStS(SlotId(0), 0), PxSpSub(0), "off").through(PxStX(0), "q")
+    assert_eq(defects_in(t),
+        "the frame access, form 'PxLd', has 0 frame objects; a frame access has one\n" +
+        "the frame access, form 'PxLd', has register operands d def register, and its final form 'PxSt' v use register\n" +
+        "the frame access's form through an address, 'PxLdS', names base 's', a frame object; a base is a register it reads\n" +
+        "the frame access's final form 'PxSpSub' has no operand 'off'\n" +
+        "the frame access, form 'PxStS', has register operands v use register, and its final form 'PxSpSub' none\n" +
+        "the frame access's form through an address, 'PxStX', has no operand 'q'\n" +
+        "the frame access, form 'PxStS', has register operands v use register, and its form through an address 'PxStX' v use register, base use register\n" +
+        "the reload of class 'reg', form 'PxLdS', is no frame access\n")
+
+@test
+frame_pass_a_frame_address_has_one_result_and_no_operand()
+    var t = f_target()
+
+    t.roles.frame_addr = Some(access_role(PxStS(SlotId(0), 0), PxSt(0), "off"))
+    assert_eq(defects_in(t), "the frame address, form 'PxStS', has 0 results and 1 operand; a frame address has one result and no operand\n")
+
+@test
+frame_pass_a_framed_target_owes_its_roles()
+    var t = f_target()
+
+    t.roles.returns = buf()
+    t.roles.sp_moves = buf()
+    t.roles.save_set = None
+    t.roles.restore_set = None
+    t.roles.spills = buf()
+    t.roles.reloads.push(slot_role(Some(PxReg), PxLdS(SlotId(0), 0)))
+    assert_eq(defects_in(t),
+        "class 'reg' has more than one reload role\n" +
+        "the target is framed and has no return\n" +
+        "the target is framed and has no stack pointer move\n" +
+        "the target is framed and saves registers, and has no save set\n" +
+        "class 'reg' has no spill role\n")
+    // A record needs the frame pointer set.
+    t = f_target()
+    t.frame = FrameDesc(4, 0, true, Some(7), Some(6), None)
+    assert_eq(defects_in(t), "the target is framed with a record, and has no frame pointer set\n")
+    // Not framed: none of it is owed.
+    t = f_target()
+    t.frames = false
+    t.roles.returns = buf()
+    t.roles.sp_moves = buf()
+    assert_eq(defects_in(t), "")
+
+@test
+frame_pass_a_save_set_without_its_restore_is_refused()
+    var t = f_target()
+
+    t.roles.restore_set = None
+    assert_eq(defects_in(t), "the description has a save set or a restore set without the other\n")
+
+@test
+frame_pass_the_stack_pointer_register_is_reserved()
+    var t = f_target()
+
+    t.frame.stack_pointer = Some(3)
+    assert_eq(defects_in(t), "the stack pointer, register 3, is not reserved\n")
+    t.frame.stack_pointer = Some(9)
+    assert_eq(defects_in(t), "the stack pointer, register 9, is in no class\nthe stack pointer, register 9, is not reserved\n")
+
+@test
+frame_pass_tiers_come_from_the_final_forms_encodings_shortest_first()
+    val t = f_target()
+
+    // `ld`: two bytes to 60 in fours, four bytes to 4095.
+    assert_eq(tiers_text(access_tiers(t, t.roles.frame_access[0])), "0..60/4 in 2; 0..4095/1 in 4")
+    assert_eq(tiers_text(access_tiers(t, t.roles.frame_access[1])), "0..60/4 in 2; 0..4095/1 in 4")
+    assert_eq(reach_of(t, t.roles.frame_access[0]), 4095)
+    assert_eq(shortest_reach(t), 4095)
+    assert_eq(tier_gain(t, t.roles.frame_access[0]), 2)
+    // `addr` has one encoding: no gain in placing what it reaches near.
+    assert_eq(tiers_text(access_tiers(t, t.roles.frame_addr.unwrap())), "0..4095/1 in 4")
+    assert_eq(tier_gain(t, t.roles.frame_addr.unwrap()), 0)
+
+@test
+frame_pass_a_tier_holds_its_multiples_alone()
+    val x = Tier(0, 60, 4, 2)
+
+    assert(x.holds(0) && x.holds(4) && x.holds(60))
+    assert(!x.holds(-4) && !x.holds(2) && !x.holds(61) && !x.holds(64))
+    assert(Tier(-8, 8, 1, 4).holds(-8) && !Tier(-8, 8, 1, 4).holds(9))
+
+@test
+frame_pass_reaches_tells_each_tier_apart()
+    val t = f_target()
+    val r = t.roles.frame_access[0]
+
+    assert(reaches(t, r, 0) && reaches(t, r, 60) && reaches(t, r, 61) && reaches(t, r, 4095))
+    assert(!reaches(t, r, 4096) && !reaches(t, r, -1))
+
+@test
+frame_pass_an_unencoded_final_form_reaches_its_operands_range()
+    var t = f_target()
+
+    t.roles.frame_access[0] = access_role(PxLdS(SlotId(0), 0), PxLdX(0), "off")
+    assert_eq(tiers_text(access_tiers(t, t.roles.frame_access[0])), "-2048..2047/1 in 0")
+    assert_eq(shortest_reach(t), 2047)
+    assert_eq(tier_gain(t, t.roles.frame_access[0]), 0)
+
+@test
+frame_pass_a_guard_on_another_register_drops_its_encoding()
+    // The 48K's `[r15 + 0..252]` holds only where the base is the stack pointer: kept where the base is the
+    // stack pointer the frame names, dropped where it is another.
+    var t = f_target()
+
+    t.forms[form_index(PxLdX(0))].desc = desc([def("d", PxReg), use("base", PxReg), imm("off", -2048, 2047)], "ld {d}, [{base}+{off}]",
+        rep_bits("o", 12) + "ddd" + "bbb" + "00000000000001", [bind("o", "off"), bind("d", "d"), bind("b", "base")])
+        .encoded("oooooo" + "ddd" + "0000101", [bind_part("o", "off", 0, 4), bind("d", "d")], [equals("base", 7), within("off", 0, 252, 4)])
+    t.roles.frame_access[0] = access_role(PxLdS(SlotId(0), 0), PxLdX(0), "off").on_sp(["base"])
+    assert_eq(tiers_text(access_tiers(t, t.roles.frame_access[0])), "-2048..2047/1 in 4")
+    t.frame.stack_pointer = Some(7)
+    assert_eq(tiers_text(access_tiers(t, t.roles.frame_access[0])), "0..252/4 in 2; -2048..2047/1 in 4")
+
+@test
+frame_pass_no_frame_access_has_no_reach()
+    var t = f_target()
+
+    t.roles.frame_access = buf()
+    assert_eq(shortest_reach(t), -1)
+
+// -- the order of the slots (D1355) ------------------------------------------------------------------
+
+@test
+frame_pass_slots_a_frame_access_reaches_go_first_by_gain_per_byte()
+    var xs: Buf[SlotFact] = buf()
+
+    xs.push(SlotFact("a", 4, 4, 0, false))
+    xs.push(SlotFact("b", 4, 4, 6, true))
+    xs.push(SlotFact("c", 4, 4, 16, true))
+    xs.push(SlotFact("d", 16, 16, 0, false))
+    xs.push(SlotFact("e", 8, 8, 16, true))
+    xs.push(SlotFact("f", 4, 4, 0, true))
+
+    // Reached first: `c` (4 a byte), `e` (2), `b` (1.5), `f` (0); then by alignment and size, `d`, `a`.
+    val o = slot_order(xs)
+
+    assert_eq(o.len(), 6)
+    assert_eq(o[0], 2)
+    assert_eq(o[1], 4)
+    assert_eq(o[2], 1)
+    assert_eq(o[3], 5)
+    assert_eq(o[4], 3)
+    assert_eq(o[5], 0)
+
+// Where nothing says which slot gains most, those of at most 16 bytes come first by alignment and then size,
+// and the larger ones after them, smallest first (D2559).
+@test
+frame_pass_small_slots_go_before_large_ones()
+    var xs: Buf[SlotFact] = buf()
+
+    xs.push(SlotFact("a", 4096, 16))
+    xs.push(SlotFact("b", 1, 1))
+    xs.push(SlotFact("c", 17, 1))
+    xs.push(SlotFact("d", 16, 1))
+    xs.push(SlotFact("e", 8, 8))
+    xs.push(SlotFact("f", 40, 8))
+    xs.push(SlotFact("g", 40, 16))
+    xs.push(SlotFact("h", 4, 8))
+    xs.push(SlotFact("i", 0, 1))
+
+    var names = ""
+
+    for k in slot_order(xs)
+        names = names + xs[k].name
+
+    assert_eq(names, "ehdbicgfa")
+
+    // A gain is asked first, whatever the size.
+    xs.push(SlotFact("j", 4096, 8, 1, false))
+    assert_eq(slot_order(xs)[0], 9)
+
+@test
+frame_pass_equal_slots_keep_their_order()
+    var xs: Buf[SlotFact] = buf()
+
+    xs.push(SlotFact("a", 4, 4, 2, true))
+    xs.push(SlotFact("b", 4, 4, 2, true))
+    xs.push(SlotFact("c", 0, 1, 0, false))
+
+    val o = slot_order(xs)
+
+    assert_eq(o[0], 0)
+    assert_eq(o[1], 1)
+    assert_eq(o[2], 2)
+
+@test
+frame_pass_an_access_in_a_loop_weighs_eight_times_one_outside()
+    // `$x` read three times in the entry, `$y` once in a loop: `$y` is nearer.
+    val f = ff()
+    val e = f.entry()
+    val l = f.block(f.body(), [], "l")
+    val z = f.block(f.body(), [], "z")
+    val x = f.slot("x", 4, 4)
+    val y = f.slot("y", 4, 4)
+
+    for _ in 0..<3
+        fi(f, e, PxLdS(x, 0), [])
+
+    fbr(f, e, PxJmp, [l])
+    fi(f, l, PxLdS(y, 0), [])
+    fbr(f, l, PxBr, [l, z])
+    fi(f, z, PxRet, [fi(f, z, PxLi(0), [])])
+
+    val facts = frame_facts[PxT](f, buf())
+
+    assert_eq(facts.slots[0].gain, 6)
+    assert_eq(facts.slots[1].gain, 16)
+    assert(facts.slots[0].direct && facts.slots[1].direct)
+
+    val fr = frameLayout[PxT](f, buf()).unwrap()
+
+    assert_eq(fr.slot_at[1], 0)
+    assert_eq(fr.slot_at[0], 4)
+
+@test
+frame_pass_a_slot_only_its_address_is_taken_of_goes_after_those_accessed()
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 4, 4)
+    val b = f.slot("b", 4, 4)
+
+    fi(f, e, PxAddrS(a, 0), [])
+    fi(f, e, PxLdS(b, 0), [])
+    fi(f, e, PxRet, [fi(f, e, PxLi(0), [])])
+
+    val facts = frame_facts[PxT](f, buf())
+
+    assert(!facts.slots[0].direct && facts.slots[1].direct)
+    assert_eq(facts.slots[0].gain, 0)
+
+    val fr = frameLayout[PxT](f, buf()).unwrap()
+
+    assert_eq(fr.slot_at[1], 0)
+    assert_eq(fr.slot_at[0], 4)
+
+// -- the bound before allocation (D1359) -------------------------------------------------------------
+
+// `$b` (4 bytes) read and `$a` (`n` bytes) stored to at 8; `$b` goes first.
+private two_slots(n: u64) -> &Func[PxL]
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", n, 4)
+    val b = f.slot("b", 4, 4)
+    val v = fi(f, e, PxLi(7), [])
+
+    fi(f, e, PxStS(a, 8), [v])
+    fi(f, e, PxRet, [fi(f, e, PxLdS(b, 0), [])])
+    f
+
+@test
+frame_pass_a_slot_within_the_bound_is_left_alone()
+    // Two values may spill, 4 bytes each, padding included: 14 bytes, then `$b` at 16, `$a` at 20; 4076
+    // bytes end at 4095.
+    val f = two_slots(4076)
+
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "li v0, 7\nst v0, [$a+8]\nld v1, [$b+0]\nret v1")
+
+@test
+frame_pass_a_slot_past_the_bound_is_reached_through_an_address_value()
+    // One byte more and `$a` may end past 4095: its store becomes its address, on a new value, and a store
+    // through it.
+    val f = two_slots(4077)
+
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "li v0, 7\naddr v2, $a+8\nst v0, [v2+0]\nld v1, [$b+0]\nret v1")
+
+@test
+frame_pass_the_bound_carries_the_offset_to_an_address_form_naming_it_otherwise()
+    // The access's offset is `off`, the frame address's `k`: the 8 bytes go into `k`.
+    var t = f_target()
+
+    t.roles.frame_addr = Some(access_role(PxAddrKS(SlotId(0), 0), PxAddrK(0), "k"))
+
+    val f = two_slots(4077)
+
+    PX_DESC = Some(t)
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "li v0, 7\naddk v2, $a+8\nst v0, [v2+0]\nld v1, [$b+0]\nret v1")
+    PX_DESC = None
+
+@test
+frame_pass_the_bound_counts_a_spill_slot_for_every_value()
+    // A third value moves the bound by 7 bytes, so `$b` is at 24 and `$a` of 4072 bytes, which fitted with
+    // two, may now end at 4099.
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 4072, 4)
+    val b = f.slot("b", 4, 4)
+    val v = fi(f, e, PxLi(7), [])
+    val w = fi(f, e, PxLi(8), [])
+
+    fi(f, e, PxStS(a, 8), [v])
+    fi(f, e, PxStS(a, 12), [w])
+    fi(f, e, PxRet, [fi(f, e, PxLdS(b, 0), [])])
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "li v0, 7\nli v1, 8\naddr v3, $a+8\nst v0, [v3+0]\naddr v4, $a+12\nst v1, [v4+0]\nld v2, [$b+0]\nret v2")
+
+@test
+frame_pass_a_far_load_goes_through_an_address_too()
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 5000, 4)
+
+    fi(f, e, PxRet, [fi(f, e, PxLdS(a, 4996), [])])
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "addr v1, $a+4996\nld v0, [v1+0]\nret v0")
+
+@test
+frame_pass_the_bound_is_skipped_with_a_scratch_register_or_no_frame_access()
+    val f = two_slots(5000)
+
+    var t = f_target()
+
+    t.frame.scratch = Some(7)
+    PX_DESC = Some(t)
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "li v0, 7\nst v0, [$a+8]\nld v1, [$b+0]\nret v1")
+
+    t = f_target()
+    t.roles.frame_access = buf()
+    PX_DESC = Some(t)
+    assert_eq(bound_text(f), "ok")
+    assert_eq(f_text(f, no_regs()), "li v0, 7\nst v0, [$a+8]\nld v1, [$b+0]\nret v1")
+    PX_DESC = None
+
+@test
+frame_pass_a_far_slot_with_no_way_through_an_address_is_refused()
+    var t = f_target()
+
+    t.roles.frame_access[1] = access_role(PxStS(SlotId(0), 0), PxSt(0), "off")
+    PX_DESC = Some(t)
+
+    val f = new_func[PxL]("t", SigId(0), LkInternal, [])
+    val e = f.entry()
+    val a = f.slot("a", 5000, 4)
+
+    fi(f, e, PxStS(a, 8), [fi(f, e, PxLi(7), [])])
+    fi(f, e, PxRet, [fi(f, e, PxLi(0), [])])
+    assert_eq(bound_text(f), "@t: slot $a may end 5015 bytes from the stack pointer, beyond the 4095 bytes 'st' reaches, and the description has no way to reach it through an address")
+
+    t = f_target()
+    t.roles.frame_addr = None
+    PX_DESC = Some(t)
+    assert_eq(bound_text(f), "@t: slot $a may end 5015 bytes from the stack pointer, beyond the 4095 bytes 'st' reaches, and the description has no way to reach it through an address")
+    PX_DESC = None
+
+// -- resolving frame accesses -------------------------------------------------------------------------
+
+@test
+frame_pass_a_leaf_with_no_slots_has_no_frame()
+    val f = ff()
+    val e = f.entry()
+
+    fi(f, e, PxRet, [fi(f, e, PxLi(3), [])])
+    assert_eq(allocated(f), "li r0, 3\nret r0")
+
+@test
+frame_pass_accesses_take_their_distance_and_the_locals_are_made()
+    val f = two_slots(16)
+
+    // `$b` at 0, `$a` at 4: the store at 12. 20 bytes of locals.
+    assert_eq(allocated(f), "sub sp, 20\nli r0, 7\nst r0, [sp+12]\nld r0, [sp+0]\nadd sp, 20\nret r0")
+
+@test
+frame_pass_a_far_address_is_made_in_two_steps()
+    // A load 4996 bytes into a 6000-byte slot at 0: past `ld`'s 4095, so the bound gave it an address
+    // value, and the address, past `addr`'s 4095 too, is the farthest `addr` reaches and the rest added.
+    // The 6000 bytes of locals take both moves of the stack pointer.
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 6000, 4)
+
+    fi(f, e, PxRet, [fi(f, e, PxLdS(a, 4996), [])])
+    assert_eq(allocated(f), "sub sp, 4092\nsub sp, 1908\naddr r0, sp+4095\naddi r0, r0, 901\nld r0, [r0+0]\nadd sp, 4092\nadd sp, 1908\nret r0")
+
+@test
+frame_pass_a_frame_address_past_every_reach_is_refused()
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 20000, 4)
+
+    fi(f, e, PxRet, [fi(f, e, PxAddrS(a, 19000), [])])
+    assert_eq(allocated(f), "refused: @t: slot $a is 19000 bytes from the stack pointer, beyond what 'addr' and the address addition reach in two steps")
+
+@test
+frame_pass_a_frame_address_with_no_addition_is_refused_past_its_reach()
+    var t = f_target()
+
+    t.roles.addr_add = None
+    PX_DESC = Some(t)
+
+    val f = new_func[PxL]("t", SigId(0), LkInternal, [])
+    val e = f.entry()
+    val a = f.slot("a", 5000, 4)
+
+    fi(f, e, PxRet, [fi(f, e, PxAddrS(a, 4999), [])])
+
+    var reg: Buf[PReg] = buf()
+
+    reg.push(0)
+    assert_eq(framed(f, reg, []), "refused: @t: slot $a is 4999 bytes from the stack pointer, beyond the 4095 bytes 'addr' reaches")
+    PX_DESC = None
+
+@test
+frame_pass_a_far_access_left_past_its_reach_is_refused()
+    // Framed without the bound before it: the access is past `ld`'s reach.
+    val f = ff()
+    val e = f.entry()
+    val a = f.slot("a", 5000, 4)
+
+    fi(f, e, PxRet, [fi(f, e, PxLdS(a, 4996), [])])
+
+    var reg: Buf[PReg] = buf()
+
+    reg.push(0)
+    reg.push(0)
+    assert_eq(framed(f, reg, []), "refused: @t: slot $a is 4996 bytes from the stack pointer, beyond the 4095 bytes 'ld' reaches")
+
+@test
+frame_pass_a_function_that_moves_the_stack_pointer_is_refused_without_a_record_or_link()
+    val f = ff()
+    val e = f.entry()
+
+    fi(f, e, PxDyn, [])
+    fi(f, e, PxRet, [fi(f, e, PxLi(0), [])])
+    assert_eq(allocated(f), "refused: @t: it moves the stack pointer at run time, which needs a frame pointer, and the target keeps no frame record")
+
+@test
+frame_pass_a_frame_access_in_a_function_that_moves_the_stack_pointer_is_refused()
+    // A link role lets the layout through; the access from the stack pointer cannot be.
+    var t = f_target()
+
+    t.roles.link = Some(frame_role(PxSpSub(0), "n"))
+    t.roles.unlink = Some(frame_role(PxSpAdd(0)))
+    PX_DESC = Some(t)
+
+    val f = new_func[PxL]("t", SigId(0), LkInternal, [])
+    val e = f.entry()
+    val a = f.slot("a", 4, 4)
+
+    fi(f, e, PxDyn, [])
+    fi(f, e, PxRet, [fi(f, e, PxLdS(a, 0), [])])
+
+    var reg: Buf[PReg] = buf()
+
+    reg.push(0)
+    assert_eq(framed(f, reg, []), "refused: @t: it moves the stack pointer at run time, and 'ld' reaches its frame object from the stack pointer")
+    PX_DESC = None
+
+// A function reading slot `a` and returning it, allocated in `r0`, on the toy `t`.
+private sp_reader(t: TargetDesc[PxOp, PxCls]) -> (&Func[PxL], Buf[PReg])
+    PX_DESC = Some(t)
+
+    val f = new_func[PxL]("t", SigId(0), LkInternal, [])
+    val e = f.entry()
+    val a = f.slot("a", 4, 4)
+
+    fi(f, e, PxRet, [fi(f, e, PxLdS(a, 0), [])])
+
+    var reg: Buf[PReg] = buf()
+
+    reg.push(0)
+    (f, reg)
+
+// The toy reading its frame objects through `ld [base+off]`, `base` the stack pointer `r7`, which moves by
+// `subi r7, r7, n` and `addi r7, r7, n`; with an arg role where `arg` says (D1570).
+private sp_target(arg: bool, sp: bool = true) -> TargetDesc[PxOp, PxCls]
+    var t = f_target()
+
+    t.roles.frame_access[0] = access_role(PxLdS(SlotId(0), 0), PxLdX(0), "off").on_sp(["base"])
+    t.roles.sp_moves = buf()
+    t.roles.sp_moves.push(frame_role(PxSubI(0), "imm").subtracting().on_sp(["d", "n"]))
+    t.roles.sp_moves.push(frame_role(PxAddI(0), "imm").on_sp(["d", "n"]))
+
+    if sp then t.frame = FrameDesc(4, 0, false, None, Some(6), None, Some(7))
+
+    if arg then t.roles.arg = Some(PxArg(0))
+
+    t
+
+@test
+frame_pass_a_final_form_naming_the_stack_pointer_reads_the_value_the_prologue_leaves()
+    // The body's `ld` reads `r7` as the prologue's `subi` left it, and the epilogue's `addi` reads that too:
+    // the stack pointer is one value at a time, so the final checker finds no two live in `r7`.
+    val (f, reg) = sp_reader(sp_target(true))
+
+    assert_eq(verify_target(sp_target(true)).len(), 0)
+    assert_eq(framed(f, reg, []), "arg r7, r7\nsubi r7, r7, 4\nld r0, [r7+0]\naddi r7, r7, 4\nret r0")
+    assert_eq(finalText[PxT](f, reg), "")
+
+    // The entry's value, the prologue's and the epilogue's: three values, each in `r7`, read in that chain.
+    val ld = f.block_at(f.entry()).insts[2]
+    val sub = f.block_at(f.entry()).insts[1]
+
+    assert_eq(f.inst_at(ld).op, PxLdX(0))
+    assert(f.arg(ld, 0) == f.inst_at(sub).result(0))
+    assert_eq(reg.len(), f.values.len())
+    PX_DESC = None
+
+@test
+frame_pass_a_frame_with_no_moves_reads_the_entrys_stack_pointer()
+    // A frame of nothing: no prologue, so the access reads the value the entry's arg role makes.
+    val (f, reg) = sp_reader(sp_target(true))
+    var t = sp_target(true)
+
+    t.frame = FrameDesc(4, 64, false, None, Some(6), None, Some(7))
+    PX_DESC = Some(t)
+    assert_eq(framed(f, reg, []), "arg r7, r7\nld r0, [r7+-4]\nret r0")
+    assert_eq(finalText[PxT](f, reg), "")
+    PX_DESC = None
+
+@test
+frame_pass_a_final_form_naming_the_stack_pointer_with_no_arg_role_is_refused()
+    val (f, reg) = sp_reader(sp_target(false))
+
+    assert_eq(framed(f, reg, []), "refused: @t: a frame access names register r7, and the description fills no arg role to give it the value it holds on entry")
+    PX_DESC = None
+
+@test
+frame_pass_a_final_form_naming_the_stack_pointer_with_no_stack_pointer_is_refused()
+    val (f, reg) = sp_reader(sp_target(true, false))
+
+    assert_eq(framed(f, reg, []), "refused: @t: a frame access names the stack pointer as a register operand, and the description names no stack pointer register")
+    PX_DESC = None
+
+// -- the prologue and the epilogue (D1357) -----------------------------------------------------------
+
+@test
+frame_pass_a_caller_saves_its_link_register_and_its_callee_saved_registers()
+    // A value across the call lives in `r4`; the link register, `r6`, is saved with it, the highest pushed
+    // first, and popped in reverse.
+    val f = ff()
+    val e = f.entry()
+    val v = fi(f, e, PxLi(5), [])
+
+    fi(f, e, PxCall, [])
+    fi(f, e, PxRet, [fi(f, e, PxAdd, [v, v])])
+    assert_eq(allocated(f), "push r6\npush r4\nli r4, 5\ncall\nadd r0, r4, r4\npop r4\npop r6\nret r0")
+
+@test
+frame_pass_a_frame_code_lists_every_epilogue()
+    // Two returns: an epilogue before each.
+    val f = ff()
+    val e = f.entry()
+    val b = f.block(f.body(), [], "b")
+    val c = f.block(f.body(), [], "c")
+
+    fi(f, e, PxCall, [])
+    fbr(f, e, PxBr, [b, c])
+    fi(f, b, PxRet, [fi(f, b, PxLi(1), [])])
+    fi(f, c, PxRet, [fi(f, c, PxLi(2), [])])
+    assert_eq(allocated(f), "push r6\ncall\nbr L, L\nli r0, 1\npop r6\nret r0\nli r0, 2\npop r6\nret r0")
+
+@test
+frame_pass_frame_code_of_no_frame_is_empty()
+    val c = frame_code(f_target(), Frame(0, buf(), 0, buf(), 0, false, false, 0), "t").unwrap()
+
+    assert_eq(c.prologue.len(), 0)
+    assert_eq(c.epilogue.len(), 0)
+    assert(!c.returns)
+
+@test
+frame_pass_a_save_with_no_save_set_is_refused()
+    var t = f_target()
+
+    t.roles.save_set = None
+
+    var saved: Buf[PReg] = buf()
+
+    saved.push(4)
+
+    val fr = Frame(0, buf(), 0, saved, 4, true, false, 0)
+
+    assert_eq(code_err(frame_code(t, fr, "t")), "@t: its frame saves registers, and the description has no save set")
+    t = f_target()
+    t.roles.restore_set = None
+    assert_eq(code_err(frame_code(t, fr, "t")), "@t: its frame saves registers, and the description has no restore set")
+
+@test
+frame_pass_locals_past_two_moves_are_refused()
+    // `sub sp` moves 4092 at most: 8184 in two; 8188 is past it.
+    val t = f_target()
+    val fits = Frame(0, buf(), 8184, buf(), 0, true, false, 0)
+    val past = Frame(0, buf(), 8188, buf(), 0, true, false, 0)
+    var out: Buf[FrameInst[PxOp]] = buf()
+
+    assert_eq(frame_code(t, fits, "t").unwrap().prologue.len(), 2)
+    assert_eq(code_err(frame_code(t, past, "t")), "@t: the stack pointer cannot move -8188 bytes in two steps of any of the description's stack pointer moves")
+    // Nothing moves by 0.
+    assert(move_sp(t, "t", 0, out).is_ok())
+    assert_eq(out.len(), 0)
+
+@test
+frame_pass_sp_steps_of_a_plain_range_a_shifted_one_and_a_wrapping_one()
+    val t = f_target()
+    val sub = t.roles.sp_moves[0]
+
+    assert_eq(steps_text(sp_steps_of(t, sub, -4092)), "4092")
+    assert_eq(steps_text(sp_steps_of(t, sub, -4096)), "4092 4")
+    assert_eq(steps_text(sp_steps_of(t, sub, -8184)), "4092 4092")
+    assert_eq(steps_text(sp_steps_of(t, sub, -8188)), "none")
+    // A multiple of 4 alone: 6 is none, in one step or two.
+    assert_eq(steps_text(sp_steps_of(t, sub, -6)), "none")
+    assert_eq(steps_text(sp_steps_of(t, sub, -4098)), "none")
+    // The add takes a positive amount; the subtraction, the amount negated.
+    assert_eq(steps_text(sp_steps_of(t, t.roles.sp_moves[1], 8)), "8")
+    assert_eq(steps_text(sp_steps_of(t, sub, 8)), "none")
+
+    // A wrapping move of 16 bits: −4 is 65532.
+    var w = f_target()
+
+    w.addr_bits = 16
+    w.forms[form_index(PxSpAdd(0))].desc = syntax_desc([imm[PxCls]("n", 0, 65535)], "add sp, {n}")
+
+    val add = frame_role(PxSpAdd(0), "n").wrapping()
+
+    assert_eq(steps_text(sp_steps_of(w, add, -4)), "65532")
+    assert_eq(steps_text(sp_steps_of(w, add, 4)), "4")
+
+private steps_text(s: Option[Buf[i64]]) -> string = s match
+    Some(xs) ->
+        var out: Buf[string] = buf()
+
+        for x in xs
+            out.push(s"${x}")
+
+        out.join(" ")
+    None -> "none"
+
+// The toy saving by `push p` and restoring by `pop p` of register values, as Bitty8's `PUSH Y` and `POP Y`;
+// with an arg role where `arg` says.
+private value_saves(arg: bool) -> TargetDesc[PxOp, PxCls]
+    var t = f_target()
+
+    t.forms[form_index(PxPush(0))].desc = syntax_desc([use("p", PxReg)], "push {p}")
+    t.forms[form_index(PxPop(0))].desc = syntax_desc([def("p", PxReg)], "pop {p}")
+    t.roles.save_set = Some(set_role(PxPush(0), ["p"], 1))
+    t.roles.restore_set = Some(set_role(PxPop(0), ["p"], 1).moving(SmPop))
+
+    if arg then t.roles.arg = Some(PxArg(0))
+
+    t
+
+// A function returning a constant on `t` from one return or two, framed as one that keeps `r4`.
+private caller_framed(t: TargetDesc[PxOp, PxCls], returns: u32) -> (string, &Func[PxL], Buf[PReg])
+    PX_DESC = Some(t)
+
+    val f = new_func[PxL]("t", SigId(0), LkInternal, [])
+    val e = f.entry()
+
+    if returns == 1
+        fi(f, e, PxRet, [fi(f, e, PxLi(0), [])])
+    else
+        val b = f.block(f.body(), [], "b")
+        val c = f.block(f.body(), [], "c")
+
+        fbr(f, e, PxBr, [b, c])
+        fi(f, b, PxRet, [fi(f, b, PxLi(1), [])])
+        fi(f, c, PxRet, [fi(f, c, PxLi(2), [])])
+
+    var reg: Buf[PReg] = buf()
+
+    for _ in 0..<f.values.len()
+        reg.push(0)
+
+    (framed(f, reg, [4]), f, reg)
+
+@test
+frame_pass_a_frame_instance_with_register_operands_and_no_arg_role_is_refused()
+    // The save pushes the kept register's value, which nothing in the function made.
+    val (text, _, _) = caller_framed(value_saves(false), 1)
+
+    assert_eq(text, "refused: @t: the frame's 'push' names register r4, and the description fills no arg role to give it the value it holds on entry")
+    PX_DESC = None
+
+@test
+frame_pass_a_save_reads_the_value_the_register_held_on_entry()
+    // `push` reads `r4` as the entry's arg role makes it; `pop` writes a new value into `r4` (D1570).
+    val (text, f, reg) = caller_framed(value_saves(true), 1)
+
+    assert_eq(text, "arg r4, r4\npush r4\nli r0, 0\npop r4\nret r0")
+    assert_eq(finalText[PxT](f, reg), "")
+
+    val es = f.block_at(f.entry()).insts
+    val pushed = f.arg(es[1], 0)
+    val popped = f.inst_at(es[3]).result(0)
+
+    assert(pushed == f.inst_at(es[0]).result(0))
+    assert(popped != pushed)
+    assert_eq(reg[pushed.ix()], 4)
+    assert_eq(reg[popped.ix()], 4)
+    PX_DESC = None
+
+@test
+frame_pass_each_epilogue_writes_its_own_values()
+    // Two returns: each `pop` makes a value of its own, the one entry value read by the one `push`.
+    val (text, f, reg) = caller_framed(value_saves(true), 2)
+
+    assert_eq(text, "arg r4, r4\npush r4\nbr L, L\nli r0, 1\npop r4\nret r0\nli r0, 2\npop r4\nret r0")
+    assert_eq(finalText[PxT](f, reg), "")
+
+    var args = 0
+
+    for i in f.insts
+        if i.op == PxArg(4) then args += 1
+
+    assert_eq(args, 1)
+    PX_DESC = None
+
+@test
+frame_pass_a_frame_instance_naming_no_register_is_refused()
+    // A save whose register field the pass leaves empty: a defect of the role, said by name.
+    var t = value_saves(true)
+
+    t.roles.save_set = Some(set_role(PxPush(0), ["q"], 1))
+    PX_DESC = Some(t)
+
+    val (text, _, _) = caller_framed(t, 1)
+
+    assert_eq(text, "refused: @t: the frame's 'push' names no register for its operand 'p'")
+    PX_DESC = None
+
+// -- frame code on variants of the toy ---------------------------------------------------------------
+
+// Frame instances in the toy's syntax.
+private insts_text(t: TargetDesc[PxOp, PxCls], xs: Buf[FrameInst[PxOp]]) -> string
+    var out: Buf[string] = buf()
+
+    for x in xs
+        val d = desc_of(t, x.op)
+        val vals = inst_vals(t, x)
+
+        out.push(render_syntax(parse_syntax(d.syntax).unwrap(), p -> p match
+            SHole(name, _) ->
+                var h = HoleText("", false)
+
+                for k in 0..<d.operands.len()
+                    if d.operands[k].name == name
+                        h = HoleText(if is_value_kind(d.operands[k].kind) then s"r${vals[k]}" else s"${vals[k]}", true)
+
+                h
+            _ -> HoleText("", false)))
+
+    out.join("; ")
+
+// The prologue, the epilogue and whether it returns, of frame `fr` on `t`; or the refusal.
+private code_text(t: TargetDesc[PxOp, PxCls], fr: Frame) -> string = frame_code(t, fr, "t") match
+    Ok(c) -> insts_text(t, c.prologue) + " | " + insts_text(t, c.epilogue) + (if c.returns then " | returns" else "")
+    Err(e) -> e
+
+private regs_of(xs: []const PReg) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    out.extend(xs)
+    out
+
+// A frame of `locals` bytes saving `saved`, laid out on `t`.
+private laid(t: TargetDesc[PxOp, PxCls], locals: u32, saved: []const PReg, call: bool = false, dynamic: bool = false) -> Frame
+    var fr = Frame(0, buf(), locals, regs_of(saved), 0, true, call, 0, dynamic)
+
+    fr.save_area = align_up(filled_bytes(t, fr), t.frame.stack_align)
+    fr
+
+@test
+frame_pass_pushes_go_highest_first_and_pops_lowest_first()
+    val t = f_target()
+
+    assert_eq(code_text(t, laid(t, 8, [4, 5, 6])), "push r6; push r5; push r4; sub sp, 8 | add sp, 8; pop r4; pop r5; pop r6")
+    assert_eq(code_text(t, laid(t, 0, [4])), "push r4 | pop r4")
+    assert_eq(code_text(t, laid(t, 12, [])), "sub sp, 12 | add sp, 12")
+
+@test
+frame_pass_the_last_pop_returns_where_a_restore_does()
+    // The pop of the link register becomes the one that returns, into `r7` here, and the return goes.
+    var t = f_target()
+
+    t.roles.restore_set_and_return = Some(set_role(PxPop(0), ["r"], 1).moving(SmPop).returning(7))
+    assert_eq(code_text(t, laid(t, 0, [4, 6])), "push r6; push r4 | pop r4; pop r7 | returns")
+    // Without the link register among the saved, the pops stay.
+    assert_eq(code_text(t, laid(t, 0, [4, 5])), "push r5; push r4 | pop r4; pop r5")
+
+@test
+frame_pass_a_record_is_pushed_first_and_the_frame_pointer_points_at_it()
+    var t = f_target()
+
+    t.frame = FrameDesc(4, 0, true, Some(7), Some(6), None)
+    t.roles.set_fp = Some(frame_role(PxSetFp(0), "n"))
+    assert_eq(code_text(t, laid(t, 8, [4])), "push r6; push r7; push r4; add r7, sp, 4; sub sp, 8 | add sp, 8; pop r4; pop r7; pop r6")
+
+@test
+frame_pass_a_record_with_no_frame_pointer_set_is_refused()
+    var t = f_target()
+
+    t.frame = FrameDesc(4, 0, true, Some(7), Some(6), None)
+    assert_eq(code_text(t, laid(t, 8, [])), "@t: every frame carries a record, and the description has no frame pointer set")
+
+@test
+frame_pass_a_record_frame_that_moves_the_stack_pointer_sets_it_back_from_the_frame_pointer()
+    var t = f_target()
+
+    t.frame = FrameDesc(4, 0, true, Some(7), Some(6), None)
+    t.roles.set_fp = Some(frame_role(PxSetFp(0), "n"))
+    assert_eq(code_text(t, laid(t, 8, [4], false, true)), "@t: it moves the stack pointer at run time, and the description has no stack pointer set from the frame pointer")
+    t.roles.sp_from_fp = Some(frame_role(PxSpFromFp(0), "n"))
+    assert_eq(code_text(t, laid(t, 8, [4], false, true)), "push r6; push r7; push r4; add r7, sp, 4; sub sp, 8 | sub sp, r7, 4; pop r4; pop r7; pop r6")
+
+@test
+frame_pass_a_frame_that_moves_the_stack_pointer_links_without_a_record()
+    // LINK pushes the frame pointer itself, so the save area counts it; UNLK undoes the locals and it.
+    var t = f_target()
+
+    t.frame = FrameDesc(4, 0, false, Some(7), Some(6), None)
+    t.roles.link = Some(frame_role(PxLink(0), "n"))
+    t.roles.unlink = Some(frame_role(PxUnlk))
+
+    val fr = laid(t, 8, [4], false, true)
+
+    assert_eq(fr.save_area, 8)
+    assert_eq(code_text(t, fr), "push r4; link r7, -8 | unlk r7; pop r4")
+    // Not moving the stack pointer: no link.
+    assert_eq(code_text(t, laid(t, 8, [4])), "push r4; sub sp, 8 | add sp, 8; pop r4")
+    t.roles.unlink = None
+    assert_eq(code_text(t, fr), "@t: it moves the stack pointer at run time, and the description has no unlink role")
+
+@test
+frame_pass_a_linked_frame_whose_frame_pointer_a_value_holds_is_refused()
+    var t = f_target()
+
+    t.frame = FrameDesc(4, 0, false, Some(5), Some(6), None)
+    t.roles.link = Some(frame_role(PxLink(0), "n"))
+    t.roles.unlink = Some(frame_role(PxUnlk))
+    assert_eq(code_text(t, laid(t, 8, [4, 5], false, true)), "@t: it needs register 5 as its frame pointer, and a value of it holds that register")
+
+@test
+frame_pass_a_frame_above_the_probe_size_is_probed()
+    var t = f_target()
+
+    t.frame.probe_above = 64
+    t.roles.probe = Some(frame_role(PxProbe(0), "n"))
+    assert_eq(code_text(t, laid(t, 64, [])), "sub sp, 64 | add sp, 64")
+    assert_eq(code_text(t, laid(t, 68, [])), "probe 68; sub sp, 68 | add sp, 68")
+    // The save area counts toward the size, and the probe is of the locals the move makes.
+    assert_eq(code_text(t, laid(t, 64, [4])), "push r4; probe 64; sub sp, 64 | add sp, 64; pop r4")
+    // A probe its operand cannot take is refused, not written out of range.
+    assert_eq(code_text(t, laid(t, 1048580, [])), "@t: the frame's form 'PxProbe' cannot take 1048580 in its operand 'n'")
+    // A role naming an operand its form lacks.
+    t.roles.probe = Some(frame_role(PxProbe(0), "zz"))
+    assert_eq(code_text(t, laid(t, 68, [])), "form 'PxProbe' cannot hold its operand 'zz'")
+    // No probe role: nothing probes.
+    t.roles.probe = None
+    assert_eq(code_text(t, laid(t, 68, [])), "sub sp, 68 | add sp, 68")
+
+@test
+frame_pass_a_save_set_of_eight_registers_moves_them_at_once()
+    // A list role: one push of all, one pop.
+    var t = f_target()
+
+    t.forms[form_index(PxPush(0))].desc = syntax_desc([imm[PxCls]("r", 0, 255)], "push {r}")
+    t.forms[form_index(PxPop(0))].desc = syntax_desc([imm[PxCls]("r", 0, 255)], "pop {r}")
+    t.roles.save_set = Some(set_role(PxPush(0), ["r"], 8))
+    t.roles.restore_set = Some(set_role(PxPop(0), ["r"], 8).moving(SmPop))
+    // r4 | r5 | r6 as a mask: 0x70.
+    assert_eq(code_text(t, laid(t, 0, [4, 5, 6])), "push 112 | pop 112")
+    t.roles.save_set = Some(set_role(PxPush(0), ["r"], 2))
+    t.roles.restore_set = Some(set_role(PxPop(0), ["r"], 2).moving(SmPop))
+    // Two at a time, the highest chunk first.
+    assert_eq(code_text(t, laid(t, 0, [4, 5, 6])), "push 64; push 48 | pop 48; pop 64")
+
+@test
+frame_pass_the_link_register_is_saved_by_a_caller_alone()
+    // A caller with no record saves the link register; a leaf does not.
+    val t = f_target()
+    var facts = FrameFacts("t", buf(), 0, true, false, buf())
+
+    val saved = lay_frame(t, facts).unwrap().saved
+
+    assert_eq(saved.len(), 1)
+    assert_eq(saved[0], 6)
+    facts.has_call = false
+    assert_eq(lay_frame(t, facts).unwrap().has_frame, false)

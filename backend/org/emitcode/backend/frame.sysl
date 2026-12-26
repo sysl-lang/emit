@@ -1,0 +1,733 @@
+module org.emitcode.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.slices.{align_up, sort_stable_by}
+import org.emitcode.ir.{Func, Level, BlockId, InstId, ValueId, LocId, NOWHERE}
+
+// The frame pass, written once over a target (D164, D996, D1350–D1359). It runs on allocated code, where
+// every frame object — the function's `slot`s, the spill and swap slots the allocator made, the area its
+// calls store their stack arguments in — is still addressed by name. It lays the frame out (`lay_frame`),
+// has the target's `frame` hook give each frame address its distance from the stack pointer (by default
+// through the description's frame accesses), and writes the prologue and the epilogues from the roles
+// (`frame_code`). Before allocation, the frame bound makes a slot that may lie beyond the description's
+// reach an address the allocator sees (`bound_frame`).
+//
+// The frame, from the caller's stack pointer on entry downward:
+//
+//     the caller's stack arguments           $in, at `in_at` above the callee's stack pointer
+//     ────────────────────────────────────── ← the stack pointer on entry (aligned)
+//     the frame record and callee-saved registers      `save_area` bytes
+//     slots: those reached from the stack pointer first, the most worth keeping near first
+//     outgoing stack arguments               `out` bytes, at the stack pointer
+//     ────────────────────────────────────── ← the stack pointer in the body
+//
+// A function that calls nothing, saves no register and keeps its slots within the target's red zone has
+// no frame: its stack pointer never moves and its slots sit below it.
+struct Frame
+    // Bytes of stack arguments the most demanding call stores at the stack pointer.
+    out: u32
+    // The distance from the stack pointer, in the body, of each slot of the function, by slot; negative
+    // for a slot in the red zone.
+    slot_at: Buf[i64]
+    // Bytes the prologue moves the stack pointer for the slots and the outgoing arguments.
+    locals: u32
+    // The registers the function saves, in ascending order: the callee-saved ones it uses, and, on a
+    // target with no frame record, the link register where it calls.
+    saved: Buf[PReg]
+    // Bytes of the frame record and the saved registers, a multiple of the alignment.
+    save_area: u32
+    // Whether there is a prologue at all.
+    has_frame: bool
+    // Whether the function calls anything.
+    has_call: bool
+    // Bytes of slots below the stack pointer in a function with no frame.
+    below: u32
+    // Whether the function moves the stack pointer at run time (`Target.moves_sp`): it always has a
+    // frame, and the target reaches its fixed frame objects from the frame pointer (D242).
+    dynamic: bool = false
+
+    // Bytes the frame takes from the caller's stack: the stack pointer's distance from where it was.
+    size(self) -> u32 = self.save_area + self.locals
+
+    // The distance from the stack pointer, in the body, of the caller's stack arguments.
+    in_at(self) -> i64 = i64(self.save_area + self.locals)
+end Frame
+
+// What the layout reads of one slot: its name, size and alignment; the frequency-weighted bytes placing it
+// in the nearest reach tier saves (D1355); and whether a frame access reaches it from the stack pointer,
+// rather than only through an address.
+struct SlotFact
+    name: string
+    size: u64
+    align: u64
+    gain: u64 = 0
+    direct: bool = false
+
+// What the layout reads of a function (D1355): its name, its slots, the bytes its most demanding call
+// stores at the stack pointer, whether it calls, whether it moves the stack pointer at run time, and the
+// callee-saved registers its values hold.
+struct FrameFacts
+    name: string
+    slots: Buf[SlotFact]
+    out: u32
+    has_call: bool
+    dynamic: bool
+    saved: Buf[PReg]
+
+// The frame of a function with no body.
+private emptyFrame() -> Frame = Frame(0, buf(), 0, buf(), 0, false, false, 0)
+
+// The most bytes a small slot has.
+private val SMALL_SLOT: u64 = 16
+
+// Whether slot `a` goes nearer the stack pointer than slot `b`: one a frame access reaches before one
+// reached only through an address; then the more bytes saved per byte of slot (D1355); then, as on a
+// machine with one reach tier, a small slot, which one register or a pair of them holds, before a large one
+// (D2559): the small ones by the larger alignment and then the larger size, so the padding is least (D165), and
+// the large ones by the smaller size, so that an array is past everything else.
+private nearer(a: SlotFact, b: SlotFact) -> bool
+    if a.direct != b.direct then return a.direct
+
+    val ga = u128(a.gain) * u128(if b.size == 0 then 1 else b.size)
+    val gb = u128(b.gain) * u128(if a.size == 0 then 1 else a.size)
+
+    if ga != gb then return ga > gb
+
+    if a.size > SMALL_SLOT || b.size > SMALL_SLOT
+        if a.size != b.size then return a.size < b.size
+
+    a.align > b.align || (a.align == b.align && a.size > b.size)
+
+// The order the layout places `slots` in, nearest first.
+slot_order(slots: Buf[SlotFact]) -> Buf[usize]
+    var order: Buf[usize] = buf()
+
+    for k in 0..<slots.len()
+        order.push(k)
+
+    sort_stable_by(order.view_mut(), order.copy().into_view(), (a, b) -> nearer(slots[a], slots[b]))
+    order
+
+// The layout of a function with facts `x` on target `t`, or why it cannot be framed.
+lay_frame[F, C](t: TargetDesc[F, C], x: FrameFacts) -> Result[Frame, string]
+    val align = t.frame.stack_align
+    val count = x.slots.len()
+
+    for s in x.slots
+        if s.align > u64(align)
+            return Err("@" + x.name + ": slot $" + s.name + s" asks for ${s.align}-byte alignment, above the stack's ${align}, which legalisation gives no slot")
+
+    var at: Buf[i64] = buf_filled(count, 0)
+    var cur = u64(x.out)
+
+    for k in slot_order(x.slots)
+        val s = x.slots[k]
+
+        cur = align_up(cur, if s.align == 0 then 1 else s.align)
+        at[k] = i64(cur)
+        cur += s.size
+
+    val locals = align_up(u32(cur), align)
+    var saved: Buf[PReg] = buf()
+
+    for r in x.saved
+        if !saved.contains(r) then saved.push(r)
+
+    // A target with no frame record saves the link register a call overwrites among the rest (D1357).
+    val lr = preg_or_none(t.frame.link_register)
+
+    if !t.frame.frame_record && x.has_call && lr != NOREG && !saved.contains(lr) then saved.push(lr)
+
+    // Ascending, so the registers group the way the saves read.
+    for a in 1..<saved.len()
+        var k = a
+
+        while k > 0 && saved[k - 1] > saved[k]
+            val y = saved[k]
+
+            saved[k] = saved[k - 1]
+            saved[k - 1] = y
+            k -= 1
+
+    if !x.has_call && !x.dynamic && saved.len() == 0 && locals <= t.frame.red_zone
+        for k in 0..<count
+            at[k] = at[k] - i64(locals)
+
+        return Ok(Frame(x.out, at, 0, saved, 0, false, false, locals))
+
+    if x.dynamic && !t.frame.frame_record && t.roles.link.is_none()
+        return Err("@" + x.name + ": it moves the stack pointer at run time, which needs a frame pointer, and the target keeps no frame record")
+
+    var fr = Frame(x.out, at, locals, saved, 0, true, x.has_call, 0, x.dynamic)
+
+    fr.save_area = align_up(filled_bytes(t, fr), align)
+    Ok(fr)
+end lay_frame
+
+// -- reading a function -------------------------------------------------------------------------------------
+
+// The slot `op` names as its frame object, if its form has one.
+slot_named[F, C](t: TargetDesc[F, C], op: F) -> Option[u32]
+    val p = slot_operand(desc_of(t, op))
+
+    if p == "" then return None
+
+    operand_value(op, p) match
+        Some(OvId(of, n)) -> if of == "Slot" then Some(n) else None
+        _ -> None
+
+// How often a block at loop depth `depth` runs, as the layout weighs it: eight times its loop's parent.
+private depth_weight(depth: u32) -> u64 = u64(1) << u64(3 * (if depth > 6 then 6 else depth))
+
+// The facts of `f`, whose allocation saved `saved`.
+frame_facts[T: Target](f: &Func[T::L], saved: Buf[PReg]) -> FrameFacts
+    val t = T.description()
+    var out: u32 = 0
+    var has_call = false
+    var dynamic = false
+    var slots: Buf[SlotFact] = buf()
+
+    for s in f.slots
+        slots.push(SlotFact(s.name, s.size, u64(s.align)))
+
+    val cfg = cfg_of(f)
+
+    for bi in 0..<f.blocks.len()
+        val w = if cfg.index[bi] < 0 then 1 else depth_weight(cfg.depth[bi])
+
+        for i in f.blocks[bi].insts
+            val op = f.inst_at(i).op
+            val n = T.out_bytes(op)
+
+            if T.is_call(op) || T.calls_out(op) then has_call = true
+
+            if T.moves_sp(op) then dynamic = true
+
+            if n > out then out = n
+
+            access_of(t, op) match
+                Some(r) ->
+                    slot_named(t, op) match
+                        Some(k) ->
+                            if usize(k) < slots.len()
+                                var s = slots[usize(k)]
+
+                                s.direct = true
+                                s.gain += w * u64(tier_gain(t, r))
+                                slots[usize(k)] = s
+                        None -> ()
+                None -> ()
+
+    FrameFacts(f.name, slots, out, has_call, dynamic, saved)
+
+// The layout of `f`, whose allocation saved `saved`; or why it cannot be framed.
+frameLayout[T: Target](f: &Func[T::L], saved: Buf[PReg]) -> Result[Frame, string]
+    if !f.is_defined() then return Ok(emptyFrame())
+
+    lay_frame(T.description(), frame_facts[T](f, saved))
+
+// -- the frame bound, before allocation (D1359) --------------------------------------------------------------
+
+private set_args[L: Level](f: &Func[L], i: InstId, args: Buf[ValueId])
+    var n = f.insts[i.ix()]
+
+    n.args_at = u32(f.operands.len())
+    n.args_len = u32(args.len())
+    f.operands.extend(args.view())
+    f.insts[i.ix()] = n
+
+private set_op[L: Level](f: &Func[L], i: InstId, op: L::Op)
+    var n = f.insts[i.ix()]
+
+    n.op = op
+    f.insts[i.ix()] = n
+
+// `from` made form `to`: each operand field `to` has that `from` has too, by name, copied; `keep` names
+// one left as `to` has it.
+private carried[F](from: F, to: F, keep: string) -> F
+    var op = to
+
+    for g in operand_fields(to)
+        if g.path == keep then continue
+
+        operand_value(from, g.path) match
+            Some(v) -> op = with_operand(op, g.path, v).unwrap_or(op)
+            None -> ()
+
+    op
+
+// The values of instance `i` of `f` by its description's register operand names.
+private args_by_name[L: Level](f: &Func[L], i: InstId, names: Buf[string], name: string) -> Option[ValueId]
+    for k in 0..<names.len()
+        if names[k] == name then return Some(f.arg(i, u32(k)))
+
+    None
+
+// The bytes a spill slot for each value of `f` that could spill may take, padding included: one slot a
+// value whose class has an allocatable register.
+private spill_bound[T: Target](f: &Func[T::L]) -> u64
+    var n: u64 = 0
+
+    for v in f.values
+        if !T.allocatable(T.bank_of(v.ty)).is_empty()
+            val b = u64(T.slot_bytes(v.ty))
+
+            n += b + b - (if b > 0 then 1 else 0)
+
+    n
+
+// Before allocation: the frame bounded — its outgoing area, a spill slot for every value that could spill,
+// and its slots, those a frame access reaches nearest — and each access to a slot that may then lie beyond
+// the shortest reach the description gives made the frame address role's computation of its address, on
+// a new value, and the access's `via` form through it. A target with a scratch register reaches far
+// slots in its frame hook instead (A64's `x16`), and one with no frame access has nothing to bound.
+bound_frame[T: Target](f: &Func[T::L]) -> Result[(), string]
+    val t = T.description()
+
+    if T.scratch() != NOREG || t.roles.frame_access.is_empty() || !f.is_defined() then return Ok(())
+
+    val reach = shortest_reach(t)
+    val x = frame_facts[T](f, buf())
+    var cur = u64(x.out) + spill_bound[T](f)
+    var far: Buf[bool] = buf_filled(x.slots.len(), false)
+    var at: Buf[u64] = buf_filled(x.slots.len(), 0)
+    var any = false
+
+    for k in slot_order(x.slots)
+        val s = x.slots[k]
+
+        cur = align_up(cur, if s.align == 0 then 1 else s.align)
+        at[k] = cur
+
+        if s.size > 0 && i64(cur + s.size - 1) > reach
+            far[k] = true
+            any = true
+
+        cur += s.size
+
+    if !any then return Ok(())
+
+    // Every far access checked before any is rewritten, so a refusal leaves `f` as it was.
+    for bi in 0..<f.blocks.len()
+        for i in f.blocks[bi].insts
+            val op = f.inst_at(i).op
+
+            if access_of(t, op) is Some(r)
+                val k = usize(slot_named(t, op).unwrap())
+
+                if k < far.len() && far[k] && (r.via.is_none() || t.roles.frame_addr.is_none())
+                    val s = x.slots[k]
+
+                    return Err("@" + f.name + ": slot $" + s.name + s" may end ${at[k] + s.size - 1} bytes from the stack pointer, beyond the ${reach} bytes '${T.op_word(op)}' reaches, and the description has no way to reach it through an address")
+
+    for bi in 0..<f.blocks.len()
+        val bid = BlockId(u32(bi))
+        val old = takeBlock(f, bid)
+
+        for i in old
+            val op = f.inst_at(i).op
+
+            access_of(t, op) match
+                Some(r) ->
+                    val k = slot_named(t, op).unwrap()
+
+                    if usize(k) < far.len() && far[usize(k)]
+                        val a = t.roles.frame_addr.unwrap()
+                        val via = r.via.unwrap()
+                        var names: Buf[string] = buf()
+
+                        for o in desc_of(t, op).operands
+                            if reads_value(o) then names.push(o.name)
+
+                        var addr = carried(op, a.form, "")
+
+                        // The twins name their offsets as their final forms do, which may differ between
+                        // the access and the address (the 48K's `off` and `imm`).
+                        addr = with_operand(addr, a.offset, operand_value(op, r.offset).unwrap()).unwrap()
+
+                        var cls: Option[T::L::Ty] = None
+
+                        for o in desc_of(t, a.form).operands
+                            if writes_value(o) && o.kind is OkReg(c) then cls = Some(c)
+
+                        val base = makeValue(f, bid, addr, buf(), cls.unwrap(), f.inst_at(i).loc)
+                        var args: Buf[ValueId] = buf()
+
+                        for o in desc_of(t, via).operands
+                            if reads_value(o)
+                                if o.name == r.base then args.push(base)
+                                else args.push(args_by_name(f, i, names, o.name).unwrap())
+
+                        set_args(f, i, args)
+                        set_op(f, i, with_operand(carried(op, via, r.offset), r.offset, OvInt(0)).unwrap())
+                None -> ()
+
+            keep(f, bid, i)
+
+    Ok(())
+end bound_frame
+
+// -- the frame hook's default: frame accesses resolved (D1352) ---------------------------------------------
+
+// The frame hook's work on a target whose frame objects are reached through its frame access roles: each
+// access made its final form at the object's distance from the stack pointer, and each frame address the
+// frame address role's form, carried past its reach by the address addition. A function that moves the
+// stack pointer at run time, an access the frame bound left beyond reach, and a final form that names the
+// stack pointer as a register operand are refused.
+resolve_frame[T: Target](f: &Func[T::L], reg: Buf[PReg], fr: Frame) -> string
+    val t = T.description()
+
+    for bi in 0..<f.blocks.len()
+        val bid = BlockId(u32(bi))
+        val old = takeBlock(f, bid)
+
+        for i in old
+            val op = f.inst_at(i).op
+            var role: Option[AccessRole[T::L::Op]] = access_of(t, op)
+            var addr = false
+
+            if role.is_none() && t.roles.frame_addr is Some(a) && same_form(a.form, op)
+                role = Some(a)
+                addr = true
+
+            if role is Some(r)
+                val k = slot_named(t, op).unwrap()
+                val word = T.op_word(op)
+
+                if fr.dynamic then return "@" + f.name + s": it moves the stack pointer at run time, and '${word}' reaches its frame object from the stack pointer"
+
+                // The stack pointer a final form names as a register operand is the value it holds in the
+                // body, which the entry's arg role stands for until the prologue moves it (D1570).
+                var sp: Option[ValueId] = None
+
+                if !r.sp.is_empty()
+                    body_sp[T](f, reg) match
+                        Ok(v) -> sp = Some(v)
+                        Err(e) -> return e
+
+                val d = fr.slot_at[usize(k)] + i64(int_operand(op, r.offset))
+
+                if reaches(t, r, d)
+                    if sp is Some(s) then set_args(f, i, final_args(t, f, i, op, r.final, r.sp, s))
+
+                    set_op(f, i, with_operand(carried(op, r.final, r.offset), r.offset, OvInt(i128(d))).unwrap())
+                elif addr && t.roles.addr_add is Some(add)
+                    // The farthest the form reaches with the low bits of `d` cleared, then the rest added.
+                    val res = f.inst_at(i).result(0)
+                    var done = false
+
+                    // The cleared multiples first (a shifted field's), then the farthest the form reaches.
+                    var firsts: Buf[i64] = buf()
+
+                    for b in 1..<63
+                        val c = d & ~((i64(1) << i64(b)) - 1)
+
+                        if c == 0 then break
+
+                        firsts.push(c)
+
+                    firsts.push(reach_of(t, r))
+
+                    for c in firsts
+                        if c > 0 && c < d && reaches(t, r, c) && takes_sure(t, desc_of(t, add.form), add.imm, i128(d - c))
+                            val first = with_operand(carried(op, r.final, r.offset), r.offset, OvInt(i128(c))).unwrap()
+                            val first_args = sp match
+                                Some(s) -> final_args(t, f, i, op, r.final, r.sp, s)
+                                None -> buf()
+                            val v = makeValue(f, bid, first, first_args, f.type_of(res), f.inst_at(i).loc)
+
+                            if reg.len() <= v.ix() then reg.resize(v.ix() + 1, NOREG)
+
+                            reg[v.ix()] = reg[res.ix()]
+
+                            // The addition's result is the old one; its read operands are the first part.
+                            var reads: Buf[ValueId] = buf()
+
+                            for o in desc_of(t, add.form).operands
+                                if reads_value(o) then reads.push(v)
+
+                            set_args(f, i, reads)
+                            set_op(f, i, with_operand(add.form, add.imm, OvInt(i128(d - c))).unwrap())
+                            done = true
+                            break
+
+                    if !done then return "@" + f.name + ": slot $" + f.slots[usize(k)].name + s" is ${d} bytes from the stack pointer, beyond what '${word}' and the address addition reach in two steps"
+                else
+                    return "@" + f.name + ": slot $" + f.slots[usize(k)].name + s" is ${d} bytes from the stack pointer, beyond the ${reach_of(t, r)} bytes '${word}' reaches"
+
+            keep(f, bid, i)
+
+    ""
+end resolve_frame
+
+// -- writing the code into the function ------------------------------------------------------------------
+
+// -- the frame's own register operands (D1570) ---------------------------------------------------------------
+
+// The value each physical register holds in the code the frame pass writes: what the pass last wrote
+// there, or, before it writes one, what the register held when the function was entered.
+struct Pins
+    regs: Buf[PReg]
+    vals: Buf[ValueId]
+
+    // The value register `r` holds, if the pass has given it one.
+    at(self, r: PReg) -> Option[ValueId]
+        for k in 0..<self.regs.len()
+            if self.regs[k] == r then return Some(self.vals[k])
+
+        None
+
+    // Register `r` now holds `v`.
+    set(self, r: PReg, v: ValueId)
+        for k in 0..<self.regs.len()
+            if self.regs[k] == r
+                self.vals[k] = v
+                return
+
+        self.regs.push(r)
+        self.vals.push(v)
+
+    // A copy of its own, so one epilogue's writes leave the next one's start as the prologue left it.
+    copy(self) -> Pins
+        var rs: Buf[PReg] = buf()
+        var vs: Buf[ValueId] = buf()
+
+        rs.extend(self.regs.view())
+        vs.extend(self.vals.view())
+        Pins(rs, vs)
+
+no_pins() -> Pins = Pins(buf(), buf())
+
+// The arg role's instance placing its value in register `r`: the form with the register its `Placed`
+// constraint names set to `r`. `None` where the description fills no arg role.
+private arg_in[F, C](t: TargetDesc[F, C], r: PReg) -> Option[F]
+    val a = t.roles.arg match
+        Some(x) -> x
+        None -> return None
+
+    for c in desc_of(t, a).constraints
+        if c is Placed(_, field) then return with_operand(a, field, OvInt(i128(r)))
+
+    None
+
+// A value of class `cls` holding what register `r` held when `f` was entered: the arg role's instance,
+// placed first in the entry, `r` recorded as its register in `reg`; or why there is none.
+entry_value[T: Target](f: &Func[T::L], reg: Buf[PReg], r: PReg, cls: T::L::Ty, who: string) -> Result[ValueId, string]
+    val op = arg_in(T.description(), r) match
+        Some(x) -> x
+        None -> return Err("@" + f.name + s": ${who} names register ${T.reg_name(cls, r)}, and the description fills no arg role to give it the value it holds on entry")
+    val e = f.entry()
+    val old = takeBlock(f, e)
+    val v = makeValue(f, e, op, buf(), cls, NOWHERE)
+
+    for i in old
+        keep(f, e, i)
+
+    if reg.len() <= v.ix() then reg.resize(v.ix() + 1, NOREG)
+
+    reg[v.ix()] = r
+    Ok(v)
+end entry_value
+
+// The class the description gives the stack pointer: the first holding its register.
+private sp_class[F, C](t: TargetDesc[F, C], sp: PReg) -> Option[C]
+    for c in t.classes
+        if c.regs.contains(sp) then return Some(c.class)
+
+    None
+
+// The value the body's frame accesses read the stack pointer from: the entry's own, made once, which the
+// prologue's last move of the stack pointer replaces when the frame code is written (`insert_frame_code`).
+body_sp[T: Target](f: &Func[T::L], reg: Buf[PReg]) -> Result[ValueId, string]
+    val t = T.description()
+    val sp = preg_or_none(t.frame.stack_pointer)
+
+    if sp == NOREG then return Err("@" + f.name + ": a frame access names the stack pointer as a register operand, and the description names no stack pointer register")
+
+    entry_held[T](f, reg, sp) match
+        Some(v) -> return Ok(v)
+        None -> ()
+
+    entry_value[T](f, reg, sp, sp_class(t, sp).unwrap(), "a frame access")
+
+// The value an arg role instance at the top of the entry holds of register `r`, if there is one.
+private entry_held[T: Target](f: &Func[T::L], reg: Buf[PReg], r: PReg) -> Option[ValueId]
+    val t = T.description()
+    val a = t.roles.arg match
+        Some(x) -> x
+        None -> return None
+
+    for i in f.block_at(f.entry()).insts
+        val n = f.inst_at(i)
+
+        if !same_form(n.op, a) then break
+
+        if n.nresults == 1 && n.result(0).ix() < reg.len() && reg[n.result(0).ix()] == r then return Some(n.result(0))
+
+    None
+
+// The values final form `to` reads in place of twin `op`'s, instance `i` of `f`: each operand `sp` names
+// the stack pointer `s`, every other the twin's of the same name.
+private final_args[F, C, L: Level](t: TargetDesc[F, C], f: &Func[L], i: InstId, op: F, to: F, sp: Buf[string], s: ValueId) -> Buf[ValueId]
+    var names: Buf[string] = buf()
+
+    for o in desc_of(t, op).operands
+        if reads_value(o) then names.push(o.name)
+
+    var out: Buf[ValueId] = buf()
+
+    for o in desc_of(t, to).operands
+        if !reads_value(o) then continue
+
+        if sp.contains(o.name) then out.push(s)
+        else
+            args_by_name(f, i, names, o.name) match
+                Some(v) -> out.push(v)
+                None -> ()
+
+    out
+
+// Instance `x` as an operation of `f` at the end of block `b`. Each register operand reads the value
+// `pins` holds of its register, or the entry's (`entry_value`), and each it writes is a new value in it,
+// which `pins` then holds; `reg` records each new value's register (D1570).
+private place_inst[T: Target](f: &Func[T::L], b: BlockId, x: FrameInst[T::L::Op], loc: LocId, reg: Buf[PReg], pins: Pins) -> string
+    if x.regs.is_empty()
+        makeEffect(f, b, x.op, buf(), loc)
+        return ""
+
+    val d = desc_of(T.description(), x.op)
+    val who = s"the frame's '${T.op_word(x.op)}'"
+    var args: Buf[ValueId] = buf()
+    var results: Buf[T::L::Ty] = buf()
+    var written: Buf[PReg] = buf()
+    var k: usize = 0
+
+    for o in d.operands
+        if !is_value_kind(o.kind) then continue
+
+        val r = if k < x.regs.len() then x.regs[k] else NOREG
+
+        k += 1
+
+        val cls = o.kind match
+            OkReg(c) -> c
+            _ -> return "@" + f.name + s": ${who} has a register list '${o.name}', which the frame pass gives no values"
+
+        if r == NOREG then return "@" + f.name + s": ${who} names no register for its operand '${o.name}'"
+
+        if reads_value(o)
+            val held = pins.at(r) match
+                Some(p) -> p
+                None ->
+                    val made = entry_value[T](f, reg, r, cls, who) match
+                        Ok(x) -> x
+                        Err(e) -> return e
+
+                    pins.set(r, made)
+                    made
+
+            args.push(held)
+
+        if writes_value(o)
+            results.push(cls)
+            written.push(r)
+
+    val i = make(f, b, x.op, args, results, loc)
+
+    for q in 0..<written.len()
+        val v = f.inst_at(i).result(u32(q))
+
+        if reg.len() <= v.ix() then reg.resize(v.ix() + 1, NOREG)
+
+        reg[v.ix()] = written[q]
+        pins.set(written[q], v)
+
+    ""
+end place_inst
+
+// The prologue written at the top of the entry, and an epilogue before each return; where the epilogue
+// returns itself, the return goes. `reg` gains the register of each value the frame code makes. Where
+// the body's frame accesses read the stack pointer (`body_sp`), they read the value the prologue leaves.
+insert_frame_code[T: Target](f: &Func[T::L], fr: Frame, reg: Buf[PReg]) -> string
+    val t = T.description()
+    val code = frame_code(t, fr, f.name) match
+        Ok(c) -> c
+        Err(e) -> return e
+    val pins = no_pins()
+    val sp = preg_or_none(t.frame.stack_pointer)
+    val entry_sp = if sp == NOREG then None else entry_held[T](f, reg, sp)
+
+    if entry_sp is Some(v) then pins.set(sp, v)
+
+    val e = f.entry()
+    val old_e = takeBlock(f, e)
+    // The values arriving in registers stay first, before the prologue that may read them.
+    var lead: usize = 0
+
+    t.roles.arg match
+        Some(a) ->
+            while lead < old_e.len() && same_form(f.inst_at(old_e[lead]).op, a)
+                keep(f, e, old_e[lead])
+                lead += 1
+        None -> ()
+
+    val first = f.insts.len()
+
+    for x in code.prologue
+        val m = place_inst[T](f, e, x, NOWHERE, reg, pins)
+
+        if m != "" then return m
+
+    val last = f.insts.len()
+
+    for k in lead..<old_e.len()
+        keep(f, e, old_e[k])
+
+    entry_sp match
+        Some(v) ->
+            val now = pins.at(sp).unwrap()
+
+            if now != v
+                for k in 0..<f.insts.len()
+                    if k < first || k >= last then replaceIn(f, InstId(u32(k)), v, now)
+        None -> ()
+
+    for bi in 0..<f.blocks.len()
+        val bid = BlockId(u32(bi))
+        val old = takeBlock(f, bid)
+
+        for i in old
+            val n = f.inst_at(i)
+
+            if is_return_of(t, n.op)
+                val after = pins.copy()
+
+                for x in code.epilogue
+                    val m = place_inst[T](f, bid, x, n.loc, reg, after)
+
+                    if m != "" then return m
+
+                if code.returns then continue
+
+            keep(f, bid, i)
+
+    ""
+end insert_frame_code
+
+// Lays out `f`'s frame, has the target give each frame address its distance, and, on a target the shared
+// frame pass frames (`TargetDesc.frames`), writes the prologue and the epilogues: the layout, or the first
+// refusal. `reg` is the register of each value of `f` and gains one for each value the frame pass makes.
+frame[T: Target](f: &Func[T::L], reg: Buf[PReg], saved: Buf[PReg]) -> Result[Frame, string]
+    val fr = frameLayout[T](f, saved)?
+
+    if f.is_defined()
+        val e = T.frame(f, reg, fr)
+
+        if e != "" then return Err(e)
+
+        if T.description().frames
+            val c = insert_frame_code[T](f, fr, reg)
+
+            if c != "" then return Err(c)
+
+    Ok(fr)
