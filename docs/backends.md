@@ -897,3 +897,8 @@ bitmask-immediate predicate and `frame`.
   slowing the build. Measured at step 3: none should. A module `val` of heap data is evaluated while
   compiling, at about 1.6 ms an entry, and computed again at startup, so a description is built at run
   time, once per thread.
+- **Decided (Claude, 2026-12-25, D2677, D2678):** what of a description is built. The list of its forms is made at once and each
+  form's description when something first asks for it: a compilation meets a few dozen of AArch64's 1,453. So
+  nothing a compilation does walks every form. A target names in `derives` the variants whose forms give level-0
+  rules, and only those are read for them; a test holds the list to what reading every form gives. The checks of the
+  description (`verify_target`, the round trips) do read every form.

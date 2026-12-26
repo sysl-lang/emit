@@ -20109,3 +20109,55 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2677. A form is described when it is first asked for
+*2026-12-25 · `backends.md` § Open · `backend/desc.sysl` (`Forms`, `describe_forms`), `a64/describe.sysl` (`op_state`) · Decided (Claude, 2026-12-25, D2677) · supersedes D900 in when a form is described*
+
+**Question:** every compilation described all 1,453 forms of AArch64, some 28M instructions of the 400M a small C program took, and meets
+only a few of them. How is that avoided?
+**Choice:** `TargetDesc.forms` is a list that knows its length and how to describe a form, and describes the one at an
+index the first time it is asked for. It is indexed and walked as the buffer was, and every copy of the description shares what was made. What a form
+reads and writes of the machine's state is kept the same way. A form is found by its name by reading the name (`form_named`), so
+no map of every name is made.
+**Alternatives:** *Fold the description at sysl compile time* — heap data does not fold (D900). *A cache file* — a second truth to
+keep fresh, and the compiler would write to the disk. *Make each description cheaper* — the count is what costs.
+**What follows:** taking a form out of the list describes them all first, since a form's index in its operation type is how it is described; only
+tests do it. A sweep over every form costs what it did, and belongs in tests.
+
+## D2678. A target names the variants that give selection rules
+*2026-12-25 · `backends.md` § Open · `backend/desc.sysl` (`derives`), `backend/derive.sysl` (`derive_with`, `derive_rules`) · Decided (Claude, 2026-12-25, D2678)*
+
+**Question:** deriving the level-0 rules reads every form's semantics to find the 96 of AArch64's forms that give one. With D2677, that would be the one
+sweep left in a compilation. Where does the answer come from?
+**Choice:** the description lists the variants (`derives`), and a compilation reads their forms alone. A target that lists none has every form
+read. `a64/tests_extract.sysl` derives from every form and holds the list to it both ways: the rules are the same in the same order, and each variant
+listed gives one.
+**Alternatives:** *Write the derived rules down as data* — a second copy of the semantics, which is what deriving them is there to avoid. *A flag
+on each form's description* — reading the flag describes the form.
+
+## D2679. AArch64's address costs are written down and held to its description
+*2026-12-25 · `a64/pipeline.sysl` (`address_costs`), `backend/derive.sysl` (`register_costs`) · Decided (Claude, 2026-12-25, D2679)*
+
+**Question:** what an address costs in a load was found by walking every form's operands (`address_costs_of`), for three prices and three limits.
+**Choice:** the six figures are written in `pipeline.sysl`, and a test asserts they are what the walk gives. The figures of the register
+file are still worked out, from the banks. Bitty8 and the 48K, with few forms, still walk.
+**Alternatives:** *Name the load variants, as D2678 does* — as much to write as the six figures, and still a walk.
+
+## D2680. What a judging session wrote is the `egraph` pass's where it is of the same function
+*2026-12-25 · `optimizer.md` § Loops · `opt/spread.sysl` (`Trial`, `judged`), `opt/manager.sysl` (`JudgedFunc`, `keep_judged`) · Decided (Claude, 2026-12-25, D2680)*
+
+**Question:** `spread` runs a session over the function as it stands and one over each trial, reads the cost of the loops in
+what they wrote, and throws them away. `egraph`, the next pass, then runs the same session over the function chosen.
+**Choice:** the manager keeps what the last session wrote of the function that `spread` leaves, and `egraph` takes it. It is taken once, and only
+where the function is the very object that session read and the same globals escape. Where a trial's forms were partly taken, nothing
+is kept and `egraph` runs its own. The session is audited as `egraph`'s would be, and its refusal is `egraph`'s.
+**Alternatives:** *Estimate a loop's cost without a session* — that changes what is optimised, and D2595 judges by a session because an estimate
+misses what copies share. *Compare functions by content* — costs a walk, and the same object is the only case there is.
+
+## D2681. A session's methods take it by reference
+*2026-12-25 · `opt/graph.sysl` · Decided (Claude, 2026-12-25, D2681)*
+
+**Question:** `Session` is a struct of 72 fields, and its methods took it by value. sysl copies such a receiver, a count raised for every field, where the
+callee may write what it is given. That was 15% of an `-O2` compilation of `crc32`.
+**Choice:** every method of `Session` that can take `*self` does. `rule_name`, asked only in a refusal, is left.
+**Alternatives:** *Split the struct* — fewer fields a copy, but still copies.

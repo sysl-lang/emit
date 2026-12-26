@@ -18,7 +18,7 @@ alternatives, its reasons and its trigger for revisiting, are logged in
 | Pointer provenance unspecified; `inttoptr`/`ptrtoint` round trips and pointer comparisons miscompile | A stated provenance model, with integer↔pointer casts given meaning in the interpreter |
 | The C ABI is the front end's job — every front end re-implements clang's argument classification | **EMIT owns the ABI.** A front end describes a signature in C terms (struct by value, varargs) and EMIT lowers it per target |
 | Three instruction selectors (SelectionDAG, FastISel, GlobalISel) and two pass managers | One selector and one pass manager, at every optimisation level |
-| TableGen, a separate language for target descriptions | Target descriptions are sysl data, checked by the sysl compiler and built once per thread at run time (heap data cannot fold; D900) |
+| TableGen, a separate language for target descriptions | Target descriptions are sysl data, checked by the sysl compiler and built at run time, each form once per thread when first asked for (heap data cannot fold; D900, D2677) |
 | 8- and 16-bit targets second-class (AVR and MSP430 limp; the 6502 needed a fork) | Small targets are first-class: legalisation splits any width, `int` may be 16 bits, pointers 16 bits, and few registers is a normal case |
 | Wide integers (`i128` division, `i256`) handled unevenly across back ends | Any width is legal in the IR; legalisation lowers every operation for every target |
 | Global state (`LLVMContext`, `cl::opt`): hard to run in parallel or embed | No global state. A module is a value; functions compile in parallel; output is deterministic |
