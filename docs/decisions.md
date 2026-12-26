@@ -20156,3 +20156,12 @@ refused by both. What cmit left unsaid it now says: `const` and `volatile` are s
 **Where cmit differs from clang:** `_Atomic` is an error in clang and a warning here, since C23 §6.7.3.3p5 gives the enum the non-atomic version of the
 type. As D1920 has it, `B = -1` in an enum of an unsigned type is refused, `unsigned __int128` among them, and so is `enum e : int x;`. An enum with no
 fixed type has no value past 64 bits: clang cuts the value off with a warning, and cmit refuses it.
+
+## D2740. A refused option is named by the word it is in
+*2026-12-25 · `cmit.md` § The command line · `driver/cli.sysl` (`word_of`) · Decided (Claude, 2026-12-25, D2740)*
+
+**Question:** `cmit -c=1` was refused as `unknown option '-='`, the letter the scanner stopped at. What is named?
+**Choice:** the word as it was written, `unknown option '-c=1'`, as clang's `unknown argument: '-c=1'` names it; so with `-cg`, `-c1` and `-w=1`. Letters that
+are flags may still share a word: `-cO2` compiles, as it did.
+**Alternatives:** *No bundling, as clang* — `-cO2` was decided to work, and a program's build may have it; what was wrong was the name alone.
+**Where cmit differs from clang:** `-cS` and `-Sx` are read as two options, and refused for what those ask.

@@ -58,7 +58,9 @@ A `.dylib` input is linked in its place by the system's linker; a `.s` or `.S` o
 are refused, cmit having no assembler (D2134, D2136). An operand may be joined to its flag (`-oout`, `-DN=1`, `-Iinc`). Two of `-c`, `-S`, `-E`,
 `--emit-ir` together, `-o` twice, `-o` with several inputs and a per-input product, a link input with
 a product that links nothing, an unknown option, a missing operand, a missing file, a directory and an
-input that is not `.c`, `.o`, `.a` or `.dylib` are each refused as `cmit: error: <why>` (D189). A compile
+input that is not `.c`, `.o`, `.a` or `.dylib` are each refused as `cmit: error: <why>` (D189). An unknown
+option is named by the whole word it was written in, `-c=1` and not the letter in it that is unknown
+(**Decided (Claude, 2026-12-25, D2740)**). A compile
 diagnostic is one line, `file:line:col: error: message`. The exit status is 0, 1 for a refusal or a
 compile error, or the linker's own status, its messages passed through. A checker's refusal is
 `file: error: internal error (a bug in EMIT, not in the program): the <checker> refuses <stage's
