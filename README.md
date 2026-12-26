@@ -1,9 +1,9 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/emit-logo-dark.svg">
-  <img src="docs/logo/emit-logo.svg" alt="EMIT" height="96">
-</picture>
-
-# EMIT
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/emit-logo-dark.svg">
+    <img src="docs/logo/emit-logo.svg" alt="EMIT" height="96">
+  </picture>
+</p>
 
 EMIT, the Executable Machine Instruction Toolkit, is a compiler back end written in
 [sysl](https://sysl.sh): an intermediate representation, its verifier and reference interpreter, the
