@@ -19672,7 +19672,7 @@ address never escapes, nothing does. A `noalias` promise is enough only where th
 the promise makes an access of what another pointer wrote undefined, and says nothing of two orders of a read and a later write (D2330).
 Otherwise the bytes each reaches in all the trips are compared before the loop, six pairs at most.
 **Alternatives:** *compare only the bytes of `lanes` trips* — it admits more overlaps, and must be asked for each direction.
-**Revisit when:** a kernel with more arrays is left for the limit of six.
+**Revisit when:** a kernel with more arrays is left for the limit of six. (D2702 makes each comparison cheaper and the limit eight.)
 
 ## D2574. Vectorised poison and unwritten bytes stay in their lane
 *2026-12-25 · `opt/…/vectorise.sysl` (`each`, `body`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2574)*
@@ -20216,3 +20216,225 @@ functions for each mode* — the platform has none.
 **Decision:** what they did: legalisation refuses it, `rounds `rup`, and … computes f32 in software, which rounds to nearest, ties to even`. cmit reads the pragma for
 every target, so the refusal is the target's, in one place.
 **Alternatives:** *Library functions that take a mode* — for programs neither target has.
+## D2737. A macro defined again is a warning, and the new definition holds
+*2026-12-25 · `cmit.md` § the dialect table · `cmit/pp.sysl` (`define`, `defined_again`, `undef`) · Decided (Claude, 2026-12-25, D2737) · supersedes D116's "protected"*
+
+**Question:** redis' `server.c` defines `LIST_HEAD` after the SDK's `<sys/queue.h>` has. C17 §6.10.3p2 forbids it, cmit refused the unit, and
+clang warns and takes the new body. What does cmit do, and what of the macros the language itself has?
+**Choice:** clang's rule. A different definition is `'X' macro redefined`, with a note at the previous one; the new one holds. It is an error under
+`-pedantic-errors` and `-Werror`, nothing under `-w`, nothing in a system header, and nothing where the old definition is one `#pragma push_macro`
+saved. What is a different definition is the standard's: the parameters' names, the tokens, and where there is white space but not how much. A
+macro of the language — `__STDC__`, `__FILE__`, `__DATE__`, `__has_include` — may be defined and undefined, with `redefining builtin macro` and
+`undefining builtin macro`. The target's own macros (`__INT_MAX__`) are like a program's, their note at `<built-in>`, and so is a `-D`'s, at
+`<command line>`. Only `defined`, `__VA_ARGS__` and `__VA_OPT__` are no macro's name.
+**Why:** a program that means to replace a header's macro is common and works; refusing it stops the program for a rule every compiler relaxes. It is
+D2495's rule for extensions: what clang warns of by default, cmit warns of.
+**Alternatives:** *The old body holds* — no compiler does so. *A refusal of the language's macros alone* — configure scripts and tests define
+`__FILE__` and `__DATE__` to make a build repeat itself, and clang lets them.
+**Where cmit differs from clang:** its warnings have no names, so `-Wno-macro-redefined` and `-Wno-builtin-macro-redefined` change nothing; and it does
+not read `#pragma GCC system_header`.
+
+## D2738. The end of a `_Noreturn` function is reached by the rules of clang's flow graph
+*2026-12-25 · `c17.md` row 3 · `cmit/check_flow.sysl` · Decided (Claude, 2026-12-25, D2738)*
+
+**Question:** `switch (x) { case 1: die(); break; default: die(); }` was warned of: a `break` counted though nothing reaches it, and so did a label
+nothing goes to. When is the end of the function reached?
+**Choice:** the body is walked in the order control takes, carrying whether control is there. A `break`, `continue` or `goto` counts where it is
+reached; a label is reached by such a `goto`, or by a reached `goto *` where its address is taken. A loop that comes back, and a label a later `goto`
+goes to, are found by walking again until a walk finds nothing new. A condition whose value is known goes its one way, in `if`, loops, `&&`, `||` and
+`?:`, and so does a `switch` on a known value; a `const` object with a constant initializer is known. A `switch` on an enum that has a label for every
+enumerator neither goes past nor reaches its `default`. A call that never returns ends the path wherever it stands in an expression: of a function
+declared so, itself or by a typedef, of a pointer declared so, of `exit`, `abort` and `_Exit` in a hosted unit, and of the trapping builtins. As in
+clang, a unit with an error in it is not asked.
+**Alternatives:** *Walk the IR's blocks* — it has them exactly, but only once the unit is lowered: `-fsyntax-only` would say less than a compile, and the
+IR has folded what clang has not. *One pass over the tree* — what was there; it cannot know that a later `goto` reaches an earlier label.
+**Where cmit differs from clang:** cmit warns, and clang does not, of a call through a plain local pointer that holds such a function
+(`void (*f)(void) = die; f();`; a `const` one is known), and of a condition on a `const` object that is more than its name, a cast of it, `!`, `&&`
+and `||` of it (`while (k == 1)`), or on the address of a local compared with null. Clang under `-fno-builtin` does not know `exit`; cmit does.
+
+## D2739. The qualifiers of an enum's underlying type are warned of
+*2026-12-25 · `c23.md` row 20 · `cmit/check.sysl` (`underlying_type`) · Decided (Claude, 2026-12-25, D2739) · extends D1920*
+
+**Question:** what does clang take after `enum e :` that cmit does not, `__int128` first?
+**Choice:** nothing: `__int128` and `unsigned __int128`, by any name, are taken by both with one size, one range and the same errors, and `_BitInt` is
+refused by both. What cmit left unsaid it now says: `const` and `volatile` are set aside with clang's warnings, at the type specifier, and so is
+`_Atomic`. A refused underlying type is all that is said of the declaration it is in. In a header nothing is said of the qualifiers.
+**Where cmit differs from clang:** `_Atomic` is an error in clang and a warning here, since C23 §6.7.3.3p5 gives the enum the non-atomic version of the
+type. As D1920 has it, `B = -1` in an enum of an unsigned type is refused, `unsigned __int128` among them, and so is `enum e : int x;`. An enum with no
+fixed type has no value past 64 bits: clang cuts the value off with a warning, and cmit refuses it.
+
+## D2740. A refused option is named by the word it is in
+*2026-12-25 · `cmit.md` § The command line · `driver/cli.sysl` (`word_of`) · Decided (Claude, 2026-12-25, D2740)*
+
+**Question:** `cmit -c=1` was refused as `unknown option '-='`, the letter the scanner stopped at. What is named?
+**Choice:** the word as it was written, `unknown option '-c=1'`, as clang's `unknown argument: '-c=1'` names it; so with `-cg`, `-c1` and `-w=1`. Letters that
+are flags may still share a word: `-cO2` compiles, as it did.
+**Alternatives:** *No bundling, as clang* — `-cO2` was decided to work, and a program's build may have it; what was wrong was the name alone.
+**Where cmit differs from clang:** `-cS` and `-Sx` are read as two options, and refused for what those ask.
+
+## D2741. A name whose type could not be inferred is declared all the same
+*2026-12-25 · `cmit/check.sysl` (`declare_refused`) · Decided (Claude, 2026-12-25, D2741)*
+
+**Question:** after `__auto_type x = { 1 };` is refused, `return x;` was refused too: `'x' is not declared`. Is it?
+**Choice:** it is declared, with no type, so that its uses say nothing: one mistake, one error, as clang has it.
+
+## D2742. clang's macros for the integer types are predefined on every target
+*2026-12-25 · `cmit.md` § the dialect table · `cmit/target.sysl` (`stdint_macros`) · Decided (Claude, 2026-12-25, D2742)*
+
+**Question:** clang predefines some 400 macros and cmit some 200. Which of the others may a program use, and which can cmit keep true?
+**Choice:** those of the integer types, in the names and values clang gives them: for `__INT8` to `__UINT64`, the least and the fast types, `__INTMAX`,
+`__INTPTR` and their unsigned ones, the type, the largest value, the width, the constant's suffix and the `printf` conversions, and the last two for
+`__SIZE` and `__PTRDIFF`; `__SIG_ATOMIC_*`, `__POINTER_WIDTH__`; the `__FPCLASS_*` masks of `__builtin_isfpclass`; `__FINITE_MATH_ONLY__` 0; and for Darwin
+`__DYNAMIC__`, `__REGISTER_PREFIX__`, `__VERSION__` and the two cache-line sizes. Libraries without a `<stdint.h>` of their own, and headers that must
+not include it, use the first. The conversions `b` and `B` are there from C23, as clang has them. The types are found by width, so another target has
+its own: `__INT32_TYPE__` is `long` where `int` is 16 bits.
+**Left out, and why:** `__clang__` and its kin, `__llvm__`, `__apple_build_version__` — cmit is not clang; `TARGET_OS_*` — D784; `__BLOCKS__`, `__block`,
+`__weak`, `__strong` and `__OBJC_*` — not the language read; `__STRICT_ANSI__` — D761; `__ARM_*` and `__AARCH64_*` but for the byte order — each promises an ACLE
+header or intrinsic cmit has not; `__FP_FAST_FMA*` — `fma` is a call; `__OPTIMIZE__`, `__NO_INLINE__` — they follow the level, which the front end does not
+know; `__SSP__` — no stack protector; `__GCC_ASM_FLAG_OUTPUTS__`, `__GCC_HAVE_DWARF2_CFI_ASM` — about assembly cmit does not read; `__MEMORY_SCOPE_*` — no
+scoped atomics; `__GXX_ABI_VERSION`, `__CONSTANT_CFSTRINGS__`, `__PRAGMA_REDEFINE_EXTNAME`, `__NO_MATH_ERRNO__` — features cmit does not have; `__FLT16_*` — `_Float16` is an
+incomplete type; `__BITINT_MAXWIDTH__` before C23 — D1705.
+**Where cmit differs from clang:** it writes `unsigned long` where clang writes `long unsigned int`, one type.
+
+## D2713. Groups of one operation in a block are found by a pass, not by rules of the graph
+*2026-12-25 · `opt/…/slp.sysl` · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2713) · supersedes the first half of D268*
+
+**Question:** D268 has superword-level parallelism (four sums stored side by side become one vector sum) as rules of the e-graph. Is it?
+**Choice:** a pass over one block at a time, `slp`. It plans a graph of vector nodes, counts the whole block as it would be written, and writes it through
+the folder where the count falls.
+**Alternatives:** *Rules, as D268 has it* — a rule matches one value, and a pack is a list; lists and their orders would be nodes of a second kind,
+seeded by a pass all the same. Whether four loads may be one is about the order of memory, which lives on the skeleton. And extraction prices trees, so a value
+two readers share counts twice, just where a pack pays. *LLVM's shape*, a greedy tree with a cost for each entry and corrections for shuffles, extracts
+and reused scalars — every correction is a guess about what the backend then does.
+**Why:** what D268 wanted of the graph was that no cost be guessed. One count of the finished block over the target's own prices gives that (D2716).
+
+## D2714. A group starts from stores at neighbouring addresses
+*2026-12-25 · `opt/…/slp.sysl` (`runs`, `pack`, `tries`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2714)*
+
+**Question:** where does the search start, and how wide?
+**Choice:** from runs of plain stores of one lane type (integers of 8 to 64 bits, `f32`, `f64`) at neighbouring addresses between two other effects. A run is
+cut into powers of two, at most four registers and at least 32 bits, the widest first, then half, then from the next store on. Where none of the pieces is worth it they are
+tried once all together. Of two stores to one place the later is in the run.
+**Alternatives:** *Reductions as a second kind* — adding four lanes takes two shuffles and two vector additions, no fewer than the scalar additions, until the
+IR's vectors have a reduction. No program measured had one worth it. *Any two like operations*, as the first SLP papers — quadratic, and a pack nothing
+stores is taken apart again. *Loads as well* — found from the stores already.
+**Revisit when:** `vec.reduce` is built.
+
+## D2715. What is grown is one graph over a block's stores, and its lanes are as narrow as what is wanted
+*2026-12-25 · `opt/…/slp.sysl` (`grow`, `like`, `padded`, `cut`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2715)*
+
+**Question:** how are the operands of a pack found and shared?
+**Choice:** a node is a list of values and a lane type, made once however often it is met. Its lanes are one operation, loads in order, a constant,
+a splat, a comparison with its pick, or scalars put in. The two operands of a commutative operation are put the way round most like the first lane's, looking three
+operations down. Lanes whose overflow modes differ become `wrap`. A lane that is only passed on gets the operation's identity, where half the lanes or
+more have the operation. Where only low bits are wanted (`trunc` of a sum of bytes) the operations are done in lanes of that width, and a shift down in the
+narrowest lanes that the most its operand may be fits.
+**Alternatives:** *A tree, each use grown again* — `x * x` would be two trees, and its cost wrong. *Every order of the operands* — exponential, and three
+operations down decides every case met. *Lanes as wide as C's `int`* — bytes would take four registers where one half does it.
+
+## D2716. A group is judged by the count of the whole block as it would be written
+*2026-12-25 · `opt/…/slp.sysl` (`count`, `pays`, `scalar_price`), `vectorise.sysl` (`VecCosts`), `a64/…/vector.sysl` (`vector_const_cost`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2716)*
+
+**Question:** what do mixed graphs cost: scalars put in, lanes taken out, scalars that stay for another reader?
+**Choice:** none has a rule. The block is counted in half instructions from its effects back through what they need, before and after, and the group stays where
+the count is strictly lower. Vector operations have legalisation's prices (D2564), constants what selection writes, and `VecCosts` gains three fields a target fills: `pair`, the
+narrowest access `ldp` and `stp` take two of; `constant`; and `forms`, the derived rules, from which it is read that an addition does the multiplication under
+it. Each node is also tried as scalars put in, and kept so where that count is lower.
+**Alternatives:** *A sum of savings a node*, LLVM's — wrong wherever two nodes share a scalar. *Extracting both blocks and comparing* — exact, and a
+session for every attempt. *Weights by latency* — nothing else the optimiser judges by has them; what a store and a load do to each other is D2719.
+**Why half instructions:** half an `stp` is the only fraction there is. Vector registers in a row are counted as they go, two at a time and an odd one alone.
+
+## D2717. The order of a packed block is found, not assumed
+*2026-12-25 · `opt/…/slp.sysl` (`ordered`, `study`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2717)*
+
+**Question:** when may lanes that stand apart be done at one place?
+**Choice:** each node and each scalar left is a unit that waits for the units it reads and for earlier accesses that may touch its bytes. The units are put in order; where there is a cycle the group is refused.
+Every other effect divides the block, and no access passes one. At most 128 accesses are looked at together and a million operations in a function.
+**Alternatives:** *LLVM's scheduler*, which moves the scalars of a bundle together as it goes and undoes it — a state to keep right for every attempt. *Only
+stores with nothing between them* — refuses the ordinary C function, which loads and stores a lane at a time.
+**Why:** the one check covers memory, values and packs that wait for each other, and no case of its own is written for any.
+
+## D2718. `slp` is the last mid pass at `-O2`, and does not run over copies
+*2026-12-25 · `opt/…/manager.sysl` (`passes_of`, `copy_passes_of`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2718) · reviews D2596*
+
+**Question:** where in the order?
+**Choice:** after the session. It then sees one form of each expression, addresses as a base and a constant, no dead operation and
+loops short enough to have been written whole; and the back session cleans up after it, so it costs none of its own. A copy a caller is to receive does not have it: the caller
+could not fold through the vectors. D2596's order stands: `vectorise` before the loops are copied, `slp` after.
+**Alternatives:** *Before the session* — the dead and the doubled would be counted. *A second mid session after it* — the back session does the same work a stage later.
+
+## D2719. A vector is not loaded from what narrower stores have just written
+*2026-12-25 · `opt/…/slp.sysl` (`just_stored`, `came_in_registers`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2719)*
+
+**Question:** a sum of two structs of four `float`s passed by value fell from 20 instructions to 14 and took 7% more cycles. Why, and what is done?
+**Choice:** a core answers a load from a store still waiting only where that one store holds all of it. So loads are not made one where an
+earlier store of the block, narrower than they are together, wrote some of their bytes, nor where the address is a `byval` parameter of 32 bytes or less, which the
+convention may bring in registers and the entry then stores one by one.
+**Alternatives:** *A price for it* — it is a matter of cycles and the count is of instructions; and how long depends on what the program does between. *Leave
+it* — then a program gets slower, which is what this pass may not do.
+**Revisit when:** such a parameter is taken apart into its registers: then there is no load.
+
+## D2701. A loop done in vectors asks first whether there are too few trips, and leaves at once
+*2026-12-26 · `opt/…/vectorise.sysl` (`write`, `too_near`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2701) · amends D2563*
+
+**Question:** three trips of `a[i] = b[i] + c[i]` cost 48 instructions at `-O2` and 26 at `-O1`: every test was worked out before any was branched on, and the
+answer then passed through a second `if`. How is the choice written?
+**Choice:** two nested `block`s, so that each test leaves for the loop as it was from where it stands. The number of trips is the first, against the
+narrowest step. Where the counter starts at a number, or ends at one, that and the first test passing are one comparison with a number
+(`n < 4`); not from the end of the counter's range, where the number of trips may wrap to 0.
+**Alternatives:** *the scalar loop written twice*, for few trips and for what is left — D2569 refused it for its size, and one is enough.
+**What it costs:** one or two instructions over `-O1` for a loop that leaves at once, four for a sum.
+
+## D2702. Two arrays are compared by how far apart they are, each order on its own
+*2026-12-26 · `opt/…/vectorise.sysl` (`no_overlap`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2702) · amends D2573*
+
+**Question:** "the bytes of one end before the other's start, or the other way" is four sums, two comparisons and an `or` a pair.
+**Choice:** for elements of one size the distance is the same on every trip, and only one order harms: with the later access at `y` and the earlier at `x`,
+`y - x` in `(0, trips * size)`. So the test is `x - y <=u -(trips * size)`: a subtraction and a comparison a pair, the right side shared. Accesses at constants from
+these widen it. A pair that stands both ways about is two tests. Elements of two sizes keep the old test. Eight are allowed, for six.
+**What more it admits:** arrays that are the same, and a copy down over itself, are done in vectors.
+**Alternatives:** *clang's `x - y >=u vector bytes`* — cheaper by a negation, and it admits a distance of one vector up; but then a loop may read what an earlier trip
+of its own stored, and the last trips could not be done again (D2703), which is worth more at every short count.
+
+## D2703. What is left over is done by the last trips done again, where nothing can tell
+*2026-12-26 · `opt/…/vectorise.sysl` (`repeats`, `vectors`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2703)*
+
+**Question:** up to seven trips were left to a scalar loop, as dear as two dozen trips of vectors. Can vectors do them with no masks?
+**Choice:** the last `s` trips are done at once, whichever of them have been. Two kinds of loop allow it. One that stores and folds nothing, where no load reads what an
+earlier store of the loop wrote: the last trips' values are computed before any trip is done, and stored after, so doing it in place (`a[i] += 1`) is right too. And one
+that stores nothing and folds with `and`, `or`, a minimum or a maximum. Then no loop runs after the vectors.
+**The last stores win:** in the last `s` trips each store is made in the body's order, as in the wide trip, and what an earlier access of the body
+writes past a later one's is written by both.
+**Alternatives:** *LLVM's second, narrower loop and then a scalar one* — up to three scalar trips stay. *A masked trip* — A64 has none. *Load the last trips after the loops* — wrong in place.
+**What it costs:** a register for each register stored, held over the loop; loops with more than eight are left out (`MOST_HELD`).
+
+## D2704. What is left over goes half a register at a time, and four trips at least; a sum needs eight
+*2026-12-26 · `opt/…/vectorise.sysl` (`FEW`, `fewest_trips`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2704)*
+
+**Choice:** the narrower step is half a register of the narrowest lane, but four lanes where a register holds four. A reduction makes its lanes and folds them
+whatever the trips, some ten instructions, so with fewer than eight lanes it wants two steps; measured, four trips of a sum are cheaper one by one. Its
+wide lanes are folded to the narrower number and go on, so it is folded into one value once.
+**Alternatives:** *the scalar loop alone for a sum's remainder* — 15 trips then cost 87 for 57. *A step of a quarter register* — bytes are then done four at a time, which the longer guard eats.
+**What is given up:** a step of part of a register holds no mask, so a loop with a comparison over narrow lanes has the wide step alone.
+
+## D2705. The program's weights choose among the steps
+*2026-12-26 · `opt/…/vectorise.sysl` (`stated_trips`) · `optimizer.md` § (f), § Weights · Decided (Claude, 2026-12-26, D2705)*
+
+**Choice:** a loop's way out with weights `l` and `s` makes `(l + s) / l` trips. Fewer than the fewest worth it: the loop is left scalar. No more than one wide trip: only the
+narrower step is written. A weight of 0 on leaving says nothing here.
+**And D2671,** which does not count trips from weights: it asks how much a loop matters against its neighbours. This asks only which form of one loop to write,
+where a wrong hint costs a little speed.
+
+## D2706. What a known number of trips leaves over is one trip more
+*2026-12-26 · `opt/…/vectorise.sysl` (`write`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2706)*
+
+**Choice:** the narrower step where it covers what is left, and else the wide one again (D2703): 24 bytes left of 65336 are the last 32 stored again, one instruction for three.
+Where trips may not be done again, the narrower steps and the loop as it was stand, as for an unknown number.
+
+## D2707. An index extended and shifted by another size than the access's is one `add`
+*2026-12-26 · `a64/select.sysl` (`address`), `a64/extend.sysl` (`scaled_apart`) · `aarch64.md` § Selection · Decided (Claude, 2026-12-26, D2707) · completes D2601*
+
+**Question:** a vector of `int`s at `i` is 16 bytes at `p + i * 4`, which the access cannot scale. `sxtw`, `lsl` and the access were three instructions.
+**Choice:** `add x, p, w, sxtw #2` and the access of it, where the shift is one an `add` takes. Sums of several accesses share none of it, as before.
+**Alternatives:** *extend and shift once and share them* — four instructions for three accesses against six; the session shares them in the IR, and selection takes them apart since each is
+pure and small. That is a question for the selector's sharing, not for this form.
