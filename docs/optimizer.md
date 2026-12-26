@@ -341,7 +341,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Sixty rules read facts (D699, D2727); with 139 others, the table has 199.
+  Sixty rules read facts (D699, D2727); with 172 others, the table has 232.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -474,6 +474,13 @@ What this buys, on the measured causes:
   negation by rules marked **priced**: their right side is no simpler than their left, only another way
   to compute it, so they are offered on legal IR where a target has machine rules, and nowhere else. The mid
   session counts one a node (D2371), would never take them, and would spend its budget on them.
+  **Rotations are priced too (Decided (Claude, 2026-12-26, D2784–D2787)):** `x << 13 | x >> 19`, with
+  `or`, `xor` or `add`, is offered as `rotr x, 19`, and so are the forms by a variable, `x << n | x >> (32 - n)`
+  and the masked `x << (n & 31) | x >> (-n & 31)`, in either direction, with `or` alone. A `rotl` is offered
+  as `rotr`, which a logical instruction takes as its rotated operand; two rotations by constants as one; and
+  a shift without a mask that keeps its amount. These rules are marked **any mode**: an operation
+  written `wrap` or `mod` on the left matches in every mode, which is sound because each mode gives that
+  number or poison and the left side passes poison on.
 
 **One selector at every level** (the row of `design.md` D6) is kept as one rule table and one
 matcher over a **value view**. At `-O0` the view is the IR itself: each value has exactly one
@@ -613,7 +620,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 179 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 232 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -935,7 +942,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 127 of them (179 with the rules that read facts, D699), each proved by the exhaustive tier in every
+- rules as one term language (D342), 172 of them (232 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that

@@ -53,6 +53,10 @@ enum Cond
     CVaries(k: u32)
     // Variable `k` is an `i1`.
     CBool(k: u32)
+    // 2 to the width of slot `a`'s type is a multiple of slot `b`'s width: arithmetic that wraps in `a`'s
+    // type is right modulo `b`'s width, as an amount a rotation takes is read (D2785). Of one slot twice, the
+    // width is a power of two.
+    CWraps(a: u32, b: u32)
 
 struct Rule
     name: string
@@ -73,6 +77,11 @@ struct Rule
     // Whether its right side is only another way to compute the left, no simpler: it is offered where a
     // target's prices choose between the two, on legal IR with machine rules, and nowhere else (D2431).
     priced: bool = false
+    // Whether an operation its left side writes in the mode that is never poison (`wrap`, `mod`) stands for
+    // that operation in every mode (`mach_like`, D2784). It is proved as written, and holds of the others: each
+    // is that value or poison, and an operation over poison is poison, so the left side can only be less defined.
+    // A left side with a `select`, which may drop a poison operand, is not marked so.
+    any_mode: bool = false
 
     // The widest type the exhaustive tier proves it at: `i8`, or `i4` with three variables or more.
     exhaustive_max(self) -> u32 = if self.vars >= 3 then 4 else 8
@@ -140,6 +149,9 @@ private applied(op: Op, args: Buf[IVal], to: u32) -> Ev
     eval_int(op, args, to) match
         RVals(vs) -> Ev(false, vs[0])
         _ -> ill()
+
+// Whether 2ᵃ is a multiple of `b`, a width: `b` is a power of two, and at most 2ᵃ.
+wraps_at(a: u32, b: u32) -> bool = b != 0 && b & (b - 1) == 0 && (a >= 32 || b <= u32(1) << a)
 
 // Whether `t` takes its width from where it stands: a literal, a slot's width, or an operation over
 // those that gives the width it takes.
@@ -257,6 +269,7 @@ private conds_hold(r: Rule, e: Env) -> bool
             CSound(k) -> !e.vals[usize(k)].poison
             CVaries(_) -> true
             CBool(k) -> e.width(k) == 1
+            CWraps(a, b) -> wraps_at(e.width(a), e.width(b))
 
         if !ok then return false
 
@@ -500,6 +513,83 @@ private conditions(t: Buf[Rule])
     t.push(rule_if("cmp.ne x, 1 => not x if x is i1", op2(OpCmp(CcNe), x, XLit(1)), flip, is_bool, 1, 0))
 end conditions
 
+// `t` as an amount of the type shifted: as it is, zero-extended from a narrower type, or truncated.
+private amount(t: Term, conv: int) -> Term = conv match
+    1 -> op1(OpExt(false, TypeId(SLOT_TO)), t)
+    2 -> op1(OpTrunc(TrWrap, TypeId(SLOT_TO)), t)
+    _ -> t
+
+// A rotation written with shifts is `rotr` (D2784): the bits `shr.u` moves down, and the bits `shl` moves up by
+// the width less that amount. A right rotation is the one form, since the amount is then the `shr.u`'s own
+// and a target's instructions that rotate an operand rotate it right. Each is `priced`: a target chooses it where
+// its rotation costs less than the shifts, and a target that has none is never offered it.
+private rotates(t: Buf[Rule])
+    val x = XVar(0)
+    val c1 = XConst(1)
+    val c2 = XConst(2)
+    val width = XWidth(SLOT_ROOT)
+    val add = OpArith(ArAdd, OvWrap)
+    val or = OpBit(BwOr)
+    val rotr = OpCount(CtRotr)
+    val up = OpShift(ShShl, AmMod)
+    val down = OpShift(ShShrU, AmMod)
+    val offer = (r: Rule) ->
+        var out = r
+
+        out.priced = true
+        out.any_mode = true
+        t.push(out)
+
+    // By constants the two halves have no bit in common, so `or`, `xor` and `add` agree. Neither amount is 0:
+    // both halves would be `x`, whose sum is not `x`.
+    for (name, k) in [("or", or), ("xor", OpBit(BwXor)), ("add.wrap", add)]
+        offer(rule_all(s"${name} (x << C), (x >> D) => rotr x, D if C + D is the width and 0 < C < the width", op2(k, op2(up, x, c1), op2(down, x, c2)), op2(rotr, x, c2),
+            [CTrue(op2(OpCmp(CcEq), op2(add, c1, c2), width)), CTrue(op2(OpCmp(CcNe), c1, XLit(0))), CTrue(op2(OpCmp(CcUlt), c1, width))], 3, 0))
+
+    // By an amount that varies, one side's is the other's subtracted from 0 or from a multiple of the width.
+    // Modulo the width both are 0 together, and `or` of `x` with itself is `x`; `xor` and `add` are not, so these
+    // are `or`'s alone. The side that is subtracted comes first: it binds `n` to what the program subtracts, masked
+    // or not, and the other side then has that among its forms.
+    for (conv, cn) in [(0, "n"), (1, "ext.u n"), (2, "trunc n")]
+        val n = XVar(1)
+        val at = if conv == 0 then SLOT_ROOT else 1
+        val tos: u32 = if conv == 0 then 0 else 1
+        val wraps = CWraps(at, SLOT_ROOT)
+        val low = op2(OpArith(ArSub, OvWrap), width, XLit(1))
+        val minus = op1(OpNeg(OvWrap), n)
+        val multiple = CTrue(op2(OpCmp(CcEq), op2(OpBit(BwAnd), c2, low), XLit(0)))
+        val keeps = CTrue(op2(OpCmp(CcEq), op2(OpBit(BwAnd), c2, low), low))
+        val plain = amount(n, conv)
+        val negated = amount(minus, conv)
+
+        for (mn, other, vars) in [("-n", minus, 2), ("C - n", op2(OpArith(ArSub, OvWrap), c2, n), 3)]
+            val by = amount(other, conv)
+            val why = if vars == 3 then " if C is a multiple of the width" else ""
+            var cs: Buf[Cond] = buf()
+
+            cs.push(wraps)
+
+            if vars == 3 then cs.push(multiple)
+
+            offer(rule_all(s"or (x << ${mn}), (x >> n) => rotr x, n, n as ${cn}${why}", op2(or, op2(up, x, by), op2(down, x, plain)), op2(rotr, x, plain), cs.view(), u32(vars), tos))
+            offer(rule_all(s"or (x >> ${mn}), (x << n) => rotr x, -n, n as ${cn}${why}", op2(or, op2(down, x, by), op2(up, x, plain)), op2(rotr, x, negated), cs.view(), u32(vars), tos))
+
+        // An amount is taken modulo the width already, so a mask that keeps its low bits says nothing.
+        val masked = op2(OpBit(BwAnd), n, c2)
+
+        for (kn, k) in [("shl", up), ("shr.s", OpShift(ShShrS, AmMod)), ("shr.u", down), ("rotr", rotr)]
+            offer(rule_all(s"${kn} x, (and n, C) => ${kn} x, n, n as ${cn} if C keeps the amount", op2(k, x, amount(masked, conv)), op2(k, x, plain), [wraps, keeps], 3, tos))
+
+        offer(rule_all(s"rotr x, (neg (and n, C)) => rotr x, -n, n as ${cn} if C keeps the amount", op2(rotr, x, amount(op1(OpNeg(OvWrap), masked), conv)), op2(rotr, x, negated), [wraps, keeps], 3, tos))
+
+    // Every rotation as the one form, two by constants as one, and one by nothing.
+    val pow2_wide = CWraps(SLOT_ROOT, SLOT_ROOT)
+
+    offer(rule_if("rotl x, n => rotr x, -n if the width is a power of two", op2(OpCount(CtRotl), x, XVar(1)), op2(rotr, x, op1(OpNeg(OvWrap), XVar(1))), pow2_wide, 2, 0))
+    offer(rule_if("rotr (rotr x, C), D => rotr x, C + D if the width is a power of two", op2(rotr, op2(rotr, x, c1), c2), op2(rotr, x, op2(add, c1, c2)), pow2_wide, 3, 0))
+    offer(rule("rotr x, 0 => x", op2(rotr, x, XLit(0)), x, 1))
+end rotates
+
 // The mid-end rule table (`docs/optimizer.md § (b)`): identities, annihilators and inverses, strength
 // reduction by powers of two, comparison and `select` simplification, `ext` and `trunc` chains, and
 // re-association toward constants. Constant folding is not a rule: an operation over constants is
@@ -592,6 +682,8 @@ rule_table() -> Buf[Rule]
 
     for r in fact_rules()
         t.push(r)
+
+    rotates(t)
 
     // What the solver tier proved (`driver`'s `tests_solver.sysl` proves it again): every rule at every
     // solver width, but division by a constant power of two or by a shifted 1, which the solver

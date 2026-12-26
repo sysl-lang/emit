@@ -20912,3 +20912,43 @@ its errors this way, in a register. The user's words: "we could be super opinion
 **What is given up:** a C++ compiler on EMIT that exchanges exceptions with existing C++ libraries; the free path of table-driven exceptions,
 since each call that can fail is followed by a test; and recovery from another language's unwinding.
 **Revisit when:** a front end must exchange exceptions with code that EMIT did not compile.
+
+## D2784. A rotation written with shifts is `rotr`, where a target prices one
+*2026-12-26 · `opt/…/rules.sysl` `rotates` · Decided (Claude, 2026-12-26, D2784)*
+
+**Question:** C has no rotate operator. Which pass makes a rotation of `x << 13 | x >> 19`, and in what form?
+**Choice:** rules of the table, proved like the rest, marked `priced` (D2431): they are offered on legal IR to a target with machine rules, and extraction
+weighs the rotation against the shifts. The form is always `rotr`: its amount is the one the program shifts down by, and the instructions that rotate an
+operand rotate it right, so `y ^ rotl(x, 7)` is one `eor`. A `rotl` from a builtin becomes `rotr` too. A rule may be marked `any_mode`: an operation
+its left side writes as `wrap` or `mod` then stands for that operation in every mode, as a machine rule's does. That is sound because each mode gives
+the same number or poison, and every operation of such a left side passes poison on; a test proves each rule in the `poison` modes, and refuses a `select`.
+**Alternatives:** *Before legalisation, as LLVM does* — a rotation is then in front of the vectoriser, the target without a rotation and the loop phase, none of
+which gains by it. *A matcher in the selector* — a second place where IR is recognised, and unproved. *A rule for each mode* — nine times the rules.
+**What it leaves out:** a target without machine rules (the 48K and Bitty8 today) keeps its shifts, and its code is as it was.
+
+## D2785. The rotations by a variable, and the plain form at 0
+*2026-12-26 · `opt/…/rules.sysl` `rotates`, `CWraps` · Decided (Claude, 2026-12-26, D2785)*
+
+**Question:** which spellings with a variable amount are rotations, at an amount of 0 above all?
+**Choice:** `or` of `x << a` and `x >> b` where one amount is `n` and the other `-n` or `C - n`, `C` a multiple of the width, each as it is, zero-extended or
+truncated. This covers `x << (n & 31) | x >> (-n & 31)`, and the plain `x << n | x >> (32 - n)`. The plain form is right at every `n`: at 0 its second shift
+is by the width, which is poison, so the result may be anything, `x` among it; in `mod` that shift gives `x`, and `x | x` is `x`. `xor` and `add` with a
+variable amount are not taken: at 0 they are 0 and `2x` in the masked form. They would be right in the plain form only, by poison, which clang does not do either.
+The condition is `CWraps`: 2 to the width of the amount's type is a multiple of the value's width. So a rotation of 24 bits by a variable is not made, nor one by an `i1` amount.
+**Alternatives:** *Ask that the facts say `n` is not 0* — refuses code that is right. *A `select` on 0* — an instruction to keep what poison lets go.
+
+## D2786. A mask that keeps a shift's amount is not written
+*2026-12-26 · `opt/…/rules.sysl` `rotates` · Decided (Claude, 2026-12-26, D2786)*
+
+**Question:** `n & 31` before a shift of 32 bits is how C makes a rotation defined. Is it matched in the rotation's rules, or removed first?
+**Choice:** removed first, by rules of its own on `shl`, `shr.s`, `shr.u` and `rotr`: `shl x, (and n, 31)` is `shl.mod x, n`. The rotation's rules then name
+no mask, so the masks may be on either amount, on both or on neither, and a plain shift by `n & 31` is one instruction too.
+**Alternatives:** *Masks in each rule* — four times the rules, and no gain for the plain shift.
+
+## D2787. Rotations of 8 and 16 bits stay shifts
+*2026-12-26 · Decided (Claude, 2026-12-26, D2787)*
+
+**Question:** `(uint16_t)(x << 3 | x >> 13)` is a rotation of 16 bits, done in an `int`. Is it made one?
+**Choice:** no. AArch64 rotates 32 and 64 bits alone, and clang writes the same shifts there. The one gain is `rev16` for a rotation of 16 bits by 8, which is a rule
+for a byte swap and not for a rotation.
+**Revisit when:** x86-64 comes, which rotates bytes and words. The rule then reads through the `trunc.wrap` and the `ext.u`.
