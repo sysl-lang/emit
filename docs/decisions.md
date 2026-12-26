@@ -20755,3 +20755,143 @@ misses what copies share. *Compare functions by content* — costs a walk, and t
 callee may write what it is given. That was 15% of an `-O2` compilation of `crc32`.
 **Choice:** every method of `Session` that can take `*self` does. `rule_name`, asked only in a refusal, is left.
 **Alternatives:** *Split the struct* — fewer fields a copy, but still copies.
+
+## D2763. The array layer is an optional member outside EMIT, shared by front ends
+*2026-12-26 · `array.md` § 1 · Decided (Claude, 2026-12-26, D2763) · amends D974*
+
+**Question:** D974 leaves array fusion and temporaries to each front end. nex shows what that costs: its emitter does all of it by itself. Where does shared work of this kind go?
+**Choice:** a workspace member, `array/` (`org.emitcode.array`), on top of `ir` and `interp`. Nothing in EMIT depends on it. D974's rule stands: EMIT's own IR gains no array operation.
+**Alternatives:** *In each front end* (D974 as it was) — the same passes written once a language. *In EMIT's IR* — every client pays, and the closed core grows. *A repository of its own now* — it needs changes to `ir` at the start, and can move when it has settled.
+
+## D2764. Array functions are a third level of the shared skeleton
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2764) · after D4*
+
+**Question:** What holds an array program?
+**Choice:** `Func[ArrayLevel]`, whose operations are all of the IR's and 20 more. Blocks, regions, locations, the verifier's skeleton and the survival check come with it, and scalar code beside arrays is plain EMIT IR.
+**Alternatives:** *A container of its own* — a second set of arenas, printer and location rules. *Small islands of array code inside a client's IR* — homes could not be chosen across loops and calls, which is where copies come from. **Cost:** the builder, parser and printer must become generic over the level.
+
+## D2765. One elementwise operation, one view, one fold
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2765)*
+
+**Question:** Which operations?
+**Choice:** a closed set of 20. `map` with a scalar body stands for all elementwise work, `view` with one axis a subscript for slices, transposes, broadcasts, reversals and diagonals, and `fold` for all reductions.
+**Alternatives:** *Named operations for each* (`add`, `transpose`, `sum`) — each pass then has a table of kinds. *General affine subscripts* — several axes in one subscript, which no user needs and which makes overlap hard to decide. *Open dialects* — refused for EMIT's reasons (`design.md`).
+
+## D2766. An extent is a value
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2766)*
+
+**Question:** How does a pass know that two arrays have the same shape?
+**Choice:** extents are `i64` values named in the array's type, and shapes are equal when the values are the same. A checked equality makes two values one.
+**Alternatives:** *MLIR's `?`* — the equality is lost, and each pass recovers it. *Symbolic expressions with a solver* — more than any case met needs.
+
+## D2767. A home is given to a value; the program does not change its types
+*2026-12-26 · `array.md` § 2, § 4 · Decided (Claude, 2026-12-26, D2767)*
+
+**Question:** How do value semantics become memory?
+**Choice:** placement gives each array value a home, a place or a new buffer, and inserts copies and the ends of buffers. The operations stay. A separate checker proves that each read finds its value, as the allocation checker does for registers.
+**Alternatives:** *Bufferization as in MLIR*, from tensor types to memref types — the program changes form, so nothing simple compares the two, and freeing is another pass with flags at run time. *Reference counts* (SaC) — a cost at run time, and a client that wants them can still have them.
+
+## D2768. Failures are ordered point by point, not element by element
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2768)*
+
+**Question:** May expressions that can trap be fused? nex computes each such operation whole, so that traps come in the order of the operations.
+**Choice:** a failing map reports the earliest `fail.if` in its text that any element fails at, and there the first element. Fused, the producer's points stand first, so the failure is the same as unfused. Machine code keeps a flag for each point.
+**Alternatives:** *First failing element wins* — the usual rule, under which fusion changes the failure. *Any failure may be reported* — cheaper by a few flags, but no user needs it. *Never fuse* — what nex does. **Limits:** bodies that may not end, partial views, changed element order, effects.
+
+## D2769. A failure leaves the places it did not reach alone
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2769)*
+
+**Question:** `y = y * 2 + 1` fails half way. What does `y` hold, if the program catches the failure?
+**Choice:** its old value, since the write comes after the map. Placement may break this only where the place is marked `loose`. Otherwise it uses a new buffer, or checks in one loop and writes in a second.
+**Alternatives:** *Unspecified* — faster, and visible to a program that catches traps. nex keeps the old value today on both engines (tested).
+
+## D2770. The order of a reduction is part of the operation
+*2026-12-26 · `array.md` § 2 · Decided (Claude, 2026-12-26, D2770)*
+
+**Question:** In which order are elements combined?
+**Choice:** `seq`, `tree(B)` or `any`, always written. `tree(B)` gives the same bits for any threads and vectors.
+**Alternatives:** *A flag on the scalar operation* (`reassoc`) — says that order is free, not which order is meant. *A default* — then a client gets one without choosing it.
+
+## D2771. Overlap is stated, computed or tested, never assumed
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2771) · after D2330*
+
+**Question:** When may two places share memory?
+**Choice:** always, unless a `noalias` promise, different buffers, or subscripts that cannot meet say otherwise. A `write` acts as if its value was computed first.
+**Alternatives:** *Fortran's rule for all* — wrong for `POINTER` and for views of one tensor. *Forbid overlap* — clients would copy by hand.
+
+## D2772. Loops are `nest`s, which a client may write too; no polyhedral model
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2772)*
+
+**Question:** On what do loop order, jamming and tiling work?
+**Choice:** on `nest`: a rectangular counted loop with element reads and writes. Placed maps and folds become nests, and a client's own loops may be written as them. Dependence is decided an axis at a time.
+**Alternatives:** *Only on array operations* — nex's matrix product is a loop in the source and would lose its jam. *A polyhedral library* — for shapes no user has. *In EMIT's optimiser* — it would first have to recover what is known here.
+
+## D2773. Threads only where asked, and the same bits for any number
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2773)*
+
+**Question:** When is work split, and what may depend on it?
+**Choice:** only for operations marked `par`. Ranges follow the blocks of a `tree`, and a failure is recorded in the thread and raised by the one that started them.
+**Alternatives:** *Split whatever is safe* — one process a core is common, and each would start threads. *Raise in the thread* — unwinding would cross it, and the failure would depend on the schedule.
+
+## D2774. A nest costs the larger of its work and its traffic
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2774)*
+
+**Question:** nex's jam by two makes its `gemm` a quarter faster and its `gemv` slower. How is that told?
+**Choice:** the time is the larger of the core's work and the bytes from beyond the cache over their rate. A jam helps only where the work is larger. Unknown extents are tested at run time.
+**Alternatives:** *Count operations* — says yes to both. *Always, or never* — each loses one of the two. **To be proved by** those two kernels.
+
+## D2775. Vectorising stays EMIT's; the layer states independence
+*2026-12-26 · `array.md` § 1, § 5 · Decided (Claude, 2026-12-26, D2775) · after D268, D970*
+
+**Question:** Does the layer write vector code?
+**Choice:** no. It writes loops of one block and unit stride, and asks for the promise on `loop` that D268 foresaw: `independent`, with its undefined-behaviour item and its check.
+**Alternatives:** *Vectors from here* — a second price list for each target. *`noalias` alone* — it is a parameter's, and inlining drops it.
+
+## D2776. The client's hooks emit code
+*2026-12-26 · `array.md` § 6 · Decided (Claude, 2026-12-26, D2776)*
+
+**Question:** How does the layer get memory, threads, errors and BLAS?
+**Choice:** through one trait, `ArrayHost`, whose methods emit IR. The layer names no symbol.
+**Alternatives:** *Fixed names of runtime functions* — a runtime by another name. *Function pointers at run time* — nothing could be inlined.
+
+## D2777. A library's rounding needs permission
+*2026-12-26 · `array.md` § 2, § 6 · Decided (Claude, 2026-12-26, D2777)*
+
+**Question:** May a product go to BLAS?
+**Choice:** only a `matmul` marked `lib`, and where the client's `product` hook says so. Without it the product is the fold it is defined as.
+**Alternatives:** *Always when large* — results change with size, unasked. *Recognise loops as products* — fragile, and the client knows.
+
+## D2778. The plain lowering is the semantics
+*2026-12-26 · `array.md` § 3 · Decided (Claude, 2026-12-26, D2778) · carries out D974's advice*
+
+**Question:** What says what an array function means?
+**Choice:** its plain lowering, each operation alone into a new buffer, run by EMIT's interpreter. Every pass must refine it.
+**Alternatives:** *An interpreter of array operations* — a second statement that could disagree. **Risk:** a mistake in the plain lowering hides, so it is held to values written by hand and to other systems' answers.
+
+## D2779. Sums in a free order are tested on whole numbers
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2779) · bears on D2571*
+
+**Question:** How is a pass that reorders a floating sum checked by running it?
+**Choice:** on elements that are small whole numbers, where every order gives the same bits.
+**Alternatives:** *No samples*, as D2571 has it — then nothing is checked. *A tolerance* — hides mistakes. EMIT's own validation could do the same.
+
+## D2780. Blocks of a sum are jammed
+*2026-12-26 · `array.md` § 4 · Decided (Claude, 2026-12-26, D2780)*
+
+**Question:** How is `tree(4096)` made fast, when each block must be added in order?
+**Choice:** several blocks go at once, each with its own running sum. The bits are the same by definition.
+**Alternatives:** *Vector lanes inside a block* — changes the order. *Smaller blocks* — changes nex's results. Measured in C on 10⁷ products, on a loaded machine: 5.8 ms to 3.8 ms.
+
+## D2781. nex moves by kernels first, with both paths kept
+*2026-12-26 · `array.md` § 7 · Decided (Claude, 2026-12-26, D2781)*
+
+**Question:** How does nex move without a long time broken?
+**Choice:** fused expressions, reductions and jammed nests become functions EMIT compiles and the MLIR program calls. Then whole functions, then `parallel`, then the rest. MLIR stays the default until the corpus and the speed agree, and on Linux until EMIT has ELF and x86-64.
+**Alternatives:** *All at once* — strings, closures and C calls would hold up the arrays. *MLIR text from this layer* — it would test nothing of EMIT.
+
+## D2782. What is left out
+*2026-12-26 · `array.md` § 1 · Decided (Claude, 2026-12-26, D2782)*
+
+**Question:** How is a general layer kept small?
+**Choice:** a feature needs one of three users on paper: nex, Fortran's rules, a tensor library in sysl. Out: sparse and ragged arrays, GPUs, differentiation, scans, general contraction, sorting, rank at run time, schedules written by hand, a weaker failure order.
+**Alternatives:** *Room for them now* — each would be a guess. **Revisit when** a real client asks.

@@ -57,6 +57,7 @@ front end (cmit, later sysl, …)
   control flow is in the IR itself (below), not in a layer of its own. A front end may keep its own
   high-level IR above EMIT's, as Flang keeps HLFIR, Rust MIR and Swift SIL; array fusion and
   temporary elimination belong there. **Decided (Claude, 2026-12-17, D974).**
+  A shared, optional layer for that is designed in [`array.md`](array.md) (D2763).
 - **The optimiser** ([`optimizer.md`](optimizer.md)): an acyclic e-graph over the IR's pure
   operations on its effect skeleton, with rules that are proved data and selection done as
   extraction over the same graph (D250, D258).
