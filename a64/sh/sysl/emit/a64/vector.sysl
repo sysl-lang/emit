@@ -1,6 +1,6 @@
 module sh.sysl.emit.a64
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 import sh.sysl.emit.ir.*
 import sh.sysl.emit.legal.{vec_perm, VmZipLow, VmZipHigh, VmEven}
 
@@ -141,9 +141,22 @@ impl Selector
 
     // A register with `v` in every lane `l`, the narrowest it repeats: one instruction where one does it, else
     // `dup` of a general register.
-    private every_lane_is(*self, l: Lane, v: u64) -> ValueId = splat_op(l, v) match
-        Some(op) -> self.emit1(op, [], RcFpr128)
-        None -> self.emit1(MVDup(l), [self.materialise(v, lane_sz(l))], RcFpr128)
+    // Where the same float was made as a scalar in this block, `dup` of that (D2731).
+    private every_lane_is(*self, l: Lane, v: u64) -> ValueId
+        splat_op(l, v) match
+            Some(op) -> return self.emit1(op, [], RcFpr128)
+            None -> ()
+
+        if l != LnS && l != LnD then return self.emit1(MVDup(l), [self.materialise(v, lane_sz(l))], RcFpr128)
+
+        val z = if l == LnS then FzS else FzD
+        val r = self.float_made(false, v, z) match
+            Some(x) -> self.emit1(MVDupF(z), [x], RcFpr128)
+            None -> self.emit1(MVDup(l), [self.materialise(v, lane_sz(l))], RcFpr128)
+
+        self.floats.push(MadeFloat(true, v, z, r, self.cur))
+        r
+    end every_lane_is
 
     // A register with `v` in every lane `l`, whatever narrower lane it repeats.
     private splat_const(*self, l: Lane, v: u64) -> ValueId
@@ -198,9 +211,46 @@ impl Selector
             _ -> false
         _ -> false
 
+    // The operation IR value `v` is the result of, if it is of one.
+    private made_by(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
+        DResult(j, _) -> Some(j)
+        _ -> None
+
+    // The vector register, not a constant, and the lane of it that IR value `v` is, where `v` was taken out of one. A
+    // lane narrower than a register comes as legalisation writes it: extended, and truncated to the bits it had, which
+    // are the lane's whichever extension it was.
+    lane_source(self, v: ValueId) -> Option[(ValueId, u8)] = self.made_by(v) match
+        Some(j) ->
+            if self.src.inst_at(j).op is OpTrunc(TrWrap, _)
+                self.made_by(self.arg(j, 0)) match
+                    Some(e) ->
+                        if self.src.inst_at(e).op is OpExt(_, _) && self.aty(e, 0) == self.src.type_of(v) then return self.lane_source(self.arg(e, 0))
+                    None -> ()
+
+                return None
+
+            if self.src.inst_at(j).op != OpVecExtract || self.cls(self.aty(j, 0)) != ScV then return None
+
+            if self.src.value_at(self.arg(j, 0)).def is DConst(_) then return None
+
+            self.imm(self.arg(j, 1)) match
+                Some(k) -> Some((self.arg(j, 0), u8(k)))
+                None -> None
+        None -> None
+
+    // Takes what waits of the operations between IR value `v` and the register `lane_source` found it in.
+    private fold_lane(*self, v: ValueId)
+        self.pending_def(v) match
+            Some(j) ->
+                self.fold(j)
+
+                if self.src.inst_at(j).op != OpVecExtract then self.fold_lane(self.arg(j, 0))
+            None -> ()
+
     // The register and the lane that hold what every lane of IR value `v` is, where `v` is a splat that waits
-    // for its user, of a lane of a register that waits for it too, or of a float, which is lane 0 of its own
-    // register: the splat, and the extract, are then selected nowhere else (D2646).
+    // for its user, or for each of the products that read it (`share_lanes`), of a lane of a register, or of a float,
+    // which is lane 0 of its own register: the splat, and an extract only it reads, are then selected nowhere else
+    // (D2646, D2730).
     private element_of(*self, v: ValueId) -> Option[(ValueId, u8)]
         val (i, x) = self.pending_def(v) match
             Some(i) ->
@@ -209,15 +259,11 @@ impl Selector
                 (i, self.arg(i, 0))
             None -> return None
 
-        self.pending_def(x) match
-            Some(j) ->
-                if self.src.inst_at(j).op == OpVecExtract && self.cls(self.aty(j, 0)) == ScV
-                    self.imm(self.arg(j, 1)) match
-                        Some(k) ->
-                            self.fold(i)
-                            self.fold(j)
-                            return Some((self.reg(self.arg(j, 0)), u8(k)))
-                        None -> ()
+        self.lane_source(x) match
+            Some((y, k)) ->
+                self.fold(i)
+                self.fold_lane(x)
+                return Some((self.reg(y), k))
             None -> ()
 
         if !self.is_float(self.src.type_of(x)) || self.fimm(x).is_some() then return None
@@ -315,6 +361,84 @@ impl Selector
 
         self.emit1(op, if swap then [b, a] else [a, b], RcFpr128)
 end Selector
+
+// Whether IR operation `i` is a product with a form that reads one lane of an operand.
+private lane_product(c: *Selector, i: InstId) -> bool
+    val n = c.src.inst_at(i)
+
+    if n.nresults != 1 || n.args_len != 2 || c.cls(c.aty(i, 0)) != ScV then return false
+
+    n.op match
+        OpArith(ArMul, _) -> c.lane(c.aty(i, 0)) == LnS
+        OpFBin(FbMul, _) -> true
+        _ -> false
+
+// In `filled`: the register is still to be made.
+private val FILL: u32 = NO_ID - 1
+
+private is_splat(c: *Selector, v: ValueId) -> bool = c.src.value_at(v).def match
+    DResult(j, _) -> c.src.inst_at(j).op is OpVecSplat(_)
+    _ -> false
+
+// The splats, of a lane or of a float, that more than one operation reads and each as a product by a lane: none is
+// made, and each product reads the lane where it is (D2730). Such a splat waits for as many readers as it has, in
+// `shared`, in whatever blocks they are. What it reads is counted once more, which puts it in a register where it
+// stands, before them all. A product of two splats reads one of them whole, so neither may wait for it.
+//
+// And of the splats that are made, those whose float lane something else reads as a scalar: `filled` says of the lane
+// that a register is to be filled with it where it is taken out, whose lane 0 is the scalar (D2732). That holds within a
+// block and with no call between, past which only the low half of such a register is kept.
+share_lanes(c: *Selector, order: Buf[BlockId])
+    val f = c.src
+    var by_lane: Buf[u32] = buf_filled(f.values.len(), 0)
+
+    for b in order
+        for i in f.block_at(b).insts
+            if lane_product(c, i) && !(is_splat(c, f.arg(i, 0)) && is_splat(c, f.arg(i, 1)))
+                for v in f.args(i)
+                    by_lane[v.ix()] += 1
+
+    c.filled = buf_filled(f.values.len(), NO_ID)
+
+    for b in order
+        // The float lanes taken out in this block since its last call.
+        var lanes: Buf[ValueId] = buf()
+
+        for i in f.block_at(b).insts
+            val op = f.inst_at(i).op
+
+            if op is OpCall(_) || op is OpCallIndirect(_) then lanes = buf()
+
+            if op == OpVecExtract && c.is_float(c.rty(i, 0)) then lanes.push(f.inst_at(i).result(0))
+
+            if !(op is OpVecSplat(_)) || c.cls(c.rty(i, 0)) != ScV then continue
+
+            val r = f.inst_at(i).result(0).ix()
+            val n = by_lane[r]
+            val x = f.arg(i, 0)
+
+            if n != c.uses[r] || n == 0
+                if c.is_float(f.type_of(x)) && c.uses[x.ix()] > 1 && c.lane_source(x).is_some() && lanes.contains(x) then c.filled[x.ix()] = FILL
+
+                continue
+
+            if n < 2 then continue
+
+            c.lane_source(x) match
+                Some((v, _)) ->
+                    // An extract something else reads too is selected where it stands.
+                    if c.uses[x.ix()] == 1
+                        f.value_at(x).def match
+                            DResult(j, _) -> c.shared[j.ix()] = n
+                            _ -> ()
+
+                    c.shared[i.ix()] = n
+                    c.uses[v.ix()] += 1
+                None ->
+                    if c.is_float(f.type_of(x)) && c.fimm(x).is_none()
+                        c.shared[i.ix()] = n
+                        c.uses[x.ix()] += 1
+end share_lanes
 
 // `add`, `sub` and `mul` of the lanes, modulo their width; `mul` by one lane of a register, of 32 bits, reads
 // it where it is.
@@ -510,6 +634,21 @@ v_splat(c: *Selector, i: InstId) -> string
             return ""
         None -> ()
 
+    // The register filled where the lane was taken out, if one was.
+    val full = c.filled[c.arg(i, 0).ix()]
+
+    if full < FILL && c.src.inst_at(c.made_by(c.arg(i, 0)).unwrap()).block == c.src.inst_at(i).block
+        c.bind_result(i, 0, ValueId(full))
+        return ""
+
+    // A lane goes straight to every lane, and is taken out only if something else reads it (D2730).
+    c.lane_source(c.arg(i, 0)) match
+        Some((v, k)) ->
+            c.fold_lane(c.arg(i, 0))
+            c.bind_result(i, 0, c.emit1(MVDupLane(c.lane(c.rty(i, 0)), k), [c.reg(v)], RcFpr128))
+            return ""
+        None -> ()
+
     val op = if c.is_float(from) then MVDupF(c.fz(from)) else MVDup(c.lane(c.rty(i, 0)))
 
     c.lanewise(i, op)
@@ -522,6 +661,16 @@ v_extract(c: *Selector, i: InstId) -> string
     val to = c.rty(i, 0)
 
     if c.is_float(to)
+        val v = c.result(i, 0)
+
+        // Lane 0 is the scalar as it stands; another is lane 0 of the register that is filled with it.
+        if k != 0 && c.filled[v.ix()] == FILL
+            val full = c.emit1(MVDupLane(flane(c.fz(to)), k), [a], RcFpr128)
+
+            c.filled[v.ix()] = u32(full)
+            c.bind_result(i, 0, c.emit1(MCopy, [full], c.rc(to)))
+            return ""
+
         c.bind_result(i, 0, c.emit1(if k == 0 then MCopy else MVLaneF(c.fz(to), k), [a], c.rc(to)))
         return ""
 

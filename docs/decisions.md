@@ -20182,3 +20182,37 @@ selected loop as one (D2544). A zero is seen by the store, which writes `wzr` (D
 does not move by this rule. The mid session holds every width and is unchanged.
 **Alternatives:** *share the truncations* — a truncation read twice has a shape its readers may not take (D1251), and one
 register would still be taken beside the wide value's. *Merge equal registers after selection* — a pass to undo what need not be done.
+
+## D2730. A splat that only products by a lane read is not made, and a lane fills a register by itself
+*2026-12-25 · `a64/vector.sysl` (`share_lanes`, `v_splat`), `a64/ops.sysl` (`MVDupLane`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2730)*
+
+**Question:** `mul` and `fmul` read a lane where it is (D2646), but only for a splat read once; one read twice was made.
+A splat of a lane also went through a general register or a scalar: `umov` and `dup`.
+**Choice:** a splat of a lane, or of a float, waits for as many readers as it has when each is such a product, in whatever
+blocks they are. `dup v.4s, v.s[k]` and its three other widths are a form, and a splat of a lane is that one instruction, also
+where legalisation has written a narrow lane as a truncation of its extension: the bits kept are the lane's either way.
+**When it is right:** the lane's register is written once and stands before the splat, so before every reader. The
+product by an element is the product by the splat, lane for lane, with the same rounding and flags.
+**Neighbours left:** a splat with one other reader is made, since the register is then needed. So is one that is a factor of a
+product of two splats, where one factor is read whole. A constant stays a constant (D2644).
+**Alternatives:** *fold each reader and make the splat for the rest* — the `dup` stays, and the lane's register lives longer for nothing.
+
+## D2731. A float constant made both ways in a block is made once
+*2026-12-25 · `a64/select.sysl` (`float_const`), `a64/vector.sysl` (`every_lane_is`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2731)*
+
+**Question:** `0.1f` as a scalar and in every lane took `movz`, `movk` twice, with `fmov` for one and `dup` for the other.
+**Choice:** selection remembers, for the block it is in and up to its last call, the floats it made that no single instruction
+makes. The scalar is lane 0 of the vector, or the vector is `dup` of the scalar, whichever came first.
+**Neighbours left:** a constant of one instruction is made each time, since sharing saves nothing and holds a register. Constants
+of different blocks, which would need dominance; those of a loop leave it and are merged where equal (D2544). Integers,
+whose scalar is in the other register file.
+**Alternatives:** *a pass over the machine code that finds a register holding another's low lane* — for a case this rare.
+
+## D2732. A float lane read as a scalar and in every lane is lane 0 of the filled register
+*2026-12-25 · `a64/vector.sysl` (`share_lanes`, `v_extract`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2732)*
+
+**Question:** `k = v[1]` used as a scalar and as `{k, k, k, k}` was `dup.s` beside `dup.4s`. Clang makes the vector alone.
+**Choice:** the same. Where both are wanted in one block with no call between, the extract fills the register and the scalar is
+its lane 0, which is no instruction.
+**Neighbours left:** lane 0, which already costs nothing as a scalar. Past a call, where only the low 64 bits of a vector register
+are kept: the wide one would be spilled. Another block, which may not be reached.
