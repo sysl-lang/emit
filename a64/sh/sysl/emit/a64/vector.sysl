@@ -76,7 +76,8 @@ repeated(b: Bits128) -> Option[(Lane, u64)]
 end repeated
 
 // The one instruction that puts `v` in every lane `l`, the narrowest lane the vector repeats, if there is one
-// (D2644): `movi` of a byte, of a byte shifted within a lane or of bytes of ones and zeros, `mvni`, or `fmov`.
+// (D2644): `movi` of a byte, of a byte shifted within a lane, of one with ones below it or of bytes of ones and zeros,
+// `mvni`, or `fmov`.
 splat_op(l: Lane, v: u64) -> Option[MOp]
     val w = lane_bits(l)
 
@@ -93,6 +94,11 @@ splat_op(l: Lane, v: u64) -> Option[MOp]
                     return Some(if l == LnH then MVMovH(inv, imm, u8(sh)) else MVMovS(inv, imm, u8(sh)))
 
                 sh += 8
+
+            // A byte with ones below it (D2734).
+            if l == LnS && (x & 0xffff00ff) == 0xff then return Some(MVMovMsl(inv, u8(x >> 8), 8))
+
+            if l == LnS && (x & 0xff00ffff) == 0xffff then return Some(MVMovMsl(inv, u8(x >> 16), 16))
 
     if l != LnH
         val z = if l == LnS then FzS else FzD
@@ -282,6 +288,49 @@ impl Selector
 
         None
 
+    // Whether only operation `i` reads IR value `v`, which `i`'s own block makes or is given: then its register is
+    // free to be written over. One made outside a loop is read again the next time round, and a constant that leaves
+    // the loop is too.
+    private dies_at(self, v: ValueId, i: InstId) -> bool
+        if self.uses[v.ix()] != 1 then return false
+
+        self.src.value_at(v).def match
+            DResult(j, _) -> self.src.inst_at(j).block == self.src.inst_at(i).block
+            DParam(b, _) -> b == self.src.inst_at(i).block
+            _ -> false
+
+    // Operation `i`, a sum or, `sub`, a difference of lanes, as `mla` or `mls`: a product waits for it, and the other
+    // operand dies here (D2733). A difference takes the product from the other, never the other from it.
+    private accumulated(*self, i: InstId, sub: bool) -> Option[ValueId]
+        val l = self.lane(self.aty(i, 0))
+
+        if l == LnD then return None
+
+        for k in [u32(1), 0]
+            if sub && k == 0 then continue
+
+            val a = self.arg(i, 1 - k)
+            val j = self.pending_def(self.arg(i, k)) match
+                Some(j) -> j
+                None -> continue
+
+            if !(self.src.inst_at(j).op is OpArith(ArMul, _)) || !self.dies_at(a, i) then continue
+
+            self.fold(j)
+
+            val s = self.reg(a)
+
+            if l == LnS
+                for p in [u32(1), 0]
+                    self.element_of(self.arg(j, p)) match
+                        Some((m, lane)) -> return Some(self.emit1(MVMlaLane(sub, lane), [s, self.reg(self.arg(j, 1 - p)), m], RcFpr128))
+                        None -> ()
+
+            return Some(self.emit1(MVMla(sub, l), [s, self.reg(self.arg(j, 0)), self.reg(self.arg(j, 1))], RcFpr128))
+
+        None
+    end accumulated
+
     // Whether `v`'s register is free to be written over once its reader, the one being selected, has read it:
     // nothing else reads it, or it is a constant, which each reader makes.
     private last_read(self, v: ValueId, reads: u32) -> bool = self.uses[v.ix()] <= reads || self.src.value_at(v).def is DConst(_)
@@ -441,7 +490,7 @@ share_lanes(c: *Selector, order: Buf[BlockId])
 end share_lanes
 
 // `add`, `sub` and `mul` of the lanes, modulo their width; `mul` by one lane of a register, of 32 bits, reads
-// it where it is.
+// it where it is. A sum or a difference of a product is `mla` or `mls` where the other operand dies.
 v_arith(c: *Selector, i: InstId) -> string
     val k = c.src.inst_at(i).op match
         OpArith(ArSub, _) -> VkSub
@@ -451,6 +500,13 @@ v_arith(c: *Selector, i: InstId) -> string
 
     if k == VkMul && l == LnS
         c.by_element(i, lane -> MVMulLane(lane)) match
+            Some(r) ->
+                c.bind_result(i, 0, r)
+                return ""
+            None -> ()
+
+    if k != VkMul
+        c.accumulated(i, k == VkSub) match
             Some(r) ->
                 c.bind_result(i, 0, r)
                 return ""

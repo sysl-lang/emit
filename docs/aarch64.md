@@ -459,6 +459,7 @@ reads, which costs nothing and halves the number of forms.
 | `add` `sub` `neg` `mul` (8–32 bits) | `add` `sub` `neg` `mul` |
 | `and` `or` `xor` `not` | `and` `orr` `eor` `mvn` |
 | `mul` of 32-bit lanes and `fmul`, by a splat of a lane or of a float that only such products read | `mul` `fmul` by element, `v.s[k]` or `v.d[k]`, and the splat is not made (D2646, D2730) |
+| `add` of a product and a vector that dies there, `sub` of a product from one (8–32 bits) | `mla` `mls`, by element as `mul` is (D2733) |
 | `or` or `xor` of `m & a` and `~m & b` | as `select` by `m` |
 | shifts by one constant | `shl` `sshr` `ushr`; nothing where it is 0, or poison for being the lane's width or more |
 | shifts by a vector | `ushl`; right, `sshl` or `ushl` of the amounts negated |
@@ -472,7 +473,7 @@ reads, which costs nothing and halves the number of forms.
 | `vec.extract` | `umov`, `smov` where its sign is wanted, `dup` for a float; nothing for a float's lane 0 |
 | `vec.insert` | `ins` |
 | `vec.shuffle` of two registers: low halves, high halves, every other lane | `zip1` `zip2` `uzp1`, which widen and halve lanes (D2566) |
-| a constant whose lanes are alike, a poison lane being like any | `movi` of a byte, of a byte shifted within a lane of 16 or 32 bits, or of bytes of ones and zeros; `mvni`; `fmov` of an 8-bit float; else `dup` of a general register, or of the scalar where the block has made the same float (D2731) |
+| a constant whose lanes are alike, a poison lane being like any | `movi` of a byte, of a byte shifted within a lane of 16 or 32 bits, of one shifted within 32 with ones below it (`msl`, D2734), or of bytes of ones and zeros; `mvni`; `fmov` of an 8-bit float; else `dup` of a general register, or of the scalar where the block has made the same float (D2731) |
 | any other constant | its two halves by `fmov` and `ins` |
 
 A mask is a register of all-ones and all-zeros lanes, which is what the comparisons give and `bsl` reads.

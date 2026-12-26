@@ -20216,3 +20216,30 @@ whose scalar is in the other register file.
 its lane 0, which is no instruction.
 **Neighbours left:** lane 0, which already costs nothing as a scalar. Past a call, where only the low 64 bits of a vector register
 are kept: the wide one would be spilled. Another block, which may not be reached.
+
+## D2733. A product is added to a vector in place where that vector dies, and nowhere else
+*2026-12-25 · `a64/vector.sysl` (`accumulated`), `a64/ops.sysl` (`MVMla`, `MVMlaLane`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2733)*
+
+**Question:** NEON's `mla` and `mls` write over what they add to. When is one cheaper than `mul` and `add`? Clang always uses it,
+and `a[i] * 3 + 1` then makes the 1 again for every vector: `movi`, `mla`.
+**Choice:** where nothing else reads the addend and the operation's own block makes it or is given it. One instruction then
+does the work of two. Elsewhere the addend has to be copied or made again first, which is two instructions as well, and
+`mul` and `add` with both constants kept in registers are two that wait for nothing. So `a[i] * 3 + 1` stays as it is: the
+same count as clang's, at the price of one register held for the loop.
+**What the costs say:** the target's description has no latencies, so the choice is by count, and there the two are equal.
+Nothing is claimed of Apple's cores beyond that.
+**When it is right:** lanes are added and multiplied modulo their width, so the sum is the same bits either way, whatever the
+modes were: each mode's answer is the wrapped one or poison.
+**Neighbours left:** `p - a`, a product less a vector, which no form computes. A constant addend outside any loop, where `movi` and
+`mla` would save one instruction of three. `mla` and `mul` of 16-bit lanes by an element: `m` is four bits, so the lane's register must be among `v0`–`v15`,
+and the register allocator has no way to be told so. Their lane fills a register by one `dup` (D2730).
+**Alternatives:** *always, as clang* — a copy or a `movi` for each `mla` whose addend lives. *A register class of the low
+sixteen* — worth having for this and other by-element forms, but a change to the allocator, not to selection.
+
+## D2734. A byte with ones below it is one instruction in every 32-bit lane
+*2026-12-25 · `a64/vector.sysl` (`splat_op`), `a64/ops.sysl` (`MVMovMsl`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2734)*
+
+**Question:** `0x7ff` and `0x7ffff` in every lane took `movz` (and `movk`) and `dup`. `movi` and `mvni` shift ones in with `msl`.
+**Choice:** a form of its own, chosen after the plain shifts: a byte shifted by 8 or 16 with ones below, or the complement of that.
+**Neighbours left:** lanes of 16 bits, for which the instruction set has no such form.
+**Alternatives:** *a kind of shift on the form there was* — its shift of 0 and 24 would each be a hole only one kind has.
