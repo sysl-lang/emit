@@ -34,7 +34,7 @@ fails the library's build, and the summary is 0 programs.
 - **No `-nostdinc`**: the sysroot is the empty directory `nosdk/` (made on first use, never
   committed), so no SDK header is found; cmit's own headers still are, after every `-I`, and yalibc's
   own headers answer every include first.
-- **`-isystem` is `-I`**; **`-std=c17`** is cmit's default; **`-fno-builtin`** and
+- **`-isystem` is `-I`**; **`-std=c17`** is passed by `yalibc-cmit`; **`-fno-builtin`** and
   **`-ffp-contract=off`** are what cmit does anyway: it treats no library function as a builtin and
   contracts nothing; **`-Wall -Werror`** have no counterpart.
 - **No `va_list` check elsewhere and no preset check**: cmit compiles for arm64 Darwin alone and has

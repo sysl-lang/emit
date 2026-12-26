@@ -1,9 +1,9 @@
 # cmit — lowering C to EMIT IR
 
-cmit is EMIT's C front end, and it aims for **C17** (user, 2026-12-10). Its preprocessor, parser
-and checker came from Bitty8's `cc` and read C99 today. [`c17.md`](c17.md) inventories what C11 and
-C17 add, designs each addition for EMIT, and orders the work. This page describes the part cmit
-does not have yet: **lowering** a checked translation unit to an EMIT IR module ([`ir.md`](ir.md)).
+cmit is EMIT's C front end. It reads **C23** by default (D2689), and C17, C11 and C99 under `-std=`.
+[`c23.md`](c23.md) and [`c17.md`](c17.md) inventory what each edition adds, with its design, and name
+what is refused: the decimal and `_FloatN` types, which the standard leaves optional (D2690). This page
+describes the command and the **lowering** of a checked translation unit to an EMIT IR module ([`ir.md`](ir.md)).
 
 **Decided (Claude, 2026-12-10, D46):** the lowering described on this page, with the bit-field rule
 below (D13); the reasons are in the decision log, [`decisions.md`](decisions.md).
@@ -30,7 +30,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-fsyntax-only` | each C input preprocessed and checked, its diagnostics printed, nothing lowered or written; refused with `-o` (D2122) |
 | `-o <file>` | the output's name; `-S`, `-E` and `--emit-ir` print to standard output without it |
 | `-O0`, `-O1`, `-O2` | the optimisation level, the last counting; the level only in `-O`'s own word, so a bare `-O` (even before `1`) is refused (D271, D2120) |
-| `-std=<edition>` | the edition: `c99`, `c11`, `c17`/`c18`, `c23`/`c2x`, `iso9899:<year>`, and each `gnu` form as its year's edition; joined only, the last counting; `c89`/`c90` refused by name (D2121) |
+| `-std=<edition>` | the edition: `c99`, `c11`, `c17`/`c18`, `c23`/`c2x` (C23 is the default, D2689), `iso9899:<year>`, and each `gnu` form as its year's edition; joined only, the last counting; `c89`/`c90` refused by name (D2121) |
 | `-x c`, `-x none` | every later input read as C whatever its name, or by name again; any other language refused (D2127) |
 | `-ffreestanding`, `-fhosted` | a freestanding or hosted unit (`__STDC_HOSTED__`), the last counting (D2125) |
 | `-fwrapv`, `-fno-wrapv`, `-fcheck` | signed arithmetic wraps; arithmetic undefined behaviour traps (§ Arithmetic, D2125) |
@@ -132,7 +132,7 @@ with what cmit does, not what clang does (D760):
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
 | `__auto_type` | in every edition, the type C23's `auto` would infer: from the initializer, for a plain identifier or a chain of pointers to one, at block or file scope; several declarators must infer one type. Refused as a parameter, a member, a typedef, a result (a function pointer's too, which clang deduces) or an array; it is no type name. A GNU extension, silent unless `-pedantic-errors` (**Decided (Claude, 2026-12-25, D2663):**) |
 | `__int128`, `signed` and `unsigned __int128`, `__int128_t`, `__uint128_t` | an integer type in every edition, 16 bytes aligned to 16, ranked above `long long`, with every operation an integer has; `__SIZEOF_INT128__` is 16 and `intmax_t` stays `long` (D2200–D2207). A target without it (Bitty8) refuses the keyword and has neither the typedefs nor the macro |
-| `__builtin_va_list`, `_Float16` | `char *`; an incomplete type (D772, D775) |
+| `__builtin_va_list`, `_Float16` | `char *`; an incomplete type in a header, refused in the unit's own file (D772, D775, D2691) |
 | `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
 | `__builtin_expect`, `__builtin_expect_with_probability` | the first argument, and weights on the branch it decides (§ Hints, D2623) |
 | `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |

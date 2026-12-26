@@ -8,8 +8,9 @@ copying its architecture — see [`docs/design.md`](docs/design.md).
 
 The repository is a workspace:
 
-- **`cmit/`** — a C17 front end (lexer, preprocessor, parser, type checker, lowering to EMIT's IR;
-  [`docs/cmit.md`](docs/cmit.md), [`docs/c17.md`](docs/c17.md)), the front end EMIT is developed and
+- **`cmit/`** — a C front end (lexer, preprocessor, parser, type checker, lowering to EMIT's IR;
+  [`docs/cmit.md`](docs/cmit.md)) for C23, its default edition, and C17, C11 and C99
+  ([`docs/c23.md`](docs/c23.md), [`docs/c17.md`](docs/c17.md)), the front end EMIT is developed and
   tested against.
 - **`ir/`** — the intermediate representation ([`docs/ir.md`](docs/ir.md)): module, operations,
   layouts, builder, text printer and parser, verifier.

@@ -66,7 +66,7 @@ first group another way (D2100); the second has no stand-in.
 
 | flag | what the toolchain does instead |
 |---|---|
-| `-std=c17` | nothing: C17 is cmit's default |
+| `-std=c17` | passed on: yalibc is C17, and cmit's default is C23 (D2689) |
 | `-fno-builtin` | nothing: cmit treats no library function as a builtin |
 | `-ffp-contract=off` | nothing: cmit contracts nothing (`cmit.md` § `FP_CONTRACT`) |
 | `-nostdinc` | an empty `--sysroot`; cmit's own headers still follow the `-I` directories |
