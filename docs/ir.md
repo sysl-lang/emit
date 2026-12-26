@@ -463,16 +463,35 @@ it; one in a static mode that ignores the flags has none (**Decided (Claude, 202
 The default is `rne ignore` and is not printed: `fadd %a, %b` is `fadd.rne.ignore %a, %b`.
 
 **What each mode promises** (**Decided (Claude, 2026-12-12, D545)**). A static directed mode (`rtz`,
-`rup`, `rdn`, `rna`) rounds as it says whatever mode is in force, and `dyn` by the mode in force. `rne`
-may assume the mode in force is round-to-nearest: run while another mode is, its result is rounded
+`rup`, `rdn`, `rna`) rounds as it says whatever mode is in force, and `dyn` by the mode in force. `rne
+ignore` may assume the mode in force is round-to-nearest: run while another mode is, its result is rounded
 either to nearest or by that mode — C's `FENV_ACCESS OFF` contract, which spares every target a mode
-change around each operation. An `ignore` operation's effect on the flags is unspecified: the machine
+change around each operation. `rne observe` promises to nearest as a directed mode promises its own, since
+what follows the environment closely enough to observe it may have changed the mode (**refined, Claude,
+2026-12-25, D2751**). An `ignore` operation's effect on the flags is unspecified: the machine
 may raise them, the interpreter raises nothing. An `observe` operation raises exactly IEEE 754's flags,
 and **underflow is detected before rounding** — raised when the result is inexact and the exact value is
 below the smallest normal, even where it rounds up to it — as AArch64 detects it while `FPCR.AH` is clear
 (**Decided (Claude, 2026-12-12, D546)**). The exact operations raise only for a signalling NaN, `frem`
 also for an infinite dividend or a zero divisor, `ftoi` invalid out of its result type's range and
 inexact for a dropped fraction.
+
+**A static mode is a property of the operation, not of the place it stands** (**Decided (Claude, 2026-12-25,
+D2751)**). The operations that round — `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma`, `ftrunc` and `itof` —
+each take any mode, scalar or vector, and it prints between the operation and its flags: `fadd.rup`,
+`fma.rtz.observe`, `itof.s.rdn`. It follows that:
+
+- one in a static mode that ignores the flags is **pure**. It is numbered, hoisted, sunk and vectorised as
+  any pure operation is, and two of different modes are different operations, in no order;
+- one that observes keeps its place among the operations with the `fpenv` effect, whatever their modes, and
+  no writing of the mode changes what a static one answers;
+- a **fold** must compute the exact result and round it once in the operation's own mode, and may stand for
+  an observing operation only where that raises nothing. Today's optimiser folds no arithmetic of
+  floats; cmit's checker folds C's constant expressions under these rules (`cmit.md` § Floating point);
+- a **call** neither takes nor gives a mode: the function called runs in the mode in force, which is the one
+  the last `fenv.set.round` left. How a target puts an operation's mode in its control register
+  is its own affair, and is never seen by a call, a return, `fenv.round` or another operation
+  (`mir.md` § Rounding modes).
 
 `fcmp.P.signal` is IEEE 754's signalling comparison: it raises invalid for any NaN operand, where
 `fcmp.P` raises it only for a signalling NaN. The predicate's value is the same (**Decided (Claude,

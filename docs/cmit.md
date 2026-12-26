@@ -671,12 +671,28 @@ type and rounded to it.
   `ftoi.*.sat`, which raises invalid and gives the range's nearest end (F.4, D556); a constant
   expression outside a static initializer folds only where folding raises nothing, and is otherwise
   computed where it stands (F.8.4, D555); an atomic floating `+=` is the exchange loop's sum.
+- **`#pragma STDC FENV_ROUND`** (C23 §7.6.2) is honoured in every edition, with `FENV_ACCESS`'s places and
+  scoping (D2756). `FE_TONEAREST`, `FE_UPWARD`, `FE_DOWNWARD` and `FE_TOWARDZERO` establish a constant mode, and
+  `FE_DYNAMIC` none; the words are the pragma's own, never expanded, so no header is needed.
+  `FE_TONEARESTFROMZERO` is refused by name (D2755), and any other word ignored with clang's warning.
+  Within its scope:
+  - every operation that rounds carries the mode: `fadd.rup` with `FENV_ACCESS` off, `fadd.rup.observe` with
+    it on. That covers the operators, conversions the program writes or not, vectors' lanes and complex arithmetic,
+    whose runtime functions have a copy for each directed mode (`__cmit_cdiv_d_rup`, D2759). A floating `+=`
+    on an atomic object is the exchange loop's sum in a directed mode;
+  - a floating constant, a constant expression and a static initializer are evaluated in it (D2757). Under
+    `FE_DYNAMIC`, or with no pragma, they are to nearest;
+  - a call of a function Table 7.1 names (`rounding.sysl`) — `sqrt`, `fma`, `strtod`, `printf` and
+    their kin, and what `<tgmath.h>` makes of them — has the mode set with `fenv.set.round` around it and the one
+    in force put back (D2758). `(sqrt)(x)`, a call through a pointer and any other function see the
+    dynamic mode alone. An `#undef sqrt` before the call also suppresses the macro in the standard's terms; cmit
+    does not see it, and the call is affected.
 - **`FP_CONTRACT`** is parsed and placed as `FENV_ACCESS` is, and nothing is contracted whatever its
   state (D551): a product in a sum is two operations rounded twice, on every target, so the machine's
   result is the interpreter's, which the tests hold equal (D191). **`CX_LIMITED_RANGE`** is parsed and
   placed, and Annex G's algorithms are kept in every state (D552).
 - **`<fenv.h>`** is cmit's own, `static inline` over the IR's environment operations, with Darwin's
-  values and layouts (D553), and C23's `femode_t` and its functions (D2411); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
+  values and layouts (D553), and C23's `femode_t`, its functions and `__STDC_VERSION_FENV_H__` (D2411, D2760); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
   defined (D557).
 - **A floating value converted to an integer type that cannot hold its truncation** — or an
   infinity, or a NaN — is undefined in C (§6.3.1.4p1). It is poison, as every other undefined
