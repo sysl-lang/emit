@@ -5430,6 +5430,7 @@ disagree with the machine it is held to.
 
 ## D547. A static directed mode is the mode set around the operation, in legalisation
 *2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D547)*
+*Superseded by D2752.*
 
 **Question:** AArch64 has no instruction that names a rounding mode (but `frint*` and `fcvt*` for
 rounding to an integer, which the IR has no operation for). How is `fadd.rtz` lowered?
@@ -13233,6 +13234,7 @@ rule forbids. *Accept `$`* — clang does, but no platform header needs it.
 
 ## D1650. No `__STDC_IEC_60559_*` macro is defined; `FENV_ROUND` is refused
 *2026-12-17 · `c23.md` § 3.15 · extends D63*
+*Superseded in part by D2756, which honours `FENV_ROUND`.*
 
 **Question:** does cmit claim C23's IEC 60559 conformance macros?
 **Decision:** no. `__STDC_IEC_60559_BFP__`, `_COMPLEX__`, `_DFP__` and `_TYPES__` stay undefined, as
@@ -19645,7 +19647,7 @@ or writes the environment, an effect, so its loop is left: a loop of vectors wou
 a trip before an access of an earlier one.
 
 ## D2571. A sum of floats is vectorised only where every link says `reassoc`
-*2026-12-25 · `opt/…/vectorise.sysl` (`link`), `validate.sysl` (`reassociable`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2571)*
+*2026-12-25 · `opt/…/vectorise.sysl` (`link`), `validate.sysl` (`reassociable`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2571) · amended by D2762*
 
 **Question:** what does "the program allows reordering" mean here?
 **Choice:** the `reassoc` flag of the IR on each `fadd` of the chain, and nothing weaker. cmit never sets it, since C does not
@@ -20112,6 +20114,111 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2751. A static rounding mode belongs to the operation, and `rne observe` means it
+*2026-12-25 · `ir.md` § Floating point · Decided (Claude, 2026-12-25, D2751) · refines D545*
+
+**Question:** C23's `FENV_ROUND` gives a stretch of source a rounding mode. Is that a state the IR's program points are in, or
+something each operation says; and does `rne` still get to assume the default mode?
+**Decision:** each operation says it, in the environment it already carries (`fadd.rup`, `fma.rtz.observe`), on every operation that
+rounds: arithmetic, `fsqrt`, `fma`, `ftrunc`, `itof`. One that ignores the flags is pure in any static mode; two of different modes have no order;
+a fold rounds once, exactly, in the operation's mode; a call neither takes nor gives one. The licence to assume the default mode is
+`rne ignore`'s alone: `rne observe` rounds to nearest whatever is in force.
+**Alternatives:** *A region or a point state* — every motion would have to ask which region it leaves, and inlining would have to merge them.
+*LLVM's constrained intrinsics* — a second set of operations with side effects that no rule or analysis knows, so one pragma turns the optimiser off.
+*`rne` free under `observe` too* — `FE_TONEAREST` with `FENV_ACCESS` on would then have no spelling.
+**Why:** the IR had the property already, unused: value numbering, code motion and the vectoriser needed no line of code for it.
+
+## D2752. Static modes reach the control register after flattening, not in legalisation
+*2026-12-25 · `mir.md` § Rounding modes · `backend/modes.sysl` · Decided (Claude, 2026-12-25, D2752) · supersedes D547*
+
+**Question:** where does an operation's mode become a writing of `FPCR`?
+**Decision:** in a pass of its own over legal, flat IR just before selection. Legalisation leaves the operation as it is.
+**Alternatives:** *Legalisation's bracket around each operation* (D547) — two writings of `FPCR` for each operation, and every pass over legal IR then
+finds an operation with effects. *Selection* — sees one block at a time. *After allocation* — the mode put back needs a register or a slot by then.
+**Why:** purity lasts as long as anything can use it, and the pass sees every operation, so neighbours share.
+
+## D2753. A minimum cut places the changes of mode
+*2026-12-25 · `mir.md` § Rounding modes · `backend/modes.sysl` (`choose`, `Network`) · Decided (Claude, 2026-12-25, D2753)*
+
+**Question:** a change is wanted as rarely as possible, and never in force at a call, a return, `fenv.round` or an operation of another mode. How is it placed?
+**Decision:** late and shared inside a block. Between blocks, the ends that branches join are the nodes of a network, each block an edge costing 8 to
+the depth of its loops, and each mode's stretch is the smaller side of the minimum cut from the blocks that need any other. The mode to
+put back is read where the ambient one is left, and kept in a slot only where several places leave it.
+**Alternatives:** *Hoist out of a loop when the whole loop agrees* — a rule for one shape, wrong for a diamond. *Lazy code motion* — places
+one expression well, not a register with several values. *Restore at each block's end* — two writings for each trip of a loop.
+**Why:** exact for one mode and correct for several, and the common function has a network of a few nodes. A function with no static mode pays one scan.
+**Revisit when:** a function of thousands of blocks that need modes shows up in compile time; the cut is then worth bounding.
+
+## D2754. A constant written to the environment is an immediate
+*2026-12-25 · `aarch64.md` § Floating point · `a64/float.sysl` (`s_fenv`) · Decided (Claude, 2026-12-25, D2754)*
+
+**Question:** a static mode's `fenv.set.round` has a constant operand, and went through a register and a bit-field extract. Is that worth a form?
+**Decision:** yes: `mrs`, `and`, `orr` with the mode's bits, `msr`; no `orr` for 0 and no `and` for 3.
+**Alternatives:** *Write `FPCR` whole from a constant* — loses the caller's other controls. *A general rule for `ubfx` of a constant* — the operand
+would still need a register.
+**Why:** two instructions fewer in each change, in the one place every change goes through.
+
+## D2755. `FE_TONEARESTFROMZERO` is refused by name
+*2026-12-25 · `cmit.md` § Floating point · Decided (Claude, 2026-12-25, D2755)*
+
+**Question:** C23 lets an implementation without a dynamic ties-away mode leave its macro undefined, and `FENV_ROUND` with a mode that is not supported is
+undefined. AArch64's `FPCR` has none. Ignore it with a warning, as any other word?
+**Decision:** an error: the program named a real mode, and to nearest even would be another answer.
+**Alternatives:** *Clang's warning* — wrong numbers behind a warning. *Compute it in software* — `rna` for `double` needs a wider format in every
+operation, a library no one asked for. *Define the macro* — `fesetround` could not honour it.
+
+## D2756. `#pragma STDC FENV_ROUND` gives its mode to each operation in its scope
+*2026-12-25 · `cmit.md` § Floating point · Decided (Claude, 2026-12-25, D2756) · supersedes D1650 for `FENV_ROUND`*
+
+**Question:** how does cmit read the pragma, and how does it meet `FENV_ACCESS`?
+**Decision:** in every edition, placed and scoped as `FENV_ACCESS` is, its word one of the names §6.10.8 lists, unexpanded. The two are independent: one gives the
+mode, the other whether flags are observed. `FE_DYNAMIC` is `dyn` with access on and may assume the default with it off, as §7.6.2p3 says. A malformed
+one draws clang's words and is ignored, leaving the mode before it. A floating atomic step in a directed mode is the exchange loop's.
+**Alternatives:** *C23 only* — the pragma is a warning in older editions, and its result silently another. *Expand the word* — the grammar gives names, not macros.
+
+## D2757. Constants are folded in the mode of their place, and a zero sum is not exact
+*2026-12-25 · `cmit.md` § Floating point · `check_float.sysl` · Decided (Claude, 2026-12-25, D2757) · corrects D555*
+
+**Question:** which mode do literals, constant expressions and static initializers use, and how is a literal rounded upward?
+**Decision:** the pragma's, or to nearest where it names none. The checker holds the mode as it walks, so each step it folds is done in it, on the host in that mode.
+A literal is rounded to nearest and then compared with its exact value as integers, moving one step where that is on the wrong side.
+Under `FENV_ACCESS`, `x - x` no longer folds: it raises nothing, but is −0 rounding downward.
+**Alternatives:** *Fold nothing in a directed mode* — a static initializer must be folded. *Parse through a wider format* — rounds twice.
+**Why:** one set of functions folds for the checker and the lowerer, so what is folded and what runs agree bit for bit.
+
+## D2758. A call Table 7.1 names is bracketed; nothing else is
+*2026-12-25 · `cmit.md` § Floating point · `rounding.sysl`, `lower_expr.sysl` (`enter_mode`) · Decided (Claude, 2026-12-25, D2758)*
+
+**Question:** §7.6.2p4 has the listed library functions run in the constant mode where their macro is not suppressed. How is that said in an IR whose calls take no mode?
+**Decision:** `fenv.round`, `fenv.set.round`, the call, `fenv.set.round` back, in cmit's lowering, once the arguments are computed. The callee is a function of external
+linkage with a name in the table, written bare or chosen by `<tgmath.h>`. `(sqrt)(x)` and a call through a pointer are not affected.
+**Alternatives:** *A mode on the IR's call* — every target and pass would have to honour a promise only C's library table makes. *Versions of the
+functions for each mode* — the platform has none.
+**Limit:** `#undef sqrt` suppresses the macro too, which cmit's parser cannot see; such a call is affected.
+
+## D2759. The complex runtime has a copy for each directed mode
+*2026-12-25 · `cmit.md` § Complex · `complex_rt.sysl` · Decided (Claude, 2026-12-25, D2759)*
+
+**Question:** a complex quotient is a call of a function in the unit, compiled to nearest. What of one under the pragma?
+**Decision:** the unit calls `__cmit_cdiv_d_rup`, the same C text compiled under the same pragma.
+**Alternatives:** *One copy in `dyn`, the mode set around the call* — an effectful function, opaque to the optimiser. *Leave it to nearest* — a wrong answer.
+**Why:** a unit pays only for the copies it calls, and the pragma's own machinery does the work.
+
+## D2760. `<fenv.h>` states C23's version, and `FE_DYNAMIC` is no macro
+*2026-12-25 · `c23.md` · `headers_fenv.sysl` · Decided (Claude, 2026-12-25, D2760) · completes D2411 under D1653*
+
+**Question:** may `__STDC_VERSION_FENV_H__` be defined now?
+**Decision:** yes, in C23: every name §7.6 gives the header for standard floating types is there. The decimal ones are conditional on
+`__STDC_IEC_60559_DFP__`, which cmit does not define. `FE_DYNAMIC` is a word of the pragma's grammar, for which §7.6 defines no macro.
+
+## D2761. A target that computes floats in software refuses a mode by name
+*2026-12-25 · Decided (Claude, 2026-12-25, D2761)*
+
+**Question:** what do Bitty8 and the 48K, whose floats are library calls, do with `fadd.rup`?
+**Decision:** what they did: legalisation refuses it, `rounds `rup`, and … computes f32 in software, which rounds to nearest, ties to even`. cmit reads the pragma for
+every target, so the refusal is the target's, in one place.
+**Alternatives:** *Library functions that take a mode* — for programs neither target has.
 
 ## D2737. A macro defined again is a warning, and the new definition holds
 *2026-12-25 · `cmit.md` § the dialect table · `cmit/pp.sysl` (`define`, `defined_again`, `undef`) · Decided (Claude, 2026-12-25, D2737) · supersedes D116's "protected"*
@@ -20587,3 +20694,12 @@ without `fpenv` was then said to have changed the environment. Which side is wro
 call in progress is held to, unless its function has `fpenv`.
 **Alternatives:** *give the callers `fpenv`* — every function with an `frem` would lose its summary for flags nobody reads.
 *Clear the flags after the routine* — one that does read them would then see too few.
+
+## D2762. The idle lanes of a sum rounded down start at plus zero
+*2026-12-26 · `opt/…/vectorise.sysl` (`started`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2762) · amends D2571*
+
+**Question:** D2571 starts the idle lanes at minus zero, "which no sum changes". Is that so in every mode?
+**Choice:** no. `+0 + -0` is minus zero where sums are rounded down, so eight zeros summed in vectors with `fadd.rdn.ignore.reassoc` came out as minus zero, which no
+order of the program's own operands gives. There the lanes start at plus zero, which changes nothing in that mode: `-0 + +0` is minus zero. In the other modes minus zero stays right.
+**Alternatives:** *leave such loops scalar* — a rule where a constant does. *Read `reassoc` as leaving the sign of a zero free* — that is what `nsz` says, on its own.
+**Why it is worth a test:** the identity of an operation is a property of the operation with its mode, not of its name.

@@ -202,11 +202,9 @@ untouched, with its environment, but these:
   invalid added, so the narrow conversion raises what IR says it does (**Decided (Claude, 2026-12-12,
   D549)**).
 - **`itof` from an integer narrower than a register** extends it first, by the conversion's sign.
-- **An operation that rounds in a static directed mode** (`rtz`, `rup`, `rdn`), on a target whose
-  table says no instruction names a mode (AArch64), is the mode set around it: `%old = fenv.round`,
-  `fenv.set.round <code>`, the operation in `dyn`, `fenv.set.round %old`; `rna`, which no environment
-  holds, is refused by name, and `legal_errors` refuses a static directed mode left behind
-  (**Decided (Claude, 2026-12-12, D547)**).
+- **An operation that rounds in a static mode** is legal as it stands, so what runs on legal IR still sees
+  one pure operation; the mode is set later (§ Rounding modes, D2752). `rna`, which no environment holds, is
+  refused by name on a target whose table says no instruction names a mode (AArch64), and by `legal_errors`.
 
 Selection therefore converts only between a float register and a 32- or 64-bit one. **Decided
 (Claude, 2026-12-12, D360, D361).** `ftoi` to and `itof` from an integer wider than a register call
@@ -325,6 +323,26 @@ the frame, its index kept within the slot, since a lane past the last is poison 
 
 `legal_errors` refuses a vector that is none of the three shapes and an operation outside the list.
 **Decided (Claude, 2026-12-24, D2505).**
+
+## Rounding modes
+
+**Decided (Claude, 2026-12-25, D2752, D2753).** A machine whose instructions round by a control register
+(AArch64's `FPCR`) needs an operation's static mode to be in that register when it runs. `backend/modes.sysl`
+writes the changes, over legal and flat IR, just before selection; a target whose table names a mode on the
+instruction skips it. Afterwards every operation that rounds is `dyn` or `rne ignore`.
+
+- **What an operation asks.** One in `rup`, `rdn` or `rtz`, or in `rne observe`, needs its mode. One in `dyn`
+  or `rne ignore`, `fenv.round`, `fenv.set.round`, a call, a tail call, a return and a floating `rmw` need the
+  **ambient** mode, the program's own. Anything else runs in either.
+- **Inside a block** a change is written just before the first operation that needs it, so neighbours of one mode share
+  one change, with whatever asks for nothing between them.
+- **Between blocks** the ends of blocks that branches join must agree on a mode: a *join*. For each mode the
+  joins that hold it are the smaller side of a minimum cut between the blocks that need it and those that need
+  another, a block's cost being 8 to the depth of its loops. A loop that needs one mode has it set
+  before it and put back after it; one whose body calls does not.
+- **The mode put back** is the one read where the ambient mode was left: the value itself where one place leaves it
+  on every path in, and a stack slot where several do.
+- **The flags** are not touched: a change of mode raises nothing, and no operation moves.
 
 ## Selection
 

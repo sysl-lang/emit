@@ -137,11 +137,11 @@ impl Lowerer
     // The folded value of `x`, integer or floating, in the floating type `t`.
     private real_in(*self, x: Expr, t: CType) -> real
         self.fvalue_of(x) match
-            Some(v) -> return convert_float_value(self.single(unqual(self.type_of(x))), self.single(t), v)
+            Some(v) -> return convert_float_value(self.single(unqual(self.type_of(x))), self.single(t), v, self.fold_round())
             None -> ()
 
         self.big_of(x) match
-            Some(n) -> float_of_value(n, self.single(t))
+            Some(n) -> float_of_value(n, self.single(t), self.fold_round())
             None -> 0.0
     end real_in
 
@@ -309,7 +309,7 @@ impl Lowerer
             // Where `FENV_ACCESS` is on a constant is converted here only when that is exact (F.8.4,
             // D555); otherwise the conversion runs, rounding by the mode in force and raising inexact.
             self.const_int(x.v, x.ty) match
-                Some(n) -> if !self.strict || int_exact_in_float(n, self.single(to)) then return self.float_value(to, float_of_value(n, self.single(to)))
+                Some(n) -> if !self.strict || int_exact_in_float(n, self.single(to)) then return self.float_value(to, float_of_value(n, self.single(to), self.fold_round()))
                 None -> ()
 
             return self.b.itof(self.signed(x.ty), self.value_type(to, Span(0, 0)), env, x.v)
@@ -322,7 +322,7 @@ impl Lowerer
             if have == want then return x.v
 
             self.const_float(x.v, x.ty) match
-                Some(c) -> if !self.strict || float_converts_exactly(have, want, c) then return self.float_value(to, convert_float_value(have, want, c))
+                Some(c) -> if !self.strict || float_converts_exactly(have, want, c) then return self.float_value(to, convert_float_value(have, want, c, self.fold_round()))
                 None -> ()
 
             return if want then self.b.ftrunc(self.value_type(to, Span(0, 0)), env, x.v) else self.b.fext(self.value_type(to, Span(0, 0)), env, x.v)
@@ -1350,6 +1350,11 @@ impl Lowerer
         V(self.arith(op, x, y, ct), ct)
     end arith_of
 
+    // Whether the checker found no value for the integer `e`. Out of line, so that `test` does not hold at every
+    // level of a nest the copy of the lowerer `value_of` takes.
+    @noinline
+    private unfolded(*self, e: Expr) -> bool = self.value_of(e).is_none()
+
     // `e` as a condition: an `i1` that is `want` exactly when C's test of it is true. A comparison
     // compares, `!` inverts and `&&` and `||` short-circuit; anything else is compared with zero.
     test(*self, e0: Expr, want0: bool) -> ir.ValueId
@@ -1359,7 +1364,7 @@ impl Lowerer
         // A chain of `!` flips what is wanted, one operator at a time, with no host stack.
         loop
             val under = e.kind match
-                Unary(op, x) -> if op == "!" && self.value_of(e).is_none() then Some(x) else None
+                Unary(op, x) -> if op == "!" && self.unfolded(e) then Some(x) else None
                 _ -> None
 
             under match
@@ -1370,9 +1375,9 @@ impl Lowerer
 
         e.kind match
             Binary(op, l, r) ->
-                if self.value_of(e).is_none() && is_comparison(op)
+                if self.unfolded(e) && is_comparison(op)
                     return self.compare(op, l, r, e, want)
-                if self.value_of(e).is_none() && (op == "&&" || op == "||")
+                if self.unfolded(e) && (op == "&&" || op == "||")
                     val t = self.logical(op, l, r, e)
 
                     return if want then t else self.b.bit(ir.BwXor, t, self.b.int(1, 1))
@@ -1958,12 +1963,15 @@ impl Lowerer
 
         val own = if proto then self.sig_of(ft, e.span) else self.sig_parts(ret, passed, false, e.span)
         val sig = if listed then self.sig_parts(ret, passed, true, e.span, u32(args.len() - params.len())) else own
+        val before = self.enter_mode(callee)
         val inst = direct match
             Some(f) ->
                 // The function's own signature, unless the call made its own.
                 if self.m.func_at(f).sig == sig || (proto && !listed) then self.b.call(f, ops.view())
                 else self.b.call_indirect(sig, self.b.constant(self.m.address(ir.SymFunc(f), 0)), ops.view())
             None -> self.b.call_indirect(sig, fp, ops.view())
+
+        if before != NO_VALUE then self.b.fenv_set_round(before)
 
         if ends
             if self.call_ends(e.span) then return V(NO_VALUE, ret)
@@ -1984,6 +1992,37 @@ impl Lowerer
 
         V(self.from_wire(ret, self.b.result(inst, 0), e.span), ret)
     end call
+
+    // Where a constant rounding mode is established and bears on a call of `callee` (C23 §7.6.2p4), puts
+    // it in force and answers the mode that was, to be put back after the call; `NO_VALUE` elsewhere. A
+    // function takes its mode from the environment, so this is the one place the pragma changes it: an
+    // operation carries its own (D2758).
+    private enter_mode(*self, callee: Expr) -> ir.ValueId
+        if self.round.is_none() || !self.mode_bears_on(callee) then return NO_VALUE
+
+        val before = self.b.fenv_round()
+
+        self.b.fenv_set_round(self.int_value(t_int(), i64(ir.code_of_round(ir_round(self.fold_round())).unwrap())))
+        before
+    end enter_mode
+
+    // Whether a call of `callee` is an invocation Table 7.1 names, its macro not suppressed: a name of the
+    // table's that is a function of external linkage, written without parentheses of its own; or the
+    // selection `<tgmath.h>`'s macros make of one.
+    private mode_bears_on(*self, callee: Expr) -> bool
+        val f = callee.kind match
+            Generic(_, _) -> self.c.checker.selected(callee)
+            _ -> callee
+        val name = f.kind match
+            Name(n) -> n
+            _ -> return false
+
+        if !takes_constant_round(name) || self.c.parsed.unit.plain_callees.get(f.kind).is_some() then return false
+
+        self.c.typed_of(f).unwrap().sym match
+            Some(i) -> self.c.sym(i).kind == SymKind.Function && self.c.sym(i).linkage == Linkage.External
+            None -> false
+    end mode_bears_on
 
     // The argument `v`, written as `arg`, for a parameter of the transparent union `pt`, as the union's
     // first member `first` travels (D814): a union's first member read from it; any other argument

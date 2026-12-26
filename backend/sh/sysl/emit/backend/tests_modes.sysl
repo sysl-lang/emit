@@ -1,0 +1,328 @@
+module sh.sysl.emit.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+import sysl.text.{replace_all}
+import sh.sysl.emit.ir.{Module, parse_module, print_module, verify_text}
+import sh.sysl.emit.legal.{LegalTable, widths}
+import sh.sysl.emit.interp.{run_func, default_options, IVal, int_val, float_val}
+
+// Static rounding modes set in the environment (`modes.sysl`, D2752, D2753): what each kind of operation asks of
+// the mode in force, where the changes are written inside a block and between blocks, how the mode to put back is
+// kept, the cut that chooses, and random programs whose answers are the same before and after.
+
+private modes_table() -> LegalTable = LegalTable("modes-toy", widths([32, 64]), widths([8, 16, 32, 64]), false, buf(), buf(), buf(), 8, buf())
+
+private placed_module(text: string) -> &Module
+    val m = parse_module(text, 64).unwrap()
+
+    assert_eq(verify_text(m), "")
+    place_modes(m, modes_table())
+    assert_eq(verify_text(m), "")
+    m
+
+// The lines of `@main`, whose body is `lines`, once its modes are set: a line each, joined by `; `.
+private placed_in(params: string, result: string, lines: string) -> string
+    val m = placed_module(s"emit 1\ndecl @g()\ndecl @h(f64) -> f64\nfunc @main(${params})${if result == "" then "" else " -> " + result} {\n${lines}}\n")
+    val all = print_module(m)
+    val body = all[all.index_of("func @main").unwrap()..<all.len]
+    val from = body.index_of("{\n").unwrap() + 2
+    val text = body[from..<body.len - 2]
+    var out: Buf[string] = buf()
+
+    for l in text.split("\n")
+        if l.trim() != "" then out.push(l.trim())
+
+    out.join("; ")
+end placed_in
+
+private two(lines: string) -> string = placed_in("%a: f64, %b: f64", "f64", lines)
+
+// One operation: the mode read, the operation's set, the operation in `dyn`, the old mode put back.
+@test
+modes_one_operation_has_its_mode_set_around_it()
+    for (mode, code) in [("rup", 1), ("rdn", 2), ("rtz", 3)]
+        assert_eq(two(s"%r = fadd.${mode} %a, %b\nret %r\n"), s"%0 = fenv.round; fenv.set.round i32 ${code}; %r = fadd.dyn.ignore %a, %b; fenv.set.round %0; ret %r")
+        assert_eq(two(s"%r = fadd.${mode}.observe.nnan %a, %b\nret %r\n"),
+            s"%0 = fenv.round; fenv.set.round i32 ${code}; %r = fadd.dyn.observe.nnan %a, %b; fenv.set.round %0; ret %r")
+
+// `rne` where the environment is observed is a mode of its own, code 0; unobserved it may assume it is in force.
+@test
+modes_to_nearest_is_set_only_where_the_environment_is_observed()
+    assert_eq(two("%r = fadd.rne.observe %a, %b\nret %r\n"), "%0 = fenv.round; fenv.set.round i32 0; %r = fadd.dyn.observe %a, %b; fenv.set.round %0; ret %r")
+    assert_eq(two("%r = fadd %a, %b\nret %r\n"), "%r = fadd %a, %b; ret %r")
+
+// Every operation that rounds has its mode set; an exact one, `dyn` and the flags' operations have not.
+@test
+modes_every_operation_that_rounds_and_no_other()
+    for op in ["fsub.rup %a, %b", "fmul.rup %a, %b", "fdiv.rup %a, %b", "fsqrt.rup %a", "fma.rup %a, %b, %a"]
+        val dyn = replace_all(op, ".rup", ".dyn.ignore")
+
+        assert_eq(two(s"%r = ${op}\nret %r\n"), s"%0 = fenv.round; fenv.set.round i32 1; %r = ${dyn}; fenv.set.round %0; ret %r")
+
+    assert_eq(placed_in("%a: f64", "f32", "%r = ftrunc.rdn f32, %a\nret %r\n"), "%0 = fenv.round; fenv.set.round i32 2; %r = ftrunc.dyn.ignore f32, %a; fenv.set.round %0; ret %r")
+    assert_eq(placed_in("%a: i64", "f64", "%r = itof.s.rtz f64, %a\nret %r\n"), "%0 = fenv.round; fenv.set.round i32 3; %r = itof.s.dyn.ignore f64, %a; fenv.set.round %0; ret %r")
+
+    for op in ["fmin.rup.ignore %a, %b", "frem.rdn.ignore %a, %b", "fneg.rtz.ignore %a", "fmaxnum.rne.observe %a, %b", "fadd.dyn.observe %a, %b"]
+        assert_eq(two(s"%r = ${op}\nret %r\n"), s"%r = ${op}; ret %r")
+
+    assert_eq(placed_in("%a: f64, %b: f64", "i1", "%f = fenv.flags\nfenv.set.flags %f\n%r = fcmp.olt.rup.observe %a, %b\nret %r\n"),
+        "%f = fenv.flags; fenv.set.flags %f; %r = fcmp.olt.rup.observe %a, %b; ret %r")
+
+// Operations of one mode share one change, whatever stands between them that no mode concerns.
+@test
+modes_neighbours_share_one_change()
+    assert_eq(two("%x = fadd.rup %a, %b\n%c = fcmp.olt.rup %x, %b\n%s = select %c, %a, %x\n%n = fneg %s\n%f = fenv.flags\n%r = fmul.rup %n, %b\nret %r\n"),
+        "%0 = fenv.round; fenv.set.round i32 1; %x = fadd.dyn.ignore %a, %b; %c = fcmp.olt.rup.ignore %x, %b; %s = select %c, %a, %x; %n = fneg %s; %f = fenv.flags; " +
+        "%r = fmul.dyn.ignore %n, %b; fenv.set.round %0; ret %r")
+
+// From one mode to another the mode is set again, and the ambient one read and put back once.
+@test
+modes_a_change_between_two_modes_reads_the_old_one_once()
+    assert_eq(two("%x = fadd.rup %a, %b\n%y = fadd.rdn %a, %b\n%r = fsub.rtz %x, %y\nret %r\n"),
+        "%0 = fenv.round; fenv.set.round i32 1; %x = fadd.dyn.ignore %a, %b; fenv.set.round i32 2; %y = fadd.dyn.ignore %a, %b; fenv.set.round i32 3; " +
+        "%r = fsub.dyn.ignore %x, %y; fenv.set.round %0; ret %r")
+
+// Everything that must run in the program's own mode ends the stretch: `rne ignore`, `dyn`, a reading and a
+// writing of the mode, a call of either kind, and a floating atomic.
+@test
+modes_an_ambient_operation_runs_in_the_program_s_mode()
+    for stop in ["%m = fadd %a, %b", "%m = fadd.dyn.ignore %a, %b", "%m = fenv.round", "fenv.set.round i32 2", "call @g()", "%m = call.indirect (f64) -> f64, @h(%a)"]
+        val got = two(s"%x = fadd.rup %a, %b\n${stop}\n%r = fmul.rup %x, %b\nret %r\n")
+
+        assert(got.contains(s"%x = fadd.dyn.ignore %a, %b; fenv.set.round %0; ${stop}; %"), got)
+        assert(got.contains(" = fenv.round; fenv.set.round i32 1; %r = fmul.dyn.ignore %x, %b; fenv.set.round %"), got)
+
+    val rmw = placed_in("%p: ptr, %b: f64", "f64", "%x = fadd.rup %b, %b\n%o = rmw.fadd relaxed %p, %x, align 8\n%r = fmul.rup %x, %o\nret %r\n")
+
+    assert_eq(rmw.split("fenv.set.round i32 1").len, 3)
+
+    // An integer's atomic concerns no mode.
+    val whole = placed_in("%p: ptr, %b: f64", "f64", "%x = fadd.rup %b, %b\n%o = rmw.add relaxed %p, i64 1, align 8\n%r = fmul.rup %x, %b\nret %r\n")
+
+    assert_eq(whole.split("fenv.set.round i32 1").len, 2)
+
+// A tail call is a call: the mode is put back before it.
+@test
+modes_a_tail_call_runs_in_the_program_s_mode()
+    assert_eq(two("%x = fadd.rup %a, %b\ntail call @h(%x)\n"), "%0 = fenv.round; fenv.set.round i32 1; %x = fadd.dyn.ignore %a, %b; fenv.set.round %0; tail call @h(%x)")
+
+// A path that ends in a trap has nothing to put back.
+@test
+modes_nothing_is_put_back_before_a_trap()
+    assert_eq(placed_in("%a: f64, %p: ptr", "", "%x = fadd.rup %a, %a\nstore %x, %p, align 8\ntrap\n"), "%0 = fenv.round; fenv.set.round i32 1; %x = fadd.dyn.ignore %a, %a; store %x, %p, align 8; trap")
+
+private val COUNTED: string = "br ^h(i32 0, %a)\n^h(%i: i32, %x: f64):\n%c = cmp.slt %i, %n\nbr.if %c, ^t, ^o\n^t:\n"
+
+// A loop whose operations need one mode has it set before the loop and put back after.
+@test
+modes_a_loop_of_one_mode_sets_it_outside()
+    assert_eq(placed_in("%n: i32, %a: f64, %b: f64", "f64", COUNTED + "%y = fadd.rup %x, %b\n%j = add.wrap %i, i32 1\nbr ^h(%j, %y)\n^o:\nret %x\n"),
+        "%0 = fenv.round; fenv.set.round i32 1; br ^h(i32 0, %a); ^h(%i: i32, %x: f64):; %c = cmp.slt %i, %n; br.if %c, ^t, ^o; ^t:; %y = fadd.dyn.ignore %x, %b; " +
+        "%j = add.wrap %i, i32 1; br ^h(%j, %y); ^o:; fenv.set.round %0; ret %x")
+
+// One ambient operation in the loop keeps the change inside it, where it costs no more.
+@test
+modes_a_loop_with_an_ambient_operation_sets_it_inside()
+    assert_eq(placed_in("%n: i32, %a: f64, %b: f64", "f64", COUNTED + "%y = fadd.rup %x, %b\ncall @g()\n%j = add.wrap %i, i32 1\nbr ^h(%j, %y)\n^o:\nret %x\n"),
+        "br ^h(i32 0, %a); ^h(%i: i32, %x: f64):; %c = cmp.slt %i, %n; br.if %c, ^t, ^o; ^t:; %0 = fenv.round; fenv.set.round i32 1; %y = fadd.dyn.ignore %x, %b; " +
+        "fenv.set.round %0; call @g(); %j = add.wrap %i, i32 1; br ^h(%j, %y); ^o:; ret %x")
+
+// A loop inside a loop: the inner one's mode is set outside it where the outer one calls.
+@test
+modes_an_inner_loop_sets_it_in_the_outer_one()
+    val got = placed_in("%n: i32, %a: f64", "f64", "br ^o(i32 0)\n^o(%i: i32):\ncall @g()\nbr ^t(i32 0, %a)\n^t(%j: i32, %x: f64):\n%y = fdiv.rdn %x, %a\n%k = add.wrap %j, i32 1\n" +
+        "%c = cmp.slt %k, %n\nbr.if %c, ^t(%k, %y), ^e\n^e:\n%l = add.wrap %i, i32 1\n%d = cmp.slt %l, %n\nbr.if %d, ^o(%l), ^z\n^z:\nret %y\n")
+
+    assert(got.contains("call @g(); %0 = fenv.round; fenv.set.round i32 2; br ^t(i32 0, %a); "), got)
+    assert(got.contains("^t(%j: i32, %x: f64):; %y = fdiv.dyn.ignore %x, %a; "), got)
+    assert_eq(got.split("fenv.set.round").len, 3)
+
+// A branch between two operations of one mode leaves it set, and one into them sets it before the branch.
+@test
+modes_a_choice_between_blocks_of_one_mode_sets_it_once()
+    assert_eq(placed_in("%c: i1, %a: f64, %b: f64", "f64", "br.if %c, ^t, ^e\n^t:\n%x = fadd.rtz %a, %b\nbr ^j(%x)\n^e:\n%y = fsub.rtz %a, %b\nbr ^j(%y)\n^j(%z: f64):\n%r = fmul.rtz %z, %b\nret %r\n"),
+        "%0 = fenv.round; fenv.set.round i32 3; br.if %c, ^t, ^e; ^t:; %x = fadd.dyn.ignore %a, %b; br ^j(%x); ^e:; %y = fsub.dyn.ignore %a, %b; br ^j(%y); " +
+        "^j(%z: f64):; %r = fmul.dyn.ignore %z, %b; fenv.set.round %0; ret %r")
+
+// Entered at two places, a stretch keeps the mode to put back in a slot.
+@test
+modes_a_stretch_entered_twice_keeps_the_old_mode_in_a_slot()
+    val lines = "br.if %c, ^t, ^e\n^t:\n%u = fadd.dyn %a, %b\n%x = fadd.rup %u, %b\nbr ^j(%x)\n^e:\n%v = fsub.dyn %a, %b\n%y = fsub.rup %v, %b\nbr ^j(%y)\n^j(%z: f64):\n%r = fmul.rup %z, %b\nret %r\n"
+    val got = placed_in("%c: i1, %a: f64, %b: f64", "f64", lines)
+
+    assert_eq(got.split("= fenv.round").len, 3)
+    assert_eq(got.split("fenv.set.round i32 1").len, 3)
+    assert_eq(got.split("store %").len, 3)
+    assert_eq(got.split("= load i32, ").len, 2)
+    assert_eq(got.split("slot ").len, 2)
+    assert(got.contains("%r = fmul.dyn.ignore %z, %b; "), got)
+
+// Two modes in two loops: each is set outside its own.
+@test
+modes_two_loops_of_two_modes()
+    val got = placed_in("%n: i32, %a: f64", "f64", "br ^t(i32 0, %a)\n^t(%j: i32, %x: f64):\n%y = fdiv.rdn %x, %a\n%k = add.wrap %j, i32 1\n%c = cmp.slt %k, %n\nbr.if %c, ^t(%k, %y), ^m\n^m:\n" +
+        "br ^u(i32 0, %y)\n^u(%h: i32, %v: f64):\n%w = fdiv.rup %v, %a\n%l = add.wrap %h, i32 1\n%d = cmp.slt %l, %n\nbr.if %d, ^u(%l, %w), ^z\n^z:\nret %w\n")
+
+    assert(got.starts_with("%0 = fenv.round; fenv.set.round i32 2; br ^t("), got)
+    assert(got.contains("^m:; fenv.set.round i32 1; br ^u("), got)
+    assert(got.contains("^z:; fenv.set.round %0; ret %w"), got)
+    assert_eq(got.split("fenv.set.round").len, 4)
+
+// A target whose instructions name modes, a declaration, and a function with no static mode are left as they are.
+@test
+modes_what_needs_nothing_is_left()
+    val text = "emit 1\n\ndecl @d(f64) -> f64\n\nfunc @main(%a: f64) -> f64 {\n    %x = fadd.rup.ignore %a, %a\n    ret %x\n}\n"
+    val m = parse_module(text, 64).unwrap()
+    var t = modes_table()
+
+    t.static_rounding = true
+    place_modes(m, t)
+    assert_eq(print_module(m), text)
+
+    val plain = "emit 1\n\ndecl @d(f64) -> f64\n\nfunc @main(%a: f64) -> f64 {\n    %x = fadd %a, %a\n    %y = fadd.dyn.observe %x, %a\n    ret %y\n}\n"
+
+    assert_eq(print_module(placed_module(plain)), plain)
+
+// Each change has the place of the operation it is for.
+@test
+modes_a_change_stands_where_its_operation_does()
+    val got = placed_in("%a: f64", "f64", "%x = fadd.rup %a, %a  #2:5\n%r = fmul.rup %x, %a  #3:5\nret %r  #4:5\n")
+
+    assert_eq(got, "%0 = fenv.round  #2:5; fenv.set.round i32 1  #2:5; %x = fadd.dyn.ignore %a, %a  #2:5; %r = fmul.dyn.ignore %x, %a  #3:5; fenv.set.round %0  #4:5; ret %r  #4:5")
+
+// -- the cut ----------------------------------------------------------------------------------------
+
+private side_text(net: *Network, s: usize, t: usize) -> string
+    var out = ""
+
+    for x in net.cut(s, t)
+        out += if x then "s" else "t"
+
+    out
+
+@test
+modes_the_cut_is_the_smallest_least_one()
+    // No edge: only the source is on its side.
+    var none = network(3)
+
+    assert_eq(side_text(&none, 0, 2), "stt")
+
+    // The narrower of two edges in a row is cut, and of two alike the one nearest the source.
+    var narrow = network(4)
+
+    narrow.edge(0, 1, 5, 0)
+    narrow.edge(1, 2, 2, 0)
+    narrow.edge(2, 3, 5, 0)
+    assert_eq(side_text(&narrow, 0, 3), "sstt")
+
+    var alike = network(4)
+
+    alike.edge(0, 1, 2, 0)
+    alike.edge(1, 2, 2, 0)
+    alike.edge(2, 3, 2, 0)
+    assert_eq(side_text(&alike, 0, 3), "sttt")
+
+    // A path that must be undone: the first shortest one takes the crossing edge (Ford and Fulkerson's example).
+    var cross = network(4)
+
+    cross.edge(0, 1, 3, 0)
+    cross.edge(0, 2, 1, 0)
+    cross.edge(1, 2, 3, 0)
+    cross.edge(1, 3, 1, 0)
+    cross.edge(2, 3, 3, 0)
+    assert_eq(side_text(&cross, 0, 3), "sttt")
+
+    // An edge both ways carries flow against the way it was named.
+    var back = network(4)
+
+    back.edge(0, 1, 9, 0)
+    back.edge(2, 1, 4, 4)
+    back.edge(2, 3, 9, 0)
+    assert_eq(side_text(&back, 0, 3), "sstt")
+end modes_the_cut_is_the_smallest_least_one
+
+// A block that calls between two stretches ends one and begins another: each is entered at one place, so each
+// puts back the value read there, and no slot is made.
+@test
+modes_a_stretch_after_a_call_is_another()
+    assert_eq(two("%x = fadd.rup %a, %b\nbr ^p\n^p:\n%y = fmul.rup %x, %b\ncall @g()\n%z = fsub.rup %y, %a\nbr ^q\n^q:\n%r = fdiv.rup %z, %b\nret %r\n"),
+        "%0 = fenv.round; fenv.set.round i32 1; %x = fadd.dyn.ignore %a, %b; br ^p; ^p:; %y = fmul.dyn.ignore %x, %b; fenv.set.round %0; call @g(); " +
+        "%1 = fenv.round; fenv.set.round i32 1; %z = fsub.dyn.ignore %y, %a; br ^q; ^q:; %r = fdiv.dyn.ignore %z, %b; fenv.set.round %1; ret %r")
+
+// A block nothing reaches gets no change of mode, and its operations are `dyn` all the same.
+@test
+modes_an_unreachable_block_is_dynamic()
+    assert_eq(two("ret %a\n^u:\n%x = fadd.rup %a, %b\n%y = fmul.rne.observe %x, %b\nret %y\n"),
+        "ret %a; ^u:; %x = fadd.dyn.ignore %a, %b; %y = fmul.dyn.observe %x, %b; ret %y")
+
+// -- random programs --------------------------------------------------------------------------------
+
+private val OPS: [12]string = ["fadd.rup", "fmul.rdn", "fdiv.rtz", "fsub.rup", "fdiv.rup", "fmul.rne.observe", "fadd.dyn", "fdiv.dyn", "fmul.rup", "fdiv.rdn", "fadd.rdn", "fdiv.rup"]
+
+// A program that starts in mode `%m`: up to seven blocks that go to one another by the bits of a counter, each a few
+// operations on what one slot holds in various modes, calls of a function that rounds in the mode in force, and
+// writings of that mode. It ends when the counter does, giving the value and the mode then in force.
+private program(r: *Rng) -> string
+    val n = 2 + usize(r.next_u64() % 6)
+    var out = "emit 1\n\nfunc @g(%x: f64) -> f64 {\n%y = fdiv.dyn %x, f64 3\n%z = fmul.dyn %y, f64 3.3\nret %z\n}\n\nfunc @f(%a: f64) -> f64 {\nslot $v : 8 align 8\nslot $n : 8 align 8\n" +
+        "%p = addr $v\n%q = addr $n\nstore %a, %p, align 8\nstore i64 40, %q, align 8\nbr ^b0\n"
+
+    for b in 0..<n
+        out += s"^b${b}:\n%x${b}.0 = load f64, %p, align 8\n"
+
+        val k = usize(r.next_u64() % 5)
+
+        for j in 0..<k
+            val x = s"%x${b}.${j}"
+            val y = s"%x${b}.${j + 1}"
+            val turn = r.next_u64() % 8
+
+            if turn == 0
+                out += s"${y} = call @g(${x})\n"
+            elif turn == 1
+                out += s"fenv.set.round i32 ${r.next_u64() % 4}\n${y} = fneg ${x}\n"
+            else
+                out += s"${y} = ${OPS[usize(r.next_u64() % 12)]} ${x}, f64 1.${1 + r.next_u64() % 9}\n"
+
+        val (s, t) = (r.next_u64() % u64(n), r.next_u64() % u64(n))
+
+        out += s"store %x${b}.${k}, %p, align 8\n%c${b} = load i64, %q, align 8\n%d${b} = sub.wrap %c${b}, i64 1\nstore %d${b}, %q, align 8\n%e${b} = cmp.eq %d${b}, i64 0\nbr.if %e${b}, ^z, ^s${b}\n" +
+            s"^s${b}:\n%h${b} = and %d${b}, i64 ${1 + r.next_u64() % 3}\n%i${b} = cmp.eq %h${b}, i64 0\nbr.if %i${b}, ^b${s}, ^b${t}\n"
+    end for
+
+    out + "^z:\n%r = load f64, %p, align 8\nret %r\n}\n\nfunc @main(%m: i32, %a: f64) -> (f64, i32) {\nfenv.set.round %m\n%r = call @f(%a)\n%k = fenv.round\nfenv.set.round i32 0\nret %r, %k\n}\n"
+end program
+
+private ran(m: &Module, mode: u64, bits: u64) -> string
+    var args: Buf[IVal] = buf()
+    var c: Buf[u64] = buf()
+    var w: Buf[u64] = buf()
+
+    c.push(mode)
+    w.push(bits)
+    args.push(int_val(32, c))
+    args.push(float_val(64, w))
+    run_func(m, "main", args, default_options()).text()
+
+@test(timeout: 600)
+modes_random_programs_compute_what_they_did()
+    var r = rng(2751, 0)
+
+    for _ in 0..<150
+        val text = program(&r)
+        val before = parse_module(text, 64).unwrap()
+        val after = placed_module(text)
+        val said = print_module(after)
+
+        for mode in ["rup", "rdn", "rtz", "rne.observe"]
+            assert(!said.contains("." + mode), said)
+
+        for mode in 0..<4
+            val want = ran(before, u64(mode), 0x3ff3c0ca428c59fb)
+
+            assert(want.starts_with("ret f64 "), want + "\n" + text)
+            assert(ran(after, u64(mode), 0x3ff3c0ca428c59fb) == want, text + "\n" + said)
+    end for
+end modes_random_programs_compute_what_they_did
