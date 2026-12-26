@@ -109,7 +109,7 @@ with what cmit does, not what clang does (D760):
 
 | construct | what cmit does |
 |---|---|
-| predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0, `__PIC__` and `__pic__` 2 (D2135); never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784) |
+| predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0, `__PIC__` and `__pic__` 2 (D2135); never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784). On every target, clang's macros for the types of `<stdint.h>`: `__INT64_TYPE__`, `__INTMAX_MAX__`, `__UINT32_C(c)`, `__INT_FAST16_WIDTH__`, `__SIZE_FMTu__` and the rest (**Decided (Claude, 2026-12-25, D2742)**) |
 | a macro defined again with another body; `#define` or `#undef` of a macro of the language, `__FILE__` or `__STDC__` | clang's warning, and the new definition holds; an error under `-pedantic-errors` or `-Werror`; silent in a system header and after `#pragma push_macro`. Only `defined`, `__VA_ARGS__` and `__VA_OPT__` are refused (**Decided (Claude, 2026-12-25, D2737)**) |
 | a qualifier or `_Atomic` on an enum's fixed underlying type | set aside, with clang's warning outside a header (**Decided (Claude, 2026-12-25, D2739)**) |
 | `__has_feature`, `__has_extension`, `__has_attribute`, `__has_builtin`, `__has_c_attribute` | answered truthfully, in `#if` and anywhere else (D764) |

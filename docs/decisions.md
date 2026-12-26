@@ -20171,3 +20171,21 @@ are flags may still share a word: `-cO2` compiles, as it did.
 
 **Question:** after `__auto_type x = { 1 };` is refused, `return x;` was refused too: `'x' is not declared`. Is it?
 **Choice:** it is declared, with no type, so that its uses say nothing: one mistake, one error, as clang has it.
+
+## D2742. clang's macros for the integer types are predefined on every target
+*2026-12-25 · `cmit.md` § the dialect table · `cmit/target.sysl` (`stdint_macros`) · Decided (Claude, 2026-12-25, D2742)*
+
+**Question:** clang predefines some 400 macros and cmit some 200. Which of the others may a program use, and which can cmit keep true?
+**Choice:** those of the integer types, in the names and values clang gives them: for `__INT8` to `__UINT64`, the least and the fast types, `__INTMAX`,
+`__INTPTR` and their unsigned ones, the type, the largest value, the width, the constant's suffix and the `printf` conversions, and the last two for
+`__SIZE` and `__PTRDIFF`; `__SIG_ATOMIC_*`, `__POINTER_WIDTH__`; the `__FPCLASS_*` masks of `__builtin_isfpclass`; `__FINITE_MATH_ONLY__` 0; and for Darwin
+`__DYNAMIC__`, `__REGISTER_PREFIX__`, `__VERSION__` and the two cache-line sizes. Libraries without a `<stdint.h>` of their own, and headers that must
+not include it, use the first. The conversions `b` and `B` are there from C23, as clang has them. The types are found by width, so another target has
+its own: `__INT32_TYPE__` is `long` where `int` is 16 bits.
+**Left out, and why:** `__clang__` and its kin, `__llvm__`, `__apple_build_version__` — cmit is not clang; `TARGET_OS_*` — D784; `__BLOCKS__`, `__block`,
+`__weak`, `__strong` and `__OBJC_*` — not the language read; `__STRICT_ANSI__` — D761; `__ARM_*` and `__AARCH64_*` but for the byte order — each promises an ACLE
+header or intrinsic cmit has not; `__FP_FAST_FMA*` — `fma` is a call; `__OPTIMIZE__`, `__NO_INLINE__` — they follow the level, which the front end does not
+know; `__SSP__` — no stack protector; `__GCC_ASM_FLAG_OUTPUTS__`, `__GCC_HAVE_DWARF2_CFI_ASM` — about assembly cmit does not read; `__MEMORY_SCOPE_*` — no
+scoped atomics; `__GXX_ABI_VERSION`, `__CONSTANT_CFSTRINGS__`, `__PRAGMA_REDEFINE_EXTNAME`, `__NO_MATH_ERRNO__` — features cmit does not have; `__FLT16_*` — `_Float16` is an
+incomplete type; `__BITINT_MAXWIDTH__` before C23 — D1705.
+**Where cmit differs from clang:** it writes `unsigned long` where clang writes `long unsigned int`, one type.
