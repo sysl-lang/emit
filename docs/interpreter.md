@@ -554,7 +554,7 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
   - `emit-fuzz reach --seed S --count N [--level L]` prints how often each pass rewrites, per
     thousand programs (D2749).
 
-  The suite keeps seeds 0–499, and each reduced case as its own test (D1024).
+  The suite keeps seeds 0–199 (500 before `-O2`, whose runs double a program's), and each reduced case as its own test (D1024).
 
 `--nan=random`, programs of several threads, and observing host calls and `volatile` accesses as a trace
 are not built in the fuzzer.

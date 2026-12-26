@@ -20117,7 +20117,8 @@ every rule would be cut in two there. *A larger stack* — moves the length that
 of the module phase, and the hoisting and block order of the back end, were run by the driver alone. What is `-O2` here?
 **Choice:** what a user gets. `-O2` starts with the validated module phase, whose IR is a stage of its own, and each level
 runs the pipeline to its end, with the hoisted MIR a stage. `@fuzz` is marked `used`, since every interpreter starts there.
-`-O1` keeps to functions, and `--whole` gives it the phase too.
+`-O1` keeps to functions, and `--whole` gives it the phase too. A program whose reference has more choices than are run is
+compiled without validation: it stays undecided whatever a stage does, and validation took minutes of each.
 **Alternatives:** *the phase at both levels always* — a pass is then never seen on a function that was not inlined.
 *A separate run with the phase* — twice the time for one more stage.
 
