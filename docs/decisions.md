@@ -20213,7 +20213,9 @@ whose scalar is in the other register file.
 
 **Question:** `k = v[1]` used as a scalar and as `{k, k, k, k}` was `dup.s` beside `dup.4s`. Clang makes the vector alone.
 **Choice:** the same. Where both are wanted in one block with no call between, the extract fills the register and the scalar is
-its lane 0, which is no instruction.
+its lane 0, which is no instruction where the vector is dead by then. So a single scalar reader copies it out where it reads
+it, not where the lane is taken: the copy then stands after the vector's last read whenever the reader does. Several scalar
+readers share one copy made with the vector, as a copy each would gain nothing.
 **Neighbours left:** lane 0, which already costs nothing as a scalar. Past a call, where only the low 64 bits of a vector register
 are kept: the wide one would be spilled. Another block, which may not be reached.
 
