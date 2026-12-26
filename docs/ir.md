@@ -478,8 +478,8 @@ inexact for a dropped fraction.
 
 **A static mode is a property of the operation, not of the place it stands** (**Decided (Claude, 2026-12-25,
 D2751)**). The operations that round — `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma`, `ftrunc` and `itof` —
-each take any mode, scalar or vector, and it prints between the operation and its flags: `fadd.rup`,
-`fma.rtz.observe`, `itof.s.rdn`. It follows that:
+each take any mode, scalar or vector, and it stands after the operation, before whether the flags are
+observed: `fadd.rup` (printed whole, `fadd.rup.ignore`), `fma.rtz.observe`, `itof.s.rdn`. It follows that:
 
 - one in a static mode that ignores the flags is **pure**. It is numbered, hoisted, sunk and vectorised as
   any pure operation is, and two of different modes are different operations, in no order;
