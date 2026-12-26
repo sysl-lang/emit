@@ -20145,3 +20145,14 @@ IR has folded what clang has not. *One pass over the tree* — what was there; i
 **Where cmit differs from clang:** cmit warns, and clang does not, of a call through a plain local pointer that holds such a function
 (`void (*f)(void) = die; f();`; a `const` one is known), and of a condition on a `const` object that is more than its name, a cast of it, `!`, `&&`
 and `||` of it (`while (k == 1)`), or on the address of a local compared with null. Clang under `-fno-builtin` does not know `exit`; cmit does.
+
+## D2739. The qualifiers of an enum's underlying type are warned of
+*2026-12-25 · `c23.md` row 20 · `cmit/check.sysl` (`underlying_type`) · Decided (Claude, 2026-12-25, D2739) · extends D1920*
+
+**Question:** what does clang take after `enum e :` that cmit does not, `__int128` first?
+**Choice:** nothing: `__int128` and `unsigned __int128`, by any name, are taken by both with one size, one range and the same errors, and `_BitInt` is
+refused by both. What cmit left unsaid it now says: `const` and `volatile` are set aside with clang's warnings, at the type specifier, and so is
+`_Atomic`. A refused underlying type is all that is said of the declaration it is in. In a header nothing is said of the qualifiers.
+**Where cmit differs from clang:** `_Atomic` is an error in clang and a warning here, since C23 §6.7.3.3p5 gives the enum the non-atomic version of the
+type. As D1920 has it, `B = -1` in an enum of an unsigned type is refused, `unsigned __int128` among them, and so is `enum e : int x;`. An enum with no
+fixed type has no value past 64 bits: clang cuts the value off with a warning, and cmit refuses it.
