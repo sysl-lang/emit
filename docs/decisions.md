@@ -11764,6 +11764,9 @@ made still refute what lies outside them when the other side is complete, and th
 "in the set" for a target's runs, which the fuzzer reports.
 **Why:** a budget makes the cost of a comparison bounded and the same on every machine, and the
 reason keeps "we did not look" apart from "we looked and it holds".
+**Note (2026-12-26, with D2745):** translation validation's sets before a rewrite, which are no use incomplete, now end at
+the first reason and after 200,000 operations in all (`within`, `SET_STEPS`); the set after a rewrite is walked as before,
+since it still refutes. One program the fuzzer wrote had taken five minutes of validation.
 
 ## D1436. Inclusion: an outcome outside a complete set is a refutation; anything undecided is unknown
 *2026-12-17 · `interpreter.md` § What a comparison checks · `choice.sysl` (`included`, `outcome_refines`) · Decided (Claude, 2026-12-17, D1436)*
