@@ -1377,11 +1377,9 @@ VPlan is a decade-long rewrite of the first.
 
 **Decided (Claude, 2026-12-11, D268):**
 
-- **SLP is rules.** Packing is an equality — `op` of two vectors built from scalars equals the
-  vector built from the scalar `op`s — and the graph holds the scalar and packed forms side by
-  side, seeded from adjacent stores and reductions. Extraction chooses with the target's real
-  vector forms, derived at level 0 like any other. This is the approach of Diospyros and Isaria,
-  and it removes the cost guess.
+- **SLP was to be rules.** Packing is an equality — `op` of two vectors built from scalars equals the
+  vector built from the scalar `op`s — and the graph could hold both forms, as Diospyros and Isaria do.
+  **Decided (Claude, 2026-12-25, D2713):** it is a pass over a block instead (below), which keeps what that was for: no cost of its own guessing.
 - **Loop vectorisation is a skeleton pass judged by trial**, as inlining is: build the widened
   body, extract both, and compare cost times trip count. **Decided (Claude, 2026-12-25, D2596):** it runs
   after `unroll` and before `spread`, so it is given the loop the program wrote, and `spread` copies the scalar loops
@@ -1393,7 +1391,7 @@ VPlan is a decade-long rewrite of the first.
   attribute of the `loop` operation.
 
 **Built (2026-12-25, D2563–D2575): loop vectorisation (`opt/vectorise.sysl`).** The pass `vectorise` runs at `-O2` only,
-between `unroll` and the mid session, on a target whose table prices vector operations. SLP is not built.
+between `unroll` and the mid session, on a target whose table prices vector operations.
 
 *What it takes:* an innermost loop of one block that leaves by one test of a counter, whose loads and stores go up an element a
 trip and stand before that test, and whose other values are elementwise operations, integer reductions, or
@@ -1426,6 +1424,51 @@ left over can be told from any other (`in_vectors`, D2569).
 
 **Not built, each sound to leave out:** a body with an `if` that stores, a stride but one element up, a loop with a second way out, minimums and
 maximums of floats, `clz` and the like, and division.
+
+**Built (2026-12-25, D2713–D2719): groups of one operation in one block (`opt/slp.sysl`).** The pass `slp` runs at `-O2` only, last of the mid
+passes, on a target whose table prices vector operations:
+
+    %x0 = load f32, %p            %y0 = load f32, %q            %x = load <2 x f32>, %p
+    %x1 = load f32, %p + 4        %y1 = load f32, %q + 4   =>   %y = load <2 x f32>, %q
+    store (fadd %x0, %y0), %r                                   %z = fadd %x, %y
+    store (fadd %x1, %y1), %r + 4                               store %z, %r
+
+*Where it starts* **(D2714):** from runs of stores of one type at neighbouring addresses, cut into powers of two, the widest first. Runs that are
+not worth it one by one are tried together, since they may share what they store.
+
+*How it grows* **(D2715):** from what is stored to what that is computed from. The lanes of a node are one operation done by a vector, loads
+of neighbours, a constant, one value in every lane (`vec.splat`), or scalars put in one at a time. A group met again is the same node, so it is a graph
+and not a tree. A commutative operation's operands are put the way round that fits; a lane that lacks the operation gets its identity;
+and where only low bits are wanted, the lanes are only as wide as those.
+
+*What it is worth* **(D2716)** is one count of the whole block as it would be written, in half instructions, from its effects back through what they
+need. A mixed graph needs no rule of its own: a lane put in is counted, a lane a scalar still reads is taken out and counted, and a scalar nobody
+reads any more is not. The vector prices are legalisation's (`vec_price`, D2564), a constant's is selection's, and which two scalar operations are one instruction
+is read from the target's derived rules. Every node is also tried put together from scalars, so where the vectors stop is chosen by the same count.
+
+*What must hold* **(D2717):**
+
+- **order:** each node and each scalar left waits for what it reads and for the earlier accesses that may touch its bytes; where that has no
+  order the group is not made. Two accesses are apart as in (f)'s loops: by constants, by allocation, or by a `noalias` promise that covers the store that moves;
+- **no effect but plain memory is passed:** a volatile or atomic access, a call, a fence and a `trap` mode each divide the block;
+- **poison:** a mode every lane has is kept, others become `wrap`; no lane's poison reaches another;
+- **unwritten bytes:** the load is `load.indet` where any lane's was;
+- **alignment:** the vector access has the first lane's;
+- **the float environment:** an operation that reads or raises what is looked at stays scalar;
+- **places:** a vector operation's source location is fused from its lanes'.
+
+*What would wait* **(D2719):** a vector is not loaded from bytes narrower stores have just written, in the block or by the convention
+for a struct in registers. Such a load cannot be answered from the stores still waiting to reach the cache.
+
+*Why not in the e-graph* **(D2713).** A rule matches one value and a pack is a list of them, so seeds, lists and their
+permutations would be nodes of a second kind. Loads and stores are on the skeleton, and whether four may be one is a question about the block's order, which no
+equality states. And extraction prices a tree: what two readers share counts twice, which is exactly where a pack pays. The count here is of the whole
+block and shares everything once. What the rules give in return, trying other forms of the same scalars, the session before has done.
+
+**Not built, each sound to leave out:** a reduction into one value (there is no instruction for it in the IR's vectors yet, and two shuffles and two additions
+are no fewer than three additions of four lanes); pointers as lanes; lanes of an addition beside a subtraction; loads in reverse or with gaps, which have no legal
+shuffle; copies of mixed types; tests at run time that two pointers are apart. A C function whose pointers are not `restrict`, and which stores a lane before
+it loads the next, stays scalar: the IR has no classes of types that never alias.
 
 ### (g) Alias analysis and dependence
 

@@ -128,7 +128,7 @@ Two of them are spec bugs, where the spec describes things that do not exist (1.
 | **Copy-and-patch** (Xu and Kjolstad) | **decided** as the future `-O0` and JIT path, instead of a second allocator. Not built. Today's `-O0` is already fast (0.11× clang's compile time) | D31, `bench.md` |
 | **Lee et al., "Taming UB in LLVM"** (poison and freeze), and the "byte type" proposal | **adopted** (1.1), and the byte-type problem is **answered** by D94 and by keeping `copy` whole | D13, D94 |
 | **Equality-saturation extraction by ILP** | **decided** as an offline yardstick for the greedy extractor. Not built. The greedy extractor is, in the back session (D2367); the mid session's is unit cost | D259, D344, D2367 |
-| **Diospyros-style vectorisation by rewriting** | **planned**: SLP as graph rules | D268 |
+| **Diospyros-style vectorisation by rewriting** | **weighed, not chosen**: a pack is a list, and memory's order is not in the graph. What it was wanted for, no guessed cost, is had by counting the whole block | D268, D2713 |
 
 ### What this part says
 
