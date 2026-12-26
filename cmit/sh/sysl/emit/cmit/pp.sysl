@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.path.{normalize, parent, join as path_join}
 import sysl.text.{from_utf8_lossy, str_builder}
-import sh.sysl.parsing.{Report, Span, error, full_report, is_digit, warning}
+import sh.sysl.parsing.{Diagnostic, Report, Severity, Span, error, full_report, is_digit, warning}
 
 // The preprocessor (C99 §6.10), on tokens.
 //
@@ -55,6 +55,12 @@ struct Macro
     // Whether `#pragma push_macro` has saved this definition, after which a `#define` of another body
     // may replace it without complaint, as in clang.
     redefinable: bool = false
+    // Whether it is the language's own and not the program's, as clang tells them apart: one the
+    // preprocessor answers itself, or one of those the target predefines that is `__DATE__`, `__TIME__`
+    // or starts with `__STDC`. To define or undefine it is an extension (C17 §6.10.8p4, D2737).
+    language: bool = false
+    // Whether the preprocessor answers it itself where it stands (`answered_names`); it has no body.
+    answered: bool = false
 end Macro
 
 // What one `#pragma push_macro` saved: the macro's name, and its definition then, `None` when it had
@@ -159,6 +165,10 @@ struct Pp
     texts: Map[string, Option[string]] = map()
     // The macro that guards each file read that has one, by its path (`GuardShape`).
     guards: Map[string, string] = map()
+    // The index in `dirs` from which on every directory holds system headers.
+    system_from: usize = 0
+    // The file index of each system header read: one found in such a directory, or beside another.
+    system_files: Map[usize, bool] = map()
 
     active(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].active
 
@@ -192,9 +202,18 @@ end Pp
 // The files join the source set in the order they did before there were predefined macros — the
 // command line, then `path` — and `<built-in>` after them, only when `path` was read, so every span
 // is where it was.
+//
+// `system_from` is the index in `dirs` from which on the directories hold system headers, in which a macro
+// defined again is not spoken of; where none is given they start at cmit's own headers, `include_dir`.
 preprocess(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
-        target: Target = default_target()) -> Preprocessed
-    var p = Pp(sources(!target.std.at_least(CStd.C23)), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target, map())
+        target: Target = default_target(), system_from: Option[usize] = None) -> Preprocessed
+    val system = system_from.unwrap_or(dirs.index_of(include_dir).unwrap_or(dirs.len()))
+    var p = Pp(sources(!target.std.at_least(CStd.C23)), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target, map(),
+        system_from = system)
+
+    for name in answered_names
+        p.macros.put(name, Macro(name, false, buf(), false, buf(), Span(0, 0), language = true, answered = true))
+
     val command_line = if predefined != "" then Some(p.sources.add(command_line_file, source_text_of(predefined))) else None
     val main = reader.read(path) match
         Some(text) -> Some(p.sources.add(path, text))
@@ -285,7 +304,7 @@ impl Pp
     // Whether the file `path` has nothing to say when it is read now: its one conditional, around the
     // whole of it, is kept only while a macro is not defined, and that macro is.
     private guarded(self, path: string) -> bool = self.guards.get(path) match
-        Some(name) -> self.macros.has(name) || is_builtin(name)
+        Some(name) -> self.macros.has(name)
         None -> false
 
     // The text of the file `path`, asked of the reader once in a unit.
@@ -317,7 +336,7 @@ impl Pp
 
                 self.fail(t.span, if separator then "a digit separator is C23; compile with -std=c23" else s"missing terminating ${q} character")
             else
-                if t.is_ident("__has_embed") then self.fail(t.span, "'__has_embed' must be used within a preprocessing directive")
+                if t.is_ident("__has_embed") && self.answers(t.text) then self.fail(t.span, "'__has_embed' must be used within a preprocessing directive")
 
                 self.out.push(t)
     end emit
@@ -587,7 +606,7 @@ impl Pp
         self.extra(name, line, 2)
         self.nfc_name(line[1])
 
-        val defined = self.macros.has(line[1].text) || is_builtin(line[1].text)
+        val defined = self.macros.has(line[1].text)
 
         if word.ends_with("ndef") then !defined else defined
     end defined_group
@@ -633,12 +652,8 @@ impl Pp
 
         val id = line[1]
 
-        if id.text == "defined" || is_builtin(id.text) then
-            self.fail(id.span, s"'${id.text}' cannot be defined as a macro")
-            return
-
-        if self.reserved(id.text) then
-            self.fail(id.span, s"'${id.text}' cannot be defined as a macro")
+        if id.text == "defined" then
+            self.fail(id.span, "'defined' cannot be defined as a macro")
             return
 
         if id.text == va_args then
@@ -727,17 +742,38 @@ impl Pp
 
         if !self.body_ok(id, function_like, params, variadic, body) then return
 
-        val m = Macro(id.text, function_like, params, variadic, body, id.span)
+        val language = (id.text.starts_with("__STDC") || id.text == "__DATE__" || id.text == "__TIME__") &&
+            self.sources.name(self.stack[self.stack.len() - 1]) == built_in_file
+        val m = Macro(id.text, function_like, params, variadic, body, id.span, language = language)
 
         self.macros.get(id.text) match
-            Some(old) ->
-                if !old.redefinable && !same_macro(old, m) then
-                    self.report.add(error(id.span, s"'${id.text}' redefined with a different body")
-                        .with_note(s"its first definition is at ${self.sources.where(old.span.start)}"))
+            Some(old) -> self.defined_again(id, old, m)
             None -> ()
 
         self.macros.put(id.text, m)
     end define
+
+    // What the `#define` at `id` of a macro as `m`, which is defined as `old` already, is told (C17
+    // §6.10.3p2, D2737): clang's warning, and where the earlier definition is; nothing where the two are
+    // the same, where `#pragma push_macro` has saved the earlier one, or in a system header. The new
+    // definition holds.
+    private defined_again(*self, id: Token, old: Macro, m: Macro)
+        if self.in_system_header() then return
+
+        if old.language then
+            self.pedwarn(id.span, "redefining builtin macro")
+        elif !old.redefinable && !same_macro(old, m) then
+            self.pedwarn(id.span, s"'${id.text}' macro redefined")
+            self.report.add(Diagnostic(Severity.Note, old.span, "previous definition is here", "", ""))
+    end defined_again
+
+    // Whether the file being read is a system header.
+    private in_system_header(self) -> bool = !self.stack.is_empty() && self.system_files.has(self.stack[self.stack.len() - 1])
+
+    // Whether the preprocessor answers `name` itself, which it does until the program defines or undefines it.
+    answers(self, name: string) -> bool = self.macros.get(name) match
+        Some(m) -> m.answered
+        None -> false
 
     // Whether a macro body breaks none of the rules a `#define` is held to, each break reported.
     // `__VA_ARGS__` and `__VA_OPT__` may appear only in the body of a variadic macro (C99 §6.10.3p5,
@@ -827,8 +863,8 @@ impl Pp
             self.fail(if line.len() < 2 then name.span else line[1].span, "'#undef' needs a macro name")
             return
 
-        if self.reserved(line[1].text) then
-            self.fail(line[1].span, s"'${line[1].text}' cannot be undefined")
+        if line[1].text == "defined" then
+            self.fail(line[1].span, "'defined' cannot be undefined")
             return
 
         if line[1].text == va_args || line[1].text == va_opt then
@@ -837,21 +873,13 @@ impl Pp
 
         self.extra(name, line, 2)
         self.nfc_name(line[1])
+
+        self.macros.get(line[1].text) match
+            Some(old) -> if old.language && !self.in_system_header() then self.pedwarn(line[1].span, "undefining builtin macro")
+            None -> ()
+
         self.macros.remove(line[1].text)
     end undef
-
-    // Whether `name` is a predefined macro of §6.10.8 that the file being read may not define or
-    // undefine: only `<built-in>` and the command line's `-D` and `-U` may. From C11 on these include
-    // the conditional-feature macros (C11 §6.10.8p2), defined or not.
-    reserved(self, name: string) -> bool
-        val standard = is_standard_macro(name) || (self.target.std.at_least(CStd.C11) && is_feature_macro(name))
-
-        if !standard || self.stack.is_empty() then return false
-
-        val file = self.sources.name(self.stack[self.stack.len() - 1])
-
-        file != built_in_file && file != command_line_file
-    end reserved
 
     // `#include` or, when `next`, `#include_next` (clang's and GCC's): the search for a `<…>` or
     // `"…"` name goes on from the directory after the one the including file was found in. In a file
@@ -994,13 +1022,73 @@ impl Pp
         val fi = self.sources.add(path, text)
 
         dir match
-            Some(d) -> self.found_in.put(fi, d)
-            None -> ()
+            Some(d) ->
+                self.found_in.put(fi, d)
+
+                if d >= self.system_from then self.system_files.put(fi, true)
+            // Beside the file that includes it, or at an absolute path.
+            None -> if self.in_system_header() then self.system_files.put(fi, true)
 
         self.run_file(fi)
     end enter
 
     // -- expansion ------------------------------------------------------------------------------
+
+    // What `t`, the name of a macro the preprocessor answers itself, becomes with `stack` after it: its
+    // answer, or `t` as written where it has none there.
+    private answer(*self, t: Token, stack: *Feed) -> Token
+        if t.text == "__LINE__" then
+            val line = self.sources.set.presumed(t.span.start) match
+                Some(p) -> p.line
+                None -> 0
+
+            return Token(Kind.Number, s"${line}", t.span, t.bol, t.space, t.hide)
+
+        // GCC's and clang's `__COUNTER__` (D833): 0, then one more each time it is expanded in the
+        // unit, which `<os/log.h>` pastes into the name of each format string it makes.
+        if t.text == "__COUNTER__" then
+            self.counter += 1
+
+            return Token(Kind.Number, s"${self.counter - 1}", t.span, t.bol, t.space, t.hide)
+
+        if t.text == "__FILE__" then
+            val name = self.sources.set.presumed(t.span.start) match
+                Some(p) -> p.name
+                None -> ""
+
+            return Token(Kind.Str, write_c_string(source_bytes(name)), t.span, t.bol, t.space, t.hide)
+
+        // A compiler query with a name in parentheses is answered wherever it stands, as clang's
+        // built-in macros are, not only in a condition: the SDK's `XPC_ATTRIBUTE` pastes the
+        // answer of `__has_attribute` into a macro's name (D764). One written any other way is left
+        // for a condition to refuse, and so are `__has_include` and its kin, a condition's alone.
+        if is_query(t.text) && !stack.is_empty() && top(*stack, 0).is_punct("(") then
+            var inner: Buf[Token] = buf()
+            var depth = 1
+            var k = 1
+
+            while k < stack.len()
+                val u = top(*stack, k)
+
+                if u.is_punct("(") then depth += 1
+                elif u.is_punct(")") then depth -= 1
+
+                if depth == 0 then break
+
+                inner.push(u)
+                k += 1
+
+            val asked = if depth == 0 then self.query_operand(t.text, inner) else None
+
+            asked match
+                Some(n) ->
+                    for _ in 0..k do stack.pop()
+
+                    return Token(Kind.Number, query_number(query_value(t.text, n)), t.span, t.bol, t.space, t.hide)
+                None -> ()
+
+        t
+    end answer
 
     // `input` with every macro in it expanded.
     expand(*self, input: Buf[Token]) -> Buf[Token]
@@ -1029,59 +1117,6 @@ impl Pp
                     out.push(stack.pop().unwrap())
 
                 continue
-
-            if t.text == "__LINE__" then
-                val line = self.sources.set.presumed(t.span.start) match
-                    Some(p) -> p.line
-                    None -> 0
-
-                out.push(Token(Kind.Number, s"${line}", t.span, t.bol, t.space, t.hide))
-                continue
-
-            // GCC's and clang's `__COUNTER__` (D833): 0, then one more each time it is expanded in the
-            // unit, which `<os/log.h>` pastes into the name of each format string it makes.
-            if t.text == "__COUNTER__" then
-                out.push(Token(Kind.Number, s"${self.counter}", t.span, t.bol, t.space, t.hide))
-                self.counter += 1
-                continue
-
-            if t.text == "__FILE__" then
-                val name = self.sources.set.presumed(t.span.start) match
-                    Some(p) -> p.name
-                    None -> ""
-
-                out.push(Token(Kind.Str, write_c_string(source_bytes(name)), t.span, t.bol, t.space, t.hide))
-                continue
-
-            // A compiler query with a name in parentheses is answered wherever it stands, as clang's
-            // built-in macros are, not only in a condition: the SDK's `XPC_ATTRIBUTE` pastes the
-            // answer of `__has_attribute` into a macro's name (D764). One written any other way is left
-            // for a condition to refuse.
-            if is_query(t.text) && !stack.is_empty() && top(stack, 0).is_punct("(") then
-                var inner: Buf[Token] = buf()
-                var depth = 1
-                var k = 1
-
-                while k < stack.len()
-                    val u = top(stack, k)
-
-                    if u.is_punct("(") then depth += 1
-                    elif u.is_punct(")") then depth -= 1
-
-                    if depth == 0 then break
-
-                    inner.push(u)
-                    k += 1
-
-                val asked = if depth == 0 then self.query_operand(t.text, inner) else None
-
-                asked match
-                    Some(n) ->
-                        for _ in 0..k do stack.pop()
-
-                        out.push(Token(Kind.Number, query_number(query_value(t.text, n)), t.span, t.bol, t.space, t.hide))
-                        continue
-                    None -> ()
 
             // `_Pragma` whose operand is not yet a string literal: the operand expanded first, as GCC
             // and clang expand it (the SDK's `__API_D_BEGIN` stringifies its pragma with a macro), which
@@ -1169,6 +1204,10 @@ impl Pp
                     out.push(t)
                     continue
                 Some(m) -> m
+
+            if m.answered then
+                out.push(self.answer(t, &stack))
+                continue
 
             if !m.function_like then
                 push_all(&stack, self.subst(m, buf(), buf(), add_hide(t.hide, m.name), t))
@@ -1427,7 +1466,7 @@ impl Pp
 
             // `__has_include(name)` and `__has_include_next(name)` (C23 §6.10.1, clang's before it):
             // 1 when the file is found as `#include` or `#include_next` would find it.
-            if t.is_ident("__has_include") || t.is_ident("__has_include_next") then
+            if (t.is_ident("__has_include") || t.is_ident("__has_include_next")) && self.answers(t.text) then
                 val (yes, next) = self.has_include(line, i) match
                     Some(a) -> a
                     None -> return false
@@ -1436,7 +1475,7 @@ impl Pp
                 i = next
                 continue
 
-            if t.is_ident("__has_embed") then
+            if t.is_ident("__has_embed") && self.answers(t.text) then
                 val (answer, next) = self.has_embed(line, i) match
                     Some(a) -> a
                     None -> return false
@@ -1463,7 +1502,7 @@ impl Pp
 
             self.nfc_name(line[at])
 
-            val yes = self.macros.has(line[at].text) || is_builtin(line[at].text)
+            val yes = self.macros.has(line[at].text)
 
             pre.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
             i = if paren then at + 2 else at + 1
@@ -1552,7 +1591,7 @@ impl Pp
         while i < toks.len()
             val t = toks[i]
 
-            if !t.is_ident("__has_include") && !t.is_ident("__has_include_next") then
+            if (!t.is_ident("__has_include") && !t.is_ident("__has_include_next")) || !self.answers(t.text) then
                 out.push(t)
                 i += 1
                 continue
@@ -1604,7 +1643,7 @@ impl Pp
 
             self.nfc_name(toks[at])
 
-            val yes = self.macros.has(toks[at].text) || is_builtin(toks[at].text)
+            val yes = self.macros.has(toks[at].text)
 
             out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
             i = if paren then at + 2 else at + 1
@@ -1622,7 +1661,7 @@ impl Pp
         while i < toks.len()
             val t = toks[i]
 
-            if t.kind != Kind.Ident || !is_query(t.text) then
+            if t.kind != Kind.Ident || !is_query(t.text) || !self.answers(t.text) then
                 out.push(t)
                 i += 1
                 continue
@@ -1699,26 +1738,11 @@ private token_kind(t: Token) -> string = t.kind match
     Kind.Char -> "<char_constant>"
     _ -> s"'${t.text}'"
 
-// Whether `name` is one of the macros the preprocessor itself answers, `__has_include`,
-// `__has_include_next` and the compiler's queries (`is_query`) among them, which `#ifdef` sees as
-// defined (as clang has them).
-is_builtin(name: string) -> bool =
-    name == "__FILE__" || name == "__LINE__" || name == "__COUNTER__" || name == "__has_include" || name == "__has_include_next" ||
-        name == "__has_embed" || is_query(name)
-
-// Whether `name` is one of the predefined macros C99 §6.10.8 forbids a program to define or undefine.
-private is_standard_macro(name: string) -> bool =
-    name == "__STDC__" || name == "__STDC_VERSION__" || name == "__STDC_HOSTED__" || name == "__DATE__" ||
-        name == "__TIME__" || name == "__STDC_UTF_16__" || name == "__STDC_UTF_32__" || name == "__STDC_EMBED_NOT_FOUND__" ||
-        name == "__STDC_EMBED_FOUND__" || name == "__STDC_EMBED_EMPTY__"
-
-// Whether `name` is one of C11's conditional-feature macros (§6.10.8.3) or environment macros
-// (§6.10.8.2).
-private is_feature_macro(name: string) -> bool = name match
-    "__STDC_ISO_10646__" | "__STDC_MB_MIGHT_NEQ_WC__" | "__STDC_ANALYZABLE__" |
-            "__STDC_IEC_559__" | "__STDC_IEC_559_COMPLEX__" | "__STDC_LIB_EXT1__" | "__STDC_NO_ATOMICS__" |
-            "__STDC_NO_COMPLEX__" | "__STDC_NO_THREADS__" | "__STDC_NO_VLA__" -> true
-    _ -> false
+// The macros the preprocessor answers itself, `__has_include` and its kin and the compiler's queries
+// (`is_query`) among them: each is defined from the start, as clang has them, until the program defines
+// or undefines it.
+private val answered_names = ["__FILE__", "__LINE__", "__COUNTER__", "__has_include", "__has_include_next", "__has_embed",
+    "__has_feature", "__has_extension", "__has_attribute", "__has_builtin", "__has_c_attribute"]
 
 private plural(n: usize) -> string = if n == 1 then "" else "s"
 

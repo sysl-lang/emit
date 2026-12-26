@@ -20109,3 +20109,83 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2737. A macro defined again is a warning, and the new definition holds
+*2026-12-25 · `cmit.md` § the dialect table · `cmit/pp.sysl` (`define`, `defined_again`, `undef`) · Decided (Claude, 2026-12-25, D2737) · supersedes D116's "protected"*
+
+**Question:** redis' `server.c` defines `LIST_HEAD` after the SDK's `<sys/queue.h>` has. C17 §6.10.3p2 forbids it, cmit refused the unit, and
+clang warns and takes the new body. What does cmit do, and what of the macros the language itself has?
+**Choice:** clang's rule. A different definition is `'X' macro redefined`, with a note at the previous one; the new one holds. It is an error under
+`-pedantic-errors` and `-Werror`, nothing under `-w`, nothing in a system header, and nothing where the old definition is one `#pragma push_macro`
+saved. What is a different definition is the standard's: the parameters' names, the tokens, and where there is white space but not how much. A
+macro of the language — `__STDC__`, `__FILE__`, `__DATE__`, `__has_include` — may be defined and undefined, with `redefining builtin macro` and
+`undefining builtin macro`. The target's own macros (`__INT_MAX__`) are like a program's, their note at `<built-in>`, and so is a `-D`'s, at
+`<command line>`. Only `defined`, `__VA_ARGS__` and `__VA_OPT__` are no macro's name.
+**Why:** a program that means to replace a header's macro is common and works; refusing it stops the program for a rule every compiler relaxes. It is
+D2495's rule for extensions: what clang warns of by default, cmit warns of.
+**Alternatives:** *The old body holds* — no compiler does so. *A refusal of the language's macros alone* — configure scripts and tests define
+`__FILE__` and `__DATE__` to make a build repeat itself, and clang lets them.
+**Where cmit differs from clang:** its warnings have no names, so `-Wno-macro-redefined` and `-Wno-builtin-macro-redefined` change nothing; and it does
+not read `#pragma GCC system_header`.
+
+## D2738. The end of a `_Noreturn` function is reached by the rules of clang's flow graph
+*2026-12-25 · `c17.md` row 3 · `cmit/check_flow.sysl` · Decided (Claude, 2026-12-25, D2738)*
+
+**Question:** `switch (x) { case 1: die(); break; default: die(); }` was warned of: a `break` counted though nothing reaches it, and so did a label
+nothing goes to. When is the end of the function reached?
+**Choice:** the body is walked in the order control takes, carrying whether control is there. A `break`, `continue` or `goto` counts where it is
+reached; a label is reached by such a `goto`, or by a reached `goto *` where its address is taken. A loop that comes back, and a label a later `goto`
+goes to, are found by walking again until a walk finds nothing new. A condition whose value is known goes its one way, in `if`, loops, `&&`, `||` and
+`?:`, and so does a `switch` on a known value; a `const` object with a constant initializer is known. A `switch` on an enum that has a label for every
+enumerator neither goes past nor reaches its `default`. A call that never returns ends the path wherever it stands in an expression: of a function
+declared so, itself or by a typedef, of a pointer declared so, of `exit`, `abort` and `_Exit` in a hosted unit, and of the trapping builtins. As in
+clang, a unit with an error in it is not asked.
+**Alternatives:** *Walk the IR's blocks* — it has them exactly, but only once the unit is lowered: `-fsyntax-only` would say less than a compile, and the
+IR has folded what clang has not. *One pass over the tree* — what was there; it cannot know that a later `goto` reaches an earlier label.
+**Where cmit differs from clang:** cmit warns, and clang does not, of a call through a plain local pointer that holds such a function
+(`void (*f)(void) = die; f();`; a `const` one is known), and of a condition on a `const` object that is more than its name, a cast of it, `!`, `&&`
+and `||` of it (`while (k == 1)`), or on the address of a local compared with null. Clang under `-fno-builtin` does not know `exit`; cmit does.
+
+## D2739. The qualifiers of an enum's underlying type are warned of
+*2026-12-25 · `c23.md` row 20 · `cmit/check.sysl` (`underlying_type`) · Decided (Claude, 2026-12-25, D2739) · extends D1920*
+
+**Question:** what does clang take after `enum e :` that cmit does not, `__int128` first?
+**Choice:** nothing: `__int128` and `unsigned __int128`, by any name, are taken by both with one size, one range and the same errors, and `_BitInt` is
+refused by both. What cmit left unsaid it now says: `const` and `volatile` are set aside with clang's warnings, at the type specifier, and so is
+`_Atomic`. A refused underlying type is all that is said of the declaration it is in. In a header nothing is said of the qualifiers.
+**Where cmit differs from clang:** `_Atomic` is an error in clang and a warning here, since C23 §6.7.3.3p5 gives the enum the non-atomic version of the
+type. As D1920 has it, `B = -1` in an enum of an unsigned type is refused, `unsigned __int128` among them, and so is `enum e : int x;`. An enum with no
+fixed type has no value past 64 bits: clang cuts the value off with a warning, and cmit refuses it.
+
+## D2740. A refused option is named by the word it is in
+*2026-12-25 · `cmit.md` § The command line · `driver/cli.sysl` (`word_of`) · Decided (Claude, 2026-12-25, D2740)*
+
+**Question:** `cmit -c=1` was refused as `unknown option '-='`, the letter the scanner stopped at. What is named?
+**Choice:** the word as it was written, `unknown option '-c=1'`, as clang's `unknown argument: '-c=1'` names it; so with `-cg`, `-c1` and `-w=1`. Letters that
+are flags may still share a word: `-cO2` compiles, as it did.
+**Alternatives:** *No bundling, as clang* — `-cO2` was decided to work, and a program's build may have it; what was wrong was the name alone.
+**Where cmit differs from clang:** `-cS` and `-Sx` are read as two options, and refused for what those ask.
+
+## D2741. A name whose type could not be inferred is declared all the same
+*2026-12-25 · `cmit/check.sysl` (`declare_refused`) · Decided (Claude, 2026-12-25, D2741)*
+
+**Question:** after `__auto_type x = { 1 };` is refused, `return x;` was refused too: `'x' is not declared`. Is it?
+**Choice:** it is declared, with no type, so that its uses say nothing: one mistake, one error, as clang has it.
+
+## D2742. clang's macros for the integer types are predefined on every target
+*2026-12-25 · `cmit.md` § the dialect table · `cmit/target.sysl` (`stdint_macros`) · Decided (Claude, 2026-12-25, D2742)*
+
+**Question:** clang predefines some 400 macros and cmit some 200. Which of the others may a program use, and which can cmit keep true?
+**Choice:** those of the integer types, in the names and values clang gives them: for `__INT8` to `__UINT64`, the least and the fast types, `__INTMAX`,
+`__INTPTR` and their unsigned ones, the type, the largest value, the width, the constant's suffix and the `printf` conversions, and the last two for
+`__SIZE` and `__PTRDIFF`; `__SIG_ATOMIC_*`, `__POINTER_WIDTH__`; the `__FPCLASS_*` masks of `__builtin_isfpclass`; `__FINITE_MATH_ONLY__` 0; and for Darwin
+`__DYNAMIC__`, `__REGISTER_PREFIX__`, `__VERSION__` and the two cache-line sizes. Libraries without a `<stdint.h>` of their own, and headers that must
+not include it, use the first. The conversions `b` and `B` are there from C23, as clang has them. The types are found by width, so another target has
+its own: `__INT32_TYPE__` is `long` where `int` is 16 bits.
+**Left out, and why:** `__clang__` and its kin, `__llvm__`, `__apple_build_version__` — cmit is not clang; `TARGET_OS_*` — D784; `__BLOCKS__`, `__block`,
+`__weak`, `__strong` and `__OBJC_*` — not the language read; `__STRICT_ANSI__` — D761; `__ARM_*` and `__AARCH64_*` but for the byte order — each promises an ACLE
+header or intrinsic cmit has not; `__FP_FAST_FMA*` — `fma` is a call; `__OPTIMIZE__`, `__NO_INLINE__` — they follow the level, which the front end does not
+know; `__SSP__` — no stack protector; `__GCC_ASM_FLAG_OUTPUTS__`, `__GCC_HAVE_DWARF2_CFI_ASM` — about assembly cmit does not read; `__MEMORY_SCOPE_*` — no
+scoped atomics; `__GXX_ABI_VERSION`, `__CONSTANT_CFSTRINGS__`, `__PRAGMA_REDEFINE_EXTNAME`, `__NO_MATH_ERRNO__` — features cmit does not have; `__FLT16_*` — `_Float16` is an
+incomplete type; `__BITINT_MAXWIDTH__` before C23 — D1705.
+**Where cmit differs from clang:** it writes `unsigned long` where clang writes `long unsigned int`, one type.

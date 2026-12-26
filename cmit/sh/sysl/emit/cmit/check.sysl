@@ -55,8 +55,12 @@ struct Sym
     // A function some file-scope declaration of which lacks `inline` or says `extern`: its definition
     // here is an external one (§6.7.4p7).
     external_def: bool = false
-    // A function some declaration of which says `_Noreturn` (C11 §6.7.4p8).
+    // A function some declaration of which says `_Noreturn` (C11 §6.7.4p8); an object or a typedef what is
+    // called through which is one that never returns (`says_noreturn`).
     noreturn_seen: bool = false
+    // A `const` object of an arithmetic type, not `volatile`, whose initializer is a constant: that, which
+    // it always holds.
+    const_init: Option[Expr] = None
     // A function some declaration of which says `always_inline`, or `noinline` (D878).
     always_inline_seen: bool = false
     noinline_seen: bool = false
@@ -134,6 +138,13 @@ private asked_of(req: Option[Requested], own: AttrAsks) -> u64 = req match
 
 // An integer kind as C23 spells it: `bool`, not `_Bool`.
 private kind_word(k: IntKind) -> string = if k == Bool then "bool" else int_name(k)
+
+// Where the type specifier of `ty` starts, past its qualifiers, as clang places what it says of the type:
+// at `_BitInt` though `unsigned` stand before it, and inside the parentheses of `_Atomic(…)`.
+private base_place(ty: TypeName) -> Span = ty.specs.base match
+    AtomicOf(inner, _) -> base_place(*inner)
+    BitIntOf(_, _, at) -> at
+    _ -> ty.specs.base_span
 
 // What a tag names: an index into the records, or into the enums.
 struct TagRef
@@ -470,8 +481,8 @@ end check_parsed
 check_text(name: string, text: string, target: Target = default_target()) -> Checked = check_parsed(parse_text(name, text, target))
 
 check_file(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
-        target: Target = default_target()) -> Checked =
-    check_parsed(parse_file(reader, path, dirs, predefined, target))
+        target: Target = default_target(), system_from: Option[usize] = None) -> Checked =
+    check_parsed(parse_file(reader, path, dirs, predefined, target, system_from))
 
 impl Checker
     err(*self, at: Span, message: string)
@@ -1018,7 +1029,8 @@ impl Checker
                     None ->
                         val start = at_bit.member(sz, placed)
 
-                        members.push(Member(dd.name, dd.ty, start / 8, None, start, dd.span, own.std.deprecation(), asked_of(req, own)))
+                        members.push(Member(dd.name, dd.ty, start / 8, None, start, dd.span, own.std.deprecation(), asked_of(req, own),
+                            noreturn = self.says_noreturn(md.specs.base, own.noreturn, dd.ty)))
 
                         if flexible then rec.flexible = true
 
@@ -1244,6 +1256,7 @@ impl Checker
             if next > hi then hi = next
 
             syms.push(self.declare_enumerator(es[i], if self.holds(IInt, next) then t_int() else t_int_of(self.enum_kind(next, next)), next))
+            info.consts.push(EnumValue(es[i].name, next))
             next = next + from_int(1)
 
         info.signed = lo.sign() < 0
@@ -1370,10 +1383,12 @@ impl Checker
 
         if !c23 then self.extension(under.span, "enumeration types with a fixed underlying type are a C23 extension")
 
-        val k = self.underlying_type(under)
+        // One that no enum may have is said so once, and read as `int`.
+        val named = self.underlying_type(under)
+        val k = named.unwrap_or(IInt)
 
         // C23 §6.7.3.3p6: with no enumerators, the form is a declaration of its own.
-        if items.is_none() && !alone then
+        if items.is_none() && !alone && named.is_some() then
             self.err(at, s"'enum ${tag} : ${int_name(k)}' declares the enum only alone, as 'enum ${tag} : ${int_name(k)};': elsewhere write 'enum ${tag}'")
 
         if tag != "" then
@@ -1431,25 +1446,35 @@ impl Checker
     end fixed_enum_type
 
     // The integer kind the underlying type `under` names, its qualifiers set aside as C23 sets them
-    // (§6.7.2.2p5); `int` after a diagnostic. It may not be an enum or a bit-precise type, nor anything
-    // but an integer type.
-    private underlying_type(*self, under: TypeName) -> IntKind
+    // (§6.7.2.2p5), with clang's warnings of them outside a header (D2739); `None` after an error. It may
+    // not be an enum or a bit-precise type, nor anything but an integer type.
+    private underlying_type(*self, under: TypeName) -> Option[IntKind]
         val t = self.type_name(under)
         val c23 = self.tables.target.std.at_least(CStd.C23)
+        val at = base_place(under)
+
+        if !self.in_header(at) && !is_error(t) then
+            if t.q.is_atomic then
+                self.warn(at, "'_Atomic' qualifier ignored; operations involving the enumeration type will be non-atomic")
+
+            if t.q.is_const && t.q.is_volatile then
+                self.warn(at, "'const' and 'volatile' qualifiers in enumeration underlying type ignored")
+            elif t.q.is_const || t.q.is_volatile then
+                self.warn(at, s"'${if t.q.is_const then "const" else "volatile"}' qualifier in enumeration underlying type ignored")
 
         t.kind match
             // Nor a bit-precise type (C23 §6.7.3.3p5).
             TInt(BitInt(_, _)) ->
-                if c23 then self.err(under.span, s"'${self.show(unqual(t))}' is an invalid underlying type")
-                else self.err(under.span, s"an enum's underlying type may not be a bit-precise type, as '${self.show(unqual(t))}' is")
-            TInt(k) -> return k
-            TError -> return IInt
-            TEnum(_) -> self.err(under.span, s"an enum's underlying type may not be an enum, as '${self.show(unqual(t))}' is")
+                if c23 then self.err(at, s"'${self.show(unqual(t))}' is an invalid underlying type")
+                else self.err(at, s"an enum's underlying type may not be a bit-precise type, as '${self.show(unqual(t))}' is")
+            TInt(k) -> return Some(k)
+            TError -> ()
+            TEnum(_) -> self.err(at, s"an enum's underlying type may not be an enum, as '${self.show(unqual(t))}' is")
             _ ->
-                if c23 then self.err(under.span, s"non-integral type '${self.show(unqual(t))}' is an invalid underlying type")
-                else self.err(under.span, s"an enum's underlying type must be an integer type, not '${self.show(t)}'")
+                if c23 then self.err(at, s"non-integral type '${self.show(unqual(t))}' is an invalid underlying type")
+                else self.err(at, s"an enum's underlying type must be an integer type, not '${self.show(t)}'")
 
-        IInt
+        None
     end underlying_type
 
     // The enumerators `es` of the fixed enum `id`, each a constant of the enum's own type (C23
@@ -1654,6 +1679,7 @@ impl Checker
                             params[i].specs.storage == "register")
 
                         s.align = asks.aligned
+                        s.noreturn_seen = self.says_noreturn(params[i].specs.base, asks.noreturn, pd.ty)
                         proto = Some(self.declare_ordinary(s))
 
                     // An old-style definition's parameter is passed as its promotion, and the
@@ -1754,6 +1780,7 @@ impl Checker
                             Some(first) ->
                                 if !self.tables.same_type(first.0, t) then
                                     self.err(d.specs.span, s"'${self.auto_word}' deduced as '${self.show(first.0)}' in declaration of '${first.1}' and deduced as '${self.show(t)}' in declaration of '${decl_name(item.decl)}'")
+                                    self.declare_refused(item.decl)
                                     self.dep_depth -= item_dep
                                     continue
                             None -> deduced = Some((t, decl_name(item.decl)))
@@ -1761,14 +1788,15 @@ impl Checker
                         item_base = add_quals(t, base.q)
                         pre = Some(v)
                     None ->
+                        self.declare_refused(item.decl)
                         self.dep_depth -= item_dep
                         continue
 
             val (read, lo, hi) = self.declarator_dims(item.decl, item_base, false, d.specs.attrs)
             var dd = read
             val asks = spec_asks.with(self.attributes(decl_attrs(item.decl)))
-            // `noreturn` is a function type's, so a pointer to a function takes it too.
-            val noreturn_fits = is_func_ptr(dd.ty) && !asks.std.noreturn_std
+            // `noreturn` is a function type's, so a pointer to a function takes it too, and a typedef of one.
+            val noreturn_fits = (is_func_ptr(dd.ty) || (is_func(dd.ty) && storage == "typedef")) && !asks.std.noreturn_std
 
             self.conventions(d.specs.attrs, Some(dd.ty))
             self.conventions(decl_attrs(item.decl), Some(dd.ty))
@@ -1843,7 +1871,10 @@ impl Checker
                 val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, from_int(0), dd.span, Linkage.NoLinkage, true, false, false)
                 val idx = self.declare_ordinary(s)
 
-                if idx < self.syms.len() then self.syms[idx].deprecated = merged(self.syms[idx].deprecated, asks.std.deprecation())
+                if idx < self.syms.len() then
+                    self.syms[idx].deprecated = merged(self.syms[idx].deprecated, asks.std.deprecation())
+
+                    if self.says_noreturn(d.specs.base, asks.noreturn, dd.ty) then self.syms[idx].noreturn_seen = true
 
                 dd.node match
                     Some(n) -> self.declared.put(n, idx)
@@ -1888,6 +1919,9 @@ impl Checker
                 if lasting && idx < self.syms.len() then self.set_section(self.syms[idx], asks)
 
                 if idx < self.syms.len() then
+                    if self.says_noreturn(d.specs.base, asks.noreturn, dd.ty) then self.syms[idx].noreturn_seen = true
+
+                    self.keep_constant(self.syms[idx], item.init)
                     self.apply_std(idx, asks)
                     self.make_weak(self.syms[idx], asks, item.init.is_some() || storage != "extern")
                     self.align_redeclared(self.syms[idx], req, self.specified_alignment(req, dd.ty))
@@ -1921,6 +1955,14 @@ impl Checker
 
             self.dep_depth -= item_dep
     end declaration
+
+    // Declares the name of `d`, an object whose type could not be inferred, with none: what is wrong with it
+    // has been said, and its uses say nothing more.
+    private declare_refused(*self, d: Decl)
+        val name = decl_name(d)
+
+        if name != "" then
+            val _ = self.declare_ordinary(Sym(name, SymKind.Object, t_error(), from_int(0), d.span, Linkage.NoLinkage, false, false, false))
 
     // The type C23's `auto` takes from the initializer of `item` (§6.7.10): the initializer's own after
     // lvalue conversion, array-to-pointer and function-to-pointer conversion, qualifiers removed; for
@@ -2247,7 +2289,7 @@ impl Checker
         if idx < self.syms.len() && self.syms[idx].kind == SymKind.Function then
             if specs.inline then self.syms[idx].inline_seen = true
 
-            if specs.noreturn || asks.noreturn then self.syms[idx].noreturn_seen = true
+            if specs.noreturn || self.says_noreturn(specs.base, asks.noreturn, dd.ty) then self.syms[idx].noreturn_seen = true
 
             self.inline_asks(self.syms[idx], asks)
 
@@ -2705,7 +2747,9 @@ impl Checker
             if p.name == "" then self.syms.push(s) else idx = self.declare_ordinary(s)
 
             p.proto match
-                Some(pi) -> self.proto_params.put(idx, pi)
+                Some(pi) ->
+                    self.proto_params.put(idx, pi)
+                    s.noreturn_seen = self.syms[pi].noreturn_seen
                 None -> ()
 
             if i + 1 == dd.params.len() then last = Some(idx)
@@ -2745,12 +2789,13 @@ impl Checker
             _ -> self.statement(f.body)
 
         // A `_Noreturn` function whose end can be reached (C11 §6.7.4p8 makes returning undefined):
-        // clang's warning, at the closing brace. The code is what it would be without the specifier.
+        // clang's warning, at the closing brace. The code is what it would be without the specifier. Of a unit
+        // with an error in it so far nothing is asked, as clang has it: its statements may not be whole.
         val me = self.func.unwrap()
 
         if !self.gotos.is_empty() || !self.label_uses.is_empty() || !self.stars.is_empty() then self.goto_funcs.push(dd.name)
 
-        if me < self.syms.len() && self.syms[me].noreturn_seen && self.completes(f.body, true) then
+        if me < self.syms.len() && self.syms[me].noreturn_seen && !self.report.has_errors() && self.completes(f.body) then
             self.warn(Span(f.body.span.end - 1, f.body.span.end), "function declared 'noreturn' should not return")
 
         for i in 0..<self.gotos.len()
