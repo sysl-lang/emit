@@ -20109,3 +20109,21 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2737. A macro defined again is a warning, and the new definition holds
+*2026-12-25 · `cmit.md` § the dialect table · `cmit/pp.sysl` (`define`, `defined_again`, `undef`) · Decided (Claude, 2026-12-25, D2737) · supersedes D116's "protected"*
+
+**Question:** redis' `server.c` defines `LIST_HEAD` after the SDK's `<sys/queue.h>` has. C17 §6.10.3p2 forbids it, cmit refused the unit, and
+clang warns and takes the new body. What does cmit do, and what of the macros the language itself has?
+**Choice:** clang's rule. A different definition is `'X' macro redefined`, with a note at the previous one; the new one holds. It is an error under
+`-pedantic-errors` and `-Werror`, nothing under `-w`, nothing in a system header, and nothing where the old definition is one `#pragma push_macro`
+saved. What is a different definition is the standard's: the parameters' names, the tokens, and where there is white space but not how much. A
+macro of the language — `__STDC__`, `__FILE__`, `__DATE__`, `__has_include` — may be defined and undefined, with `redefining builtin macro` and
+`undefining builtin macro`. The target's own macros (`__INT_MAX__`) are like a program's, their note at `<built-in>`, and so is a `-D`'s, at
+`<command line>`. Only `defined`, `__VA_ARGS__` and `__VA_OPT__` are no macro's name.
+**Why:** a program that means to replace a header's macro is common and works; refusing it stops the program for a rule every compiler relaxes. It is
+D2495's rule for extensions: what clang warns of by default, cmit warns of.
+**Alternatives:** *The old body holds* — no compiler does so. *A refusal of the language's macros alone* — configure scripts and tests define
+`__FILE__` and `__DATE__` to make a build repeat itself, and clang lets them.
+**Where cmit differs from clang:** its warnings have no names, so `-Wno-macro-redefined` and `-Wno-builtin-macro-redefined` change nothing; and it does
+not read `#pragma GCC system_header`.

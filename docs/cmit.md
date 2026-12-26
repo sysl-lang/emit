@@ -108,6 +108,7 @@ with what cmit does, not what clang does (D760):
 | construct | what cmit does |
 |---|---|
 | predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0, `__PIC__` and `__pic__` 2 (D2135); never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784) |
+| a macro defined again with another body; `#define` or `#undef` of a macro of the language, `__FILE__` or `__STDC__` | clang's warning, and the new definition holds; an error under `-pedantic-errors` or `-Werror`; silent in a system header and after `#pragma push_macro`. Only `defined`, `__VA_ARGS__` and `__VA_OPT__` are refused (**Decided (Claude, 2026-12-25, D2737)**) |
 | `__has_feature`, `__has_extension`, `__has_attribute`, `__has_builtin`, `__has_c_attribute` | answered truthfully, in `#if` and anywhere else (D764) |
 | `#warning`, `defined` made by a macro, `#include_next`, `__has_include`, `#import` | as GCC and clang (D763, D789) |
 | `_Pragma(macro(…))` | the operand expanded first (D788) |
@@ -121,7 +122,7 @@ with what cmit does, not what clang does (D760):
 | `constructor`, `destructor`, `[[gnu::constructor]]`, with a priority or none | the function is run before or after `main` (D2523) |
 | `#pragma message`, `#pragma GCC warning`, `#pragma GCC error` | a diagnostic (D2492) |
 | any other pragma | dropped where it asks for nothing that changes the program, and refused by name where it does (D2492) |
-| `#pragma push_macro("X")`, `#pragma pop_macro("X")` | as clang: the definition of `X`, or that it has none, saved and restored, the words after the pragma's name macro-expanded; a saved definition may be replaced without the redefinition error (D2300–D2303) |
+| `#pragma push_macro("X")`, `#pragma pop_macro("X")` | as clang: the definition of `X`, or that it has none, saved and restored, the words after the pragma's name macro-expanded; a saved definition may be replaced without the redefinition warning (D2300–D2303) |
 | `_Pragma("…")` | read as the directive it spells, `pack`, `once`, `push_macro`, `pop_macro` and `STDC` alike; in a macro argument it acts where the argument is put (D2304) |
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
 | `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
