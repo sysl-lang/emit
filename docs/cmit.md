@@ -2,8 +2,8 @@
 
 cmit is EMIT's C front end. It reads **C23** by default (D2689), and C17, C11 and C99 under `-std=`.
 [`c23.md`](c23.md) and [`c17.md`](c17.md) inventory what each edition adds, with its design, and name
-what is refused: the decimal and `_FloatN` types, which the standard leaves optional (D2690). This page describes the part cmit
-does not have yet: **lowering** a checked translation unit to an EMIT IR module ([`ir.md`](ir.md)).
+what is refused: the decimal and `_FloatN` types, which the standard leaves optional (D2690). This page
+describes the command and the **lowering** of a checked translation unit to an EMIT IR module ([`ir.md`](ir.md)).
 
 **Decided (Claude, 2026-12-10, D46):** the lowering described on this page, with the bit-field rule
 below (D13); the reasons are in the decision log, [`decisions.md`](decisions.md).
