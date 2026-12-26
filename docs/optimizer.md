@@ -1118,7 +1118,9 @@ its calls (D2586, D2587).
 `spread.sysl`.** The skeleton pass `spread` runs at `-O2` only, last before `egraph`. An innermost loop of a few known trips is
 written whole, 128 operations at most. One that ends in a test of a counter against a limit goes four or two trips at a
 time, 64 operations at most, while more than that many are left, and the loop as it was follows for the rest. The second
-is judged by a trial session: a trip must cost an eighth less.
+is judged by a trial session: a trip must cost an eighth less. The first session judges the function as it stands, and where no
+loop is worth another form, or a trial's forms are all taken, what that session wrote is what `egraph` would write,
+which therefore takes it instead of running its own (**Decided (Claude, 2026-12-25, D2680)**).
 
 **Locations carried round a loop. Decided and built (Claude, 2026-12-23, D2445–D2453), in `opt/`'s
 `carry.sysl`.** The skeleton pass `carry` runs between `rotate` and `egraph`. For `*out += a[i]` through a
