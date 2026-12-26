@@ -1402,19 +1402,39 @@ pass reads the function as a session leaves it (D2565).
 
 *What it writes:*
 
-    %done = if (at least n trips, and no two arrays meet) {
-        loop of vectors, n trips at a time            -- reductions folded into one value after it
-        yield (whether no trip is left)
-    } else { yield false }
-    if %done { } else { the loop as it was, from where the vectors stopped }
+    block 'all {
+        block 'one {
+            if (fewer than s trips) { break 'one }        -- before anything else is worked out (D2701)
+            if (two arrays may meet) { break 'one }       -- one comparison each (D2702)
+            loop of vectors, n trips at a time
+            s trips at a time, for what is left over      -- one trip of them where n is 2s
+            the last s trips, some of them again          -- where that changes nothing (D2703)
+            break 'all                                    -- or, where no trip is left
+        }
+        the loop as it was, from where the vectors stopped
+    }
 
-Each test is written only where the IR does not settle it. Where the trips are a known number none is (D2567). The counter of
+`n` lanes fill two registers of the widest lane, or four under a reduction; `s` is half a register of the narrowest lane, and four lanes at least where a
+register holds them (D2704). Each test is written only where the IR does not settle it. Where the trips are a known number none is
+(D2567), and what the wide trips leave is one trip more (D2706). Where the program's weights say how often the loop goes round,
+they choose among the steps (D2705). The counter of
 the loop of vectors keeps the mode of its steps where the loop tests the next value, so the session after it can step the addresses (D2575).
+
+*What short loops pay (instructions a call, `a[i] = b[i] + c[i]` over `int`s with no promise; clang's in its own `-O2`):*
+
+| trips | 1 | 2 | 3 | 4 | 7 | 8 | 9 | 15 | 16 | 17 | 31 | 64 | 1000 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `-O1` | 12 | 19 | 26 | 33 | 54 | 61 | 68 | 110 | 117 | 124 | 222 | 453 | 7006 |
+| `-O2` before D2701 | 32 | 40 | 48 | 56 | 80 | 38 | 46 | 94 | 50 | 58 | 118 | 122 | 1526 |
+| `-O2` | 14 | 21 | 28 | 25 | 32 | 32 | 39 | 46 | 46 | 51 | 70 | 118 | 1522 |
+| clang | 17 | 23 | 29 | 32 | 54 | 38 | 48 | 66 | 33 | 46 | 85 | 69 | 789 |
 
 *What must hold:*
 
 - **order:** two accesses change places only by a constant distance, by lying in different allocations, by a `noalias` promise that covers the
-  store that moves, or by a test before the loop (D2573);
+  store that moves, or by a test before the loop (D2573, D2702);
+- **trips done again:** no load of the loop reads what an earlier store of it wrote, or the loop only folds with an operation that a
+  value folded in twice does not change (D2703);
 - **poison:** a mode on an elementwise operation is kept, lane for lane; one on a link of a reduction is dropped (D2568, D2574);
 - **unwritten bytes:** `load.indet` stays `load.indet` (D2574);
 - **the float environment:** an operation that reads the rounding mode or raises flags that are looked at keeps its loop scalar (D2570), and so does a
