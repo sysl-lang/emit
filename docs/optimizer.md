@@ -642,8 +642,8 @@ coefficients whose unknowns are the rule's variables and the `and`s of them:
   the left side poison too. The two sides' types must agree by what the left side alone says.
 
 The other rules keep their listed widths (D2272): division and remainder, which are no ring
-operations; `ext` and `trunc` chains, whose types are of several widths; and the rules that read
-facts, which are kept at the listed widths alone.
+operations; rotations, whose amount is taken modulo the width (D2784); `ext` and `trunc` chains, whose
+types are of several widths; and the rules that read facts, which are kept at the listed widths alone.
 
 *Measured:* the fifteen bench programs compile to the same object bytes at `-O1` and `-O2` as before.
 `((x + 1) + 2) * 8` on A64 at `-O2` goes from 18 instructions to 13 as an `unsigned _BitInt(100)` and
