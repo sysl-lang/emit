@@ -482,7 +482,36 @@ vectorise_parameters_that_may_meet_are_compared()
     val offs: []const u64 = [0, 1, 2, 3, 4, 8, 12, 16, 20, 28, 31, 32, 36, 60, 64, 128, 132, 160]
 
     assert_eq(count(counted(COPY), wide_costs(), offs), 1)
-    assert_eq(count(counted(replace_all(replace_all(replace_all(COPY, "%p", "%t"), "%q", "%p"), "%t", "%q")), wide_costs(), offs), 1)
+    assert_eq(count(counted(swapped(COPY)), wide_costs(), offs), 1)
+
+    // Two places of each array, so that what is kept clear is wider at both ends, and accesses that stand both ways about.
+    for body in [read("x", "%p", "i32") + read("y", "%p", "i32", 12) + "%v = xor %x, %y\n" + write("v", "%q", "i32"),
+            read("x", "%p", "i32") + "%y = not %x\n" + write("x", "%q", "i32", 8) + write("y", "%q", "i32"),
+            read("x", "%p", "i32", 8) + read("z", "%p", "i32") + "%y = xor %x, %z\n" + write("x", "%q", "i32", 12) + write("y", "%q", "i32", 4),
+            read("x", "%p", "i32") + write("x", "%q", "i32") + read("y", "%p", "i32", 4) + write("y", "%r", "i32")]
+        assert_eq(count(counted(body), wide_costs(), offs), 1)
+        assert_eq(count(counted(swapped(body)), wide_costs(), offs), 1)
+
+    // Elements of two sizes, whose distance is another on every trip.
+    val mixed = read("x", "%p", "i8") + "%v = ext.u i32, %x\n" + write("v", "%q", "i32")
+
+    assert_eq(count(counted(mixed), wide_costs(), offs), 1)
+    assert_eq(count(counted(swapped(mixed)), wide_costs(), offs), 1)
+end vectorise_parameters_that_may_meet_are_compared
+
+// `body` with `%p` and `%q` changed about.
+private swapped(body: string) -> string = replace_all(replace_all(replace_all(body, "%p", "%tt"), "%q", "%p"), "%tt", "%q")
+
+// Where the promise is all that parts a store from an earlier trip's load, what is written tests nothing but the trips.
+@test
+vectorise_the_overlap_test_is_one_comparison_each_way()
+    // The trips; how far apart the two are.
+    assert_eq(split_count(written(counted(COPY)), "cmp.ule "), 1)
+
+    // The store stands before one load and after the other, so it is asked both ways.
+    val both = read("x", "%p", "i32") + write("x", "%q", "i32") + read("y", "%p", "i32", 4) + write("y", "%r", "i32")
+
+    assert_eq(verdict(counted(both)), "8 lanes, 4 checks, 0 fits")
 
 // The test comes out both ways: on some arguments the vector loop runs, and on some it does not.
 @test
@@ -499,7 +528,21 @@ vectorise_the_overlap_test_can_say_either()
     assert(!ended(m, Some(4)))
     // The bytes end where the others start, and one short of it.
     assert(ended(m, Some(160)))
-    assert(!ended(m, Some(159)))
+    assert(!ended(m, Some(156)))
+    // An array copied onto itself is one that meets it nowhere a trip could tell (D2702).
+    assert(ended(m, Some(0)))
+
+    // And one copied down: each trip has read before a later one writes there.
+    val down = parsed(counted(swapped(COPY)))
+
+    widen_all(down)
+    assert(ended(down, Some(4)) && ended(down, Some(0)) && ended(down, Some(156)))
+
+    // A store that stands before the load of its trip is the one that may not trail it.
+    val first = parsed(counted("%o = shl.mod %i, i64 2\n%a = ptr.add %p, %o\nstore i32 3, %a, align 4\n%b = ptr.add %q, %o\n%x = load i32, %b, align 4\n%d = ptr.add %r, %o\nstore %x, %d, align 4\n"))
+
+    widen_all(first)
+    assert(ended(first, None) && !ended(first, Some(4)) && !ended(first, Some(156)) && ended(first, Some(160)))
     assert(!ended(parsed(counted(COPY)), None))
 
 // A `noalias` promise parts a pointer from the others where the later of the two stores (D2330, D2573); where only
@@ -512,6 +555,222 @@ vectorise_a_noalias_promise_needs_no_test()
     becomes(counted(COPY, "%p: ptr, %q: ptr noalias, %r: ptr, %n: i64"), "8 lanes, 0 checks, 0 fits")
     becomes(counted(replace_all(write("v", "%q", "i32"), "store %v,", "store i32 3,") + read("x", "%p", "i32") + write("x", "%r", "i32"), p), "8 lanes, 2 checks, 0 fits")
 
+// -- the trips left over (D2701, D2703, D2704) -----------------------------------------------------------------
+
+// The lanes of a trip, those of the narrower one, the fewest trips worth it, and whether the last may be done again.
+private steps(text: string, costs: Costs = wide_costs()) -> string
+    val m = parsed(text)
+
+    assert_eq(verify_text(m), "")
+
+    plan(m, costs) match
+        Some(w) -> s"${w.lanes}, ${w.step}, ${w.fewest}, ${if w.again then "again" else "once"}"
+        None -> "no plan"
+
+private folded(ty: string, link: string) -> string = folding_loop(read("x", "%p", ty) + link, ty, "5")
+
+// Half a register of the narrowest lanes, but four of them, and a register where that holds no more.
+@test(timeout: 400000)
+vectorise_the_narrower_step()
+    for (ty, want) in [("i8", "32, 8, 8, again"), ("i16", "16, 4, 4, again"), ("i32", "8, 4, 4, again"), ("i64", "4, 2, 2, again")]
+        val text = counted(read("x", "%p", ty) + write("x", "%q", ty))
+
+        assert_eq(steps(text), want)
+        assert_eq(count(text), 1)
+
+    // A reduction needs eight trips to be worth it, or two steps.
+    for (ty, want) in [("i8", "64, 8, 8, once"), ("i16", "32, 4, 8, once"), ("i32", "16, 4, 8, once"), ("i64", "8, 2, 4, once")]
+        assert_eq(steps(folded(ty, "%t = add.wrap %s, %x\n")), if ty == "i8" then "32, 8, 8, once" else want)
+        assert_eq(count(folded(ty, "%t = add.wrap %s, %x\n")), 1)
+
+    // No more than the distance allows.
+    assert_eq(steps(counted(read("x", "%p", "i32") + write("x", "%p", "i32", 20))), "4, 4, 4, once")
+
+// The comparison the loops of `text` are first left by, as it is written.
+private first_test(text: string) -> string
+    val got = written(text)
+    val name = got.split("block {\n")[1].split("if ")[1].split(" {")[0]
+
+    got.split(s"${name} = ")[1].split("\n")[0]
+
+// Before anything else is asked, a loop of too few trips has left for the loop as it was, by one comparison (D2701).
+@test
+vectorise_few_trips_leave_first()
+    val got = written(counted(COPY)).split("break")[0]
+
+    assert_eq(first_test(counted(COPY)), "cmp.slt %n, i64 4")
+    assert(!got.contains("ptr.addr") && !got.contains("cmp.ule") && !got.contains("load"))
+    // That comparison is the only one of the trips but the choice of a wider step: nothing asks again that there is a second.
+    assert_eq(split_count(written(counted(COPY)), "cmp.slt"), 1)
+
+// The last trips are done again where that changes nothing.
+@test(timeout: 400000)
+vectorise_which_last_trips_are_done_again()
+    val again = (text: string) ->
+        val got = steps(text)
+
+        if got != "no plan" then assert_eq(count(text), 1)
+
+        got.ends_with(", again")
+    val put = (p: string, off: i64) -> replace_all(write("v", p, "i32", off), "store %v,", "store i32 3,")
+    val x = (off: i64) -> read("x", "%p", "i32", off)
+
+    // In place, a place further up read, and one a register down: a load that sees what an earlier trip stored.
+    assert(again(counted(x(0) + "%v = add.wrap %x, i32 1\n" + write("v", "%p", "i32"))))
+    assert(again(counted(x(4) + write("x", "%p", "i32"))))
+    assert(!again(counted(x(0) + write("x", "%p", "i32", 32))))
+    // A load that sees what its own trip stored, and one that never does.
+    assert(!again(counted(put("%p", 0) + x(0) + write("x", "%q", "i32"))))
+    assert(again(counted(put("%p", 0) + x(32) + write("x", "%q", "i32"))))
+    // The test before the loop does not part a store from a later load of its trip; a promise or an allocation does.
+    val across = put("%q", 0) + x(0) + write("x", "%r", "i32")
+
+    assert(!again(counted(across)))
+    assert(again(counted(across, "%p: ptr, %q: ptr noalias, %r: ptr noalias, %n: i64")))
+    assert(again(counted(replace_all(across, "%q", "@g"), "%p: ptr noalias, %q: ptr noalias, %r: ptr noalias, %n: i64")))
+    // Nothing read at all, and two stores to a place.
+    assert(again(counted(put("%p", 0))))
+    assert(again(counted(x(8) + put("%p", 4) + write("x", "%p", "i32"))))
+
+    // A value folded in twice.
+    for (link, want) in [("%t = and %s, %x\n", true), ("%t = or %s, %x\n", true), ("%t = min.s %s, %x\n", true), ("%t = max.u %s, %x\n", true), ("%t = xor %s, %x\n", false),
+            ("%t = add.wrap %s, %x\n", false), ("%t = sub.wrap %s, %x\n", false)]
+        assert_eq(again(folded("i32", link)), want)
+
+    // What is stored beside a reduction would have to be read before the loop and folded in after it.
+    assert(!again(folded("i32", "%t = and %s, %x\n" + write("x", "%q", "i32"))))
+end vectorise_which_last_trips_are_done_again
+
+// The last trips' values wait in registers for the loops before them, eight at the most.
+@test
+vectorise_the_most_registers_held()
+    val stores = (n: i64) ->
+        var out = ""
+
+        for k in 0..<n
+            out = out + replace_all(write(s"v${k}", "%p", "i32", k * 4096), s"store %v${k},", "store i32 3,")
+
+        counted(out)
+    val bytes = (n: i64) -> replace_all(replace_all(stores(n), "i32 3", "i8 3"), "shl.mod %i, i64 2", "shl.mod %i, i64 0")
+
+    assert_eq(steps(stores(8)), "8, 4, 4, again")
+    assert_eq(steps(stores(9)), "8, 4, 4, once")
+    // Five stores of a wide trip fill ten, so what is left of a known number of trips goes by the narrower.
+    for (n, wide) in [(4, 8usize), (5, 5)]
+        assert_eq(split_count(written(replace_all(stores(n), "cmp.sge %j, %n", "cmp.eq %j, i64 23")), "store <8 x i32>"), wide)
+
+    // Half a register of bytes is one too.
+    assert_eq(steps(bytes(8)), "32, 8, 8, again")
+    assert_eq(steps(bytes(9)), "32, 8, 8, once")
+
+// A step of part of a register holds no mask, so a loop with a comparison has only the wider one; and so has one whose
+// narrower trip costs no less than its operations.
+@test(timeout: 400000)
+vectorise_a_narrower_step_that_is_given_up()
+    val text = counted(read("x", "%p", "i16") + "%m = cmp.sgt %x, i16 3\n%v = select %m, %x, i16 3\n" + write("v", "%p", "i16"))
+
+    assert_eq(steps(text), "16, 4, 4, again")
+    assert_eq(count(text), 1)
+    assert(written(text).contains("<16 x i16>") && !written(text).contains("<4 x i16>"))
+
+    // At 3 a register, eight bytes cost 3 and stand for 8, and a register of words costs 3 where four stand for 4.
+    val halves = counted(read("x", "%p", "i64") + "%v = trunc.wrap i32, %x\n" + write("v", "%q", "i32"))
+
+    // Two registers read, one written and one cut: three operations a lane, four instructions at 2 each.
+    assert_eq(count(halves, wide_costs(2)), 1)
+    assert_eq(count(halves, wide_costs(4)), 0)
+end vectorise_a_narrower_step_that_is_given_up
+
+// Where the program says how often the loop goes round, there is no step it seldom fills, and no vector for a loop of fewer
+// trips than the narrowest (D2705).
+@test(timeout: 400000)
+vectorise_how_often_the_program_says_it_goes_round()
+    val said = (leaves: u32, stays: u32) -> replace_all(counted(COPY), "if %c {\nbreak 'l", s"if %c weights(${leaves}, ${stays}) {\nbreak 'l")
+
+    for (l, s_, want) in [(1u32, 2u32, "no plan"), (1, 3, "4, 4, 4, again"), (1, 7, "4, 4, 4, again"), (1, 8, "8, 4, 4, again"), (1, 1000, "8, 4, 4, again"), (100, 299, "no plan"),
+            (100, 300, "4, 4, 4, again"), (0, 5, "8, 4, 4, again"), (4294967295u32, 4294967295, "no plan")]
+        assert_eq(steps(said(l, s_)), want)
+        assert_eq(count(said(l, s_)), if want == "no plan" then 0 else 1)
+
+    assert(!written(said(1, 6)).contains("<8 x i32>"))
+
+    // A reduction, which eight trips are the fewest for.
+    val sum = (stays: u32) -> replace_all(folded("i32", "%t = add.wrap %s, %x\n"), "if %c {", s"if %c weights(1, ${stays}) {")
+
+    assert_eq(steps(sum(6)), "no plan")
+    assert_eq(steps(sum(7)), "4, 4, 8, once")
+    assert_eq(count(sum(7)), 1)
+    assert_eq(steps(sum(16)), "16, 4, 8, once")
+end vectorise_how_often_the_program_says_it_goes_round
+
+// Whether there are enough trips is one comparison with a number where the counter starts at one or the limit is one, and
+// that number is in range; else the trips are counted and the first test asked again.
+@test(timeout: 400000)
+vectorise_too_few_trips_by_one_comparison()
+    val from = (start: string, test: string, guard: string) -> replace_all(replace_all(counted(FILL, PARAMS, test), "(%i = i64 0)", s"(%i = ${start})"), "%e = cmp.sle %n, i64 0", s"%e = ${guard}")
+
+    for (text, want) in [(from("i64 0", "cmp.sge %j, %n", "cmp.sle %n, i64 0"), "cmp.slt %n, i64 4"), (from("i64 0", "cmp.sgt %j, %n", "cmp.sle %n, i64 0"), "cmp.slt %n, i64 3"),
+            (from("i64 0", "cmp.uge %j, %n", "cmp.sle %n, i64 0"), "cmp.ult %n, i64 4"), (from("i64 7", "cmp.sge %j, %n", "cmp.sle %n, i64 7"), "cmp.slt %n, i64 11"),
+            (replace_all(from("i64 -3", "cmp.sge %j, %n", "cmp.sle %n, i64 -3"), "%a = ptr.add %p, %o\n", "%h = ptr.add %p, i64 12\n%a = ptr.add %h, %o\n"), "cmp.slt %n, i64 1"), (from("i64 0", "cmp.sge %i, %n", "cmp.sle %n, i64 0"), "cmp.slt %n, i64 3")]
+        assert_eq(count(text), 1)
+        assert_eq(first_test(text), want)
+
+    // From a number to a limit that is one.
+    val up_to = from("%n", "cmp.sge %j, i64 40", "cmp.sge %n, i64 40")
+
+    assert_eq(count(up_to), 1)
+    // The value tested on the first trip is one past %n.
+    assert_eq(first_test(up_to), "cmp.sgt %0, i64 37")
+
+    // A counter that may take every value of its type makes a number of trips that wraps to 0, which is too few: from the
+    // least there is, the trips are counted.
+    assert(first_test(from("i64 0", "cmp.uge %i, %n", "cmp.sle %n, i64 0")).starts_with("cmp.ult %"))
+    assert(first_test(from("i64 -9223372036854775808", "cmp.sgt %i, %n", "cmp.eq %n, i64 -9223372036854775808")).starts_with("cmp.ult %"))
+
+    // Up to the last number there is, too.
+    assert(first_test(from("%n", "cmp.sge %j, i64 9223372036854775807", "cmp.sge %n, i64 9223372036854775807")).starts_with("cmp.ult %"))
+
+    // Both unknown, and a number too near the end of the range.
+    val neither = replace_all(from("i64 %k", "cmp.sge %j, %n", "cmp.sle %n, i64 0"), "i64 %k", "%n")
+
+    assert(first_test(neither).starts_with("cmp.ult %"))
+    assert(first_test(from("i64 9223372036854775804", "cmp.sge %j, %n", "cmp.sle %n, i64 9223372036854775804")).starts_with("cmp.ult %"))
+    assert_eq(first_test(from("i64 9223372036854775803", "cmp.sge %j, %n", "cmp.sle %n, i64 9223372036854775803")), "cmp.slt %n, i64 9223372036854775807")
+end vectorise_too_few_trips_by_one_comparison
+
+// What steps beside the counter is worked out for the narrower trips and for the scalar ones: by a step that is no power of
+// two, up and down, in a type wider than the counter's and in a narrower one.
+@test(timeout: 400000)
+vectorise_what_steps_beside_the_counter()
+    for step in ["3", "-5", "4", "-1"]
+        for ty in ["i32", "i64"]
+            val put = at("a", "%p", shift_of(ty), 0) + s"%h = add.wrap %k, ${ty} ${step}\n%v = xor %k, ${ty} 1\nstore %v, %a, align 1\n"
+            val text = replace_all(replace_all(counted(put), "(%i = i64 0)", s"(%i = i64 0, %k = ${ty} 7)"), "continue 'l %j", "continue 'l %j, %h")
+
+            assert_eq(count(text), 1)
+
+    // A counter of 32 bits beside one of 64, and the other way about.
+    val put = at("a", "%p", 3, 0) + "%h = add.wrap %k, i64 3\n%v = xor %k, i64 1\nstore %v, %a, align 1\n"
+    val narrow = replace_all(replace_all(counted(put, PARAMS, "cmp.sge %g, %m"), "(%i = i64 0)", "(%i = i64 0, %k = i64 7, %f = i32 0)"), "continue 'l %j", "continue 'l %j, %h, %g")
+
+    assert_eq(count(replace_all(replace_all(narrow, "%h = add.wrap", "%g = add.poison.s %f, i32 1\n%h = add.wrap"), "%e = cmp.sle", "%m = trunc.wrap i32, %n\n%e = cmp.sle")), 1)
+end vectorise_what_steps_beside_the_counter
+
+// Every value of a counter of 16 bits is a trip: 65536 of them, which 16 bits count as none, and all of them are made.
+@test(timeout: 200000)
+vectorise_trips_that_wrap_to_none()
+    for (start, test) in [("i16 0", "cmp.uge %i, %m"), ("i16 -32768", "cmp.sge %i, %m"), ("i16 -32768", "cmp.sgt %i, %m")]
+        val text = "emit 1\n\nglobal @w : <65600 x i8> = poison <65600 x i8>, align 16, internal\n\nfunc @main(%p: ptr, %q: ptr, %r: ptr, %n: i64) -> i32 {\n%m = trunc.wrap i16, %n\n" +
+            s"loop 'l (%i = ${start}, %a = @w) {\nstore i8 5, %a, align 1\n%j = add.wrap %i, i16 1\n%b = ptr.add %a, i64 1\n%c = ${test}\nif %c {\nbreak 'l\n}\ncontinue 'l %j, %b\n}\n" +
+            "%z = ptr.add @w, i64 65535\n%x = load i8, %z, align 1\n%y = ext.u i32, %x\nret %y\n}\n"
+        val m = parsed(text)
+        val least = Options("main", false, 0, 5000000, 1000, 16777216)
+        val last = if start == "i16 0" then 65535u64 else if test.contains("sge") then 32767u64 else 32766u64
+
+        assert_eq(widen_all(m), 1)
+        assert_eq(run_func_with(m, "main", args_of(last, None), least).outcome.text(), "ret i32 5")
+end vectorise_trips_that_wrap_to_none
+
 // Two slots, two globals, and a slot whose address stays here and a pointer from elsewhere, never meet.
 @test(timeout: 400000)
 vectorise_objects_apart_need_no_test()
@@ -523,7 +782,7 @@ vectorise_objects_apart_need_no_test()
     // One whose address a call has may be what the pointer is.
     becomes(replace_all(slot, "%e = cmp.sle", "store %s, %r, align 8\n%e = cmp.sle"), "8 lanes, 1 checks, 0 fits")
 
-// More than six tests are more than the loop is worth.
+// More than eight tests are more than the loop is worth.
 @test(timeout: 400000)
 vectorise_the_most_tests_of_overlap()
     val many = (n: u32) ->
@@ -536,8 +795,8 @@ vectorise_the_most_tests_of_overlap()
 
         counted(body, ps + "%p: ptr, %n: i64")
 
-    becomes(many(6), "8 lanes, 6 checks, 0 fits")
-    becomes(many(7), "no plan")
+    becomes(many(8), "8 lanes, 8 checks, 0 fits")
+    becomes(many(9), "no plan")
 
 // -- how many trips ------------------------------------------------------------------------------------
 
@@ -642,10 +901,13 @@ vectorise_a_loop_of_every_value_of_its_counter()
 vectorise_a_number_of_trips_that_is_known()
     becomes(counted(COPY, PARAMS, "cmp.eq %j, i64 3"), "it never goes round enough")
     becomes(counted(COPY, PARAMS, "cmp.eq %j, i64 40"), "8 lanes, 1 checks, 0 fits")
-    // Too few for eight lanes and enough for four: tried again with half.
-    assert_eq(verdict(counted(COPY, PARAMS, "cmp.eq %j, i64 5")), "it never goes round enough")
-    assert_eq(count(counted(COPY, PARAMS, "cmp.eq %j, i64 5")), 1)
-    assert(written(counted(COPY, PARAMS, "cmp.eq %j, i64 5")).contains("load <4 x i32>"))
+    // Too few for eight lanes and enough for four: no loop of eight is written.
+    for n in ["4", "5", "7", "8"]
+        val text = counted(COPY, PARAMS, s"cmp.eq %j, i64 ${n}")
+
+        becomes(text, "8 lanes, 1 checks, 0 fits")
+        assert_eq(written(text).contains("load <4 x i32>"), n != "8")
+        assert_eq(written(text).contains("load <8 x i32>"), n == "8")
 
 private val FILL = "%o = shl.mod %i, i64 2\n%a = ptr.add %p, %o\nstore i32 5, %a, align 4\n"
 
@@ -661,13 +923,29 @@ vectorise_known_trips_are_tested_nowhere()
     assert_eq(split_count(written(even), "loop "), 1)
     // The guard, and the way out of the loop.
     assert_eq(split_count(written(even), "if %"), 2)
-    assert_eq(split_count(written(odd), "loop "), 2)
-    assert_eq(split_count(written(odd), "if %"), 3)
-    assert(written(odd).contains("loop 'l (%i = i64 40)"))
+    // The three left over are done by the last four trips, one of them for a second time.
+    assert_eq(split_count(written(odd), "loop "), 1)
+    assert_eq(split_count(written(odd), "if %"), 2)
+    assert(written(odd).contains("ptr.add %p, i64 156\n"))
 
-    // One trip of vectors is all there is to do.
-    assert_eq(count(counted(FILL, PARAMS, "cmp.eq %j, i64 8")), 1)
-    assert_eq(count(counted(FILL, PARAMS, "cmp.eq %j, i64 9")), 1)
+    // What the wide trips leave is one trip more (D2706): a narrower one done once or, some of it, again, or a wide one.
+    for (n, narrow, wide) in [("20", 1usize, 1usize), ("21", 0, 2), ("23", 0, 2), ("19", 1, 1), ("9", 1, 1), ("13", 0, 2), ("6", 2, 0)]
+        val got = written(counted(FILL, PARAMS, s"cmp.eq %j, i64 ${n}"))
+
+        assert_eq(count(counted(FILL, PARAMS, s"cmp.eq %j, i64 ${n}")), 1)
+        assert_eq(split_count(got, "store <4 x i32>"), narrow)
+        assert_eq(split_count(got, "store <8 x i32>"), wide)
+
+    // A sum's trips are done once: the three are a loop from 40.
+    val sum = replace_all(folding_loop(read("x", "%p", "i32") + "%t = add.wrap %s, %x\n", "i32", "5"), "cmp.sge %j, %n", "cmp.eq %j, i64 43")
+
+    assert_eq(count(sum), 1)
+    assert_eq(split_count(written(sum), "loop "), 3)
+    assert(written(sum).contains("loop 'l (%i = i64 40, "))
+
+    // One trip of vectors is all there is to do, or one and a narrower.
+    for n in ["8", "9", "12", "13"]
+        assert_eq(count(counted(FILL, PARAMS, s"cmp.eq %j, i64 ${n}")), 1)
 
 // What such a loop leaves with, when none is left and when some are; one of its values is the counter, a number, and
 // another a pointer from outside.
@@ -712,12 +990,14 @@ private done_with(m: &Module) -> string
 // writes nothing.
 @test(timeout: 200000)
 vectorise_a_loop_is_done_once()
-    for text in [counted(COPY), counted(FILL), folding_loop(read("x", "%p", "i32") + "%t = add.wrap %s, %x\n", "i32", "5"), counted(FILL, PARAMS, "cmp.eq %n, %j")]
+    // The loops of vectors are one, or two where a register is a quarter of a trip.
+    for (text, want) in [(counted(COPY), "done, done"), (counted(FILL), "done, done"), (counted(FILL, PARAMS, "cmp.eq %n, %j"), "done, done"),
+            (folding_loop(read("x", "%p", "i32") + "%t = add.wrap %s, %x\n", "i32", "5"), "done, done, done")]
         val m = parsed(text)
 
         assert_eq(done_with(m), "new")
         assert_eq(widen_all(m), 1)
-        assert_eq(done_with(m), "done, done")
+        assert_eq(done_with(m), want)
 
         val once = print_module(m)
 
@@ -758,6 +1038,11 @@ vectorise_a_loop_after_another_is_new()
         "%w = cmp.sge %v, %n\nif %w {\nbreak 'a %v\n}\ncontinue 'a %v\n}\nloop 'k (%k = %g) {\n%m = add.wrap %k, i64 1\n%d = cmp.sge %m, %n\nif %d {\nbreak 'k\n}\ncontinue 'k %m\n}\nret i32 0\n}\n"
 
     assert_eq(done_with(parsed(by_hand)), "done, done")
+
+    // One after a loop of vectors that is not left to somewhere past it does no trips that one left. Its block was made first.
+    val apart = replace_all(replace_all(by_hand, "%g = loop 'a", "if %f {\n%g = loop 'a"), "\nloop 'k (%k = %g)", "\nyield\n}\nloop 'k (%k = i64 0)")
+
+    assert_eq(done_with(parsed(replace_all(apart, "-> i32 {\nif", "-> i32 {\n%f = cmp.sgt %n, i64 0\nif"))), "new, done")
 end vectorise_a_loop_after_another_is_new
 
 // The loop of vectors `text` is written with, as far as the way out of it.
@@ -799,7 +1084,9 @@ end vectorise_the_counter_keeps_its_mode
 vectorise_nothing_is_added_twice_before_the_loops()
     val got = written(counted(FILL, PARAMS, "cmp.eq %j, %n"))
 
-    assert(got.contains("cmp.uge %n, i64 8") && got.contains("and %n, i64 -8"))
+    assert(got.contains("cmp.ult %n, i64 4") && got.contains("sub.wrap %n, i64 4"))
+    // With the last trips done again, at most eight trips are never a wide one and those: the wide ones leave one at least.
+    assert(got.contains("= sub.wrap %n, i64 1\n") && !got.contains("cmp.uge %n, i64 8") && !got.contains("and %n, i64 -8"))
     assert(!got.contains("i64 0, %") && !got.contains("ptr.add %p, i64 0"))
     assert(!written(counted(COPY)).contains("ptr.add %p, i64 0"))
 
@@ -895,7 +1182,8 @@ vectorise_the_session_steps_no_address()
                 loops += 1
                 assert_eq(g.args(i).len, 2)
 
-    assert_eq(loops, 2)
+    // Of 32 bytes, of 8, and of one.
+    assert_eq(loops, 3)
 end vectorise_the_session_steps_no_address
 
 // Which functions the pass looks at: one with a loop that holds no loop, vector or call with an effect.
@@ -1109,6 +1397,7 @@ vectorise_the_target_is_asked_of_each_step()
     widened_copy(m, subject(m), loops, VecCosts(128, (of: &Module, op: Op, e: TypeId) ->
         asked.push(s"${op_word(op)} i${of.int_bits(e)}")
         1))
-    assert_eq(asked.join(", "), "load i8, ext i8, ext i16, add i32")
+    // The trip of sixteen lanes, and the one of eight.
+    assert_eq(asked.join(", "), "load i8, ext i8, ext i16, add i32, load i8, ext i8, ext i16, add i32")
     assert_eq(verdict(counted(COPY), wide_costs(1, 256)), "16 lanes, 1 checks, 0 fits")
     assert_eq(verdict(counted(read("x", "%p", "i64") + write("x", "%q", "i64")), wide_costs(1, 64)), "it costs no less")

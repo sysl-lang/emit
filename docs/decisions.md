@@ -19670,7 +19670,7 @@ address never escapes, nothing does. A `noalias` promise is enough only where th
 the promise makes an access of what another pointer wrote undefined, and says nothing of two orders of a read and a later write (D2330).
 Otherwise the bytes each reaches in all the trips are compared before the loop, six pairs at most.
 **Alternatives:** *compare only the bytes of `lanes` trips* — it admits more overlaps, and must be asked for each direction.
-**Revisit when:** a kernel with more arrays is left for the limit of six.
+**Revisit when:** a kernel with more arrays is left for the limit of six. (D2702 makes each comparison cheaper and the limit eight.)
 
 ## D2574. Vectorised poison and unwritten bytes stay in their lane
 *2026-12-25 · `opt/…/vectorise.sysl` (`each`, `body`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2574)*
@@ -20189,6 +20189,7 @@ know; `__SSP__` — no stack protector; `__GCC_ASM_FLAG_OUTPUTS__`, `__GCC_HAVE_
 scoped atomics; `__GXX_ABI_VERSION`, `__CONSTANT_CFSTRINGS__`, `__PRAGMA_REDEFINE_EXTNAME`, `__NO_MATH_ERRNO__` — features cmit does not have; `__FLT16_*` — `_Float16` is an
 incomplete type; `__BITINT_MAXWIDTH__` before C23 — D1705.
 **Where cmit differs from clang:** it writes `unsigned long` where clang writes `long unsigned int`, one type.
+
 ## D2713. Groups of one operation in a block are found by a pass, not by rules of the graph
 *2026-12-25 · `opt/…/slp.sysl` · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2713) · supersedes the first half of D268*
 
@@ -20266,3 +20267,68 @@ convention may bring in registers and the entry then stores one by one.
 **Alternatives:** *A price for it* — it is a matter of cycles and the count is of instructions; and how long depends on what the program does between. *Leave
 it* — then a program gets slower, which is what this pass may not do.
 **Revisit when:** such a parameter is taken apart into its registers: then there is no load.
+
+## D2701. A loop done in vectors asks first whether there are too few trips, and leaves at once
+*2026-12-26 · `opt/…/vectorise.sysl` (`write`, `too_near`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2701) · amends D2563*
+
+**Question:** three trips of `a[i] = b[i] + c[i]` cost 48 instructions at `-O2` and 26 at `-O1`: every test was worked out before any was branched on, and the
+answer then passed through a second `if`. How is the choice written?
+**Choice:** two nested `block`s, so that each test leaves for the loop as it was from where it stands. The number of trips is the first, against the
+narrowest step. Where the counter starts at a number, or ends at one, that and the first test passing are one comparison with a number
+(`n < 4`); not from the end of the counter's range, where the number of trips may wrap to 0.
+**Alternatives:** *the scalar loop written twice*, for few trips and for what is left — D2569 refused it for its size, and one is enough.
+**What it costs:** one or two instructions over `-O1` for a loop that leaves at once, four for a sum.
+
+## D2702. Two arrays are compared by how far apart they are, each order on its own
+*2026-12-26 · `opt/…/vectorise.sysl` (`no_overlap`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2702) · amends D2573*
+
+**Question:** "the bytes of one end before the other's start, or the other way" is four sums, two comparisons and an `or` a pair.
+**Choice:** for elements of one size the distance is the same on every trip, and only one order harms: with the later access at `y` and the earlier at `x`,
+`y - x` in `(0, trips * size)`. So the test is `x - y <=u -(trips * size)`: a subtraction and a comparison a pair, the right side shared. Accesses at constants from
+these widen it. A pair that stands both ways about is two tests. Elements of two sizes keep the old test. Eight are allowed, for six.
+**What more it admits:** arrays that are the same, and a copy down over itself, are done in vectors.
+**Alternatives:** *clang's `x - y >=u vector bytes`* — cheaper by a negation, and it admits a distance of one vector up; but then a loop may read what an earlier trip
+of its own stored, and the last trips could not be done again (D2703), which is worth more at every short count.
+
+## D2703. What is left over is done by the last trips done again, where nothing can tell
+*2026-12-26 · `opt/…/vectorise.sysl` (`repeats`, `vectors`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2703)*
+
+**Question:** up to seven trips were left to a scalar loop, as dear as two dozen trips of vectors. Can vectors do them with no masks?
+**Choice:** the last `s` trips are done at once, whichever of them have been. Two kinds of loop allow it. One that stores and folds nothing, where no load reads what an
+earlier store of the loop wrote: the last trips' values are computed before any trip is done, and stored after, so doing it in place (`a[i] += 1`) is right too. And one
+that stores nothing and folds with `and`, `or`, a minimum or a maximum. Then no loop runs after the vectors.
+**The last stores win:** in the last `s` trips each store is made in the body's order, as in the wide trip, and what an earlier access of the body
+writes past a later one's is written by both.
+**Alternatives:** *LLVM's second, narrower loop and then a scalar one* — up to three scalar trips stay. *A masked trip* — A64 has none. *Load the last trips after the loops* — wrong in place.
+**What it costs:** a register for each register stored, held over the loop; loops with more than eight are left out (`MOST_HELD`).
+
+## D2704. What is left over goes half a register at a time, and four trips at least; a sum needs eight
+*2026-12-26 · `opt/…/vectorise.sysl` (`FEW`, `fewest_trips`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2704)*
+
+**Choice:** the narrower step is half a register of the narrowest lane, but four lanes where a register holds four. A reduction makes its lanes and folds them
+whatever the trips, some ten instructions, so with fewer than eight lanes it wants two steps; measured, four trips of a sum are cheaper one by one. Its
+wide lanes are folded to the narrower number and go on, so it is folded into one value once.
+**Alternatives:** *the scalar loop alone for a sum's remainder* — 15 trips then cost 87 for 57. *A step of a quarter register* — bytes are then done four at a time, which the longer guard eats.
+**What is given up:** a step of part of a register holds no mask, so a loop with a comparison over narrow lanes has the wide step alone.
+
+## D2705. The program's weights choose among the steps
+*2026-12-26 · `opt/…/vectorise.sysl` (`stated_trips`) · `optimizer.md` § (f), § Weights · Decided (Claude, 2026-12-26, D2705)*
+
+**Choice:** a loop's way out with weights `l` and `s` makes `(l + s) / l` trips. Fewer than the fewest worth it: the loop is left scalar. No more than one wide trip: only the
+narrower step is written. A weight of 0 on leaving says nothing here.
+**And D2671,** which does not count trips from weights: it asks how much a loop matters against its neighbours. This asks only which form of one loop to write,
+where a wrong hint costs a little speed.
+
+## D2706. What a known number of trips leaves over is one trip more
+*2026-12-26 · `opt/…/vectorise.sysl` (`write`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-26, D2706)*
+
+**Choice:** the narrower step where it covers what is left, and else the wide one again (D2703): 24 bytes left of 65336 are the last 32 stored again, one instruction for three.
+Where trips may not be done again, the narrower steps and the loop as it was stand, as for an unknown number.
+
+## D2707. An index extended and shifted by another size than the access's is one `add`
+*2026-12-26 · `a64/select.sysl` (`address`), `a64/extend.sysl` (`scaled_apart`) · `aarch64.md` § Selection · Decided (Claude, 2026-12-26, D2707) · completes D2601*
+
+**Question:** a vector of `int`s at `i` is 16 bytes at `p + i * 4`, which the access cannot scale. `sxtw`, `lsl` and the access were three instructions.
+**Choice:** `add x, p, w, sxtw #2` and the access of it, where the shift is one an `add` takes. Sums of several accesses share none of it, as before.
+**Alternatives:** *extend and shift once and share them* — four instructions for three accesses against six; the session shares them in the IR, and selection takes them apart since each is
+pure and small. That is a question for the selector's sharing, not for this form.

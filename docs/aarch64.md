@@ -292,6 +292,7 @@ The selection rules cover, among others:
 | float rounding modes | every arithmetic instruction rounds by `FPCR.RMode`: `dyn` and `rne` are the instruction; a static directed mode is `FPCR` set around it by legalisation (D547); `rna` is refused (no environment holds it) |
 | `load`/`store` with `ptr.add` of a constant | the scaled 12-bit unsigned offset form, or the unscaled 9-bit `ldur`/`stur` |
 | `load`/`store` with `ptr.add` of a scaled index | the register-offset form (`ldr w0, [x1, x2, lsl #2]`) |
+| `load`/`store` with `ptr.add` of an extended index scaled by another size than the access's | an extended `add`, and the access of its result (`add x3, x1, w2, sxtw #2`; `ldr q0, [x3]`) (D2707) |
 | two adjacent loads/stores | `ldp`/`stp` (§ Pairs) |
 | `load.atomic acquire` | `ldapr` (checked); `seq_cst`: `ldar` |
 | `store.atomic release`, `seq_cst` | `stlr` |
