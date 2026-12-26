@@ -20189,3 +20189,80 @@ know; `__SSP__` — no stack protector; `__GCC_ASM_FLAG_OUTPUTS__`, `__GCC_HAVE_
 scoped atomics; `__GXX_ABI_VERSION`, `__CONSTANT_CFSTRINGS__`, `__PRAGMA_REDEFINE_EXTNAME`, `__NO_MATH_ERRNO__` — features cmit does not have; `__FLT16_*` — `_Float16` is an
 incomplete type; `__BITINT_MAXWIDTH__` before C23 — D1705.
 **Where cmit differs from clang:** it writes `unsigned long` where clang writes `long unsigned int`, one type.
+## D2713. Groups of one operation in a block are found by a pass, not by rules of the graph
+*2026-12-25 · `opt/…/slp.sysl` · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2713) · supersedes the first half of D268*
+
+**Question:** D268 has superword-level parallelism (four sums stored side by side become one vector sum) as rules of the e-graph. Is it?
+**Choice:** a pass over one block at a time, `slp`. It plans a graph of vector nodes, counts the whole block as it would be written, and writes it through
+the folder where the count falls.
+**Alternatives:** *Rules, as D268 has it* — a rule matches one value, and a pack is a list; lists and their orders would be nodes of a second kind,
+seeded by a pass all the same. Whether four loads may be one is about the order of memory, which lives on the skeleton. And extraction prices trees, so a value
+two readers share counts twice, just where a pack pays. *LLVM's shape*, a greedy tree with a cost for each entry and corrections for shuffles, extracts
+and reused scalars — every correction is a guess about what the backend then does.
+**Why:** what D268 wanted of the graph was that no cost be guessed. One count of the finished block over the target's own prices gives that (D2716).
+
+## D2714. A group starts from stores at neighbouring addresses
+*2026-12-25 · `opt/…/slp.sysl` (`runs`, `pack`, `tries`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2714)*
+
+**Question:** where does the search start, and how wide?
+**Choice:** from runs of plain stores of one lane type (integers of 8 to 64 bits, `f32`, `f64`) at neighbouring addresses between two other effects. A run is
+cut into powers of two, at most four registers and at least 32 bits, the widest first, then half, then from the next store on. Where none of the pieces is worth it they are
+tried once all together. Of two stores to one place the later is in the run.
+**Alternatives:** *Reductions as a second kind* — adding four lanes takes two shuffles and two vector additions, no fewer than the scalar additions, until the
+IR's vectors have a reduction. No program measured had one worth it. *Any two like operations*, as the first SLP papers — quadratic, and a pack nothing
+stores is taken apart again. *Loads as well* — found from the stores already.
+**Revisit when:** `vec.reduce` is built.
+
+## D2715. What is grown is one graph over a block's stores, and its lanes are as narrow as what is wanted
+*2026-12-25 · `opt/…/slp.sysl` (`grow`, `like`, `padded`, `cut`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2715)*
+
+**Question:** how are the operands of a pack found and shared?
+**Choice:** a node is a list of values and a lane type, made once however often it is met. Its lanes are one operation, loads in order, a constant,
+a splat, a comparison with its pick, or scalars put in. The two operands of a commutative operation are put the way round most like the first lane's, looking three
+operations down. Lanes whose overflow modes differ become `wrap`. A lane that is only passed on gets the operation's identity, where half the lanes or
+more have the operation. Where only low bits are wanted (`trunc` of a sum of bytes) the operations are done in lanes of that width, and a shift down in the
+narrowest lanes that the most its operand may be fits.
+**Alternatives:** *A tree, each use grown again* — `x * x` would be two trees, and its cost wrong. *Every order of the operands* — exponential, and three
+operations down decides every case met. *Lanes as wide as C's `int`* — bytes would take four registers where one half does it.
+
+## D2716. A group is judged by the count of the whole block as it would be written
+*2026-12-25 · `opt/…/slp.sysl` (`count`, `pays`, `scalar_price`), `vectorise.sysl` (`VecCosts`), `a64/…/vector.sysl` (`vector_const_cost`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2716)*
+
+**Question:** what do mixed graphs cost: scalars put in, lanes taken out, scalars that stay for another reader?
+**Choice:** none has a rule. The block is counted in half instructions from its effects back through what they need, before and after, and the group stays where
+the count is strictly lower. Vector operations have legalisation's prices (D2564), constants what selection writes, and `VecCosts` gains three fields a target fills: `pair`, the
+narrowest access `ldp` and `stp` take two of; `constant`; and `forms`, the derived rules, from which it is read that an addition does the multiplication under
+it. Each node is also tried as scalars put in, and kept so where that count is lower.
+**Alternatives:** *A sum of savings a node*, LLVM's — wrong wherever two nodes share a scalar. *Extracting both blocks and comparing* — exact, and a
+session for every attempt. *Weights by latency* — nothing else the optimiser judges by has them; what a store and a load do to each other is D2719.
+**Why half instructions:** half an `stp` is the only fraction there is. Vector registers in a row are counted as they go, two at a time and an odd one alone.
+
+## D2717. The order of a packed block is found, not assumed
+*2026-12-25 · `opt/…/slp.sysl` (`ordered`, `study`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2717)*
+
+**Question:** when may lanes that stand apart be done at one place?
+**Choice:** each node and each scalar left is a unit that waits for the units it reads and for earlier accesses that may touch its bytes. The units are put in order; where there is a cycle the group is refused.
+Every other effect divides the block, and no access passes one. At most 128 accesses are looked at together and a million operations in a function.
+**Alternatives:** *LLVM's scheduler*, which moves the scalars of a bundle together as it goes and undoes it — a state to keep right for every attempt. *Only
+stores with nothing between them* — refuses the ordinary C function, which loads and stores a lane at a time.
+**Why:** the one check covers memory, values and packs that wait for each other, and no case of its own is written for any.
+
+## D2718. `slp` is the last mid pass at `-O2`, and does not run over copies
+*2026-12-25 · `opt/…/manager.sysl` (`passes_of`, `copy_passes_of`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2718) · reviews D2596*
+
+**Question:** where in the order?
+**Choice:** after the session. It then sees one form of each expression, addresses as a base and a constant, no dead operation and
+loops short enough to have been written whole; and the back session cleans up after it, so it costs none of its own. A copy a caller is to receive does not have it: the caller
+could not fold through the vectors. D2596's order stands: `vectorise` before the loops are copied, `slp` after.
+**Alternatives:** *Before the session* — the dead and the doubled would be counted. *A second mid session after it* — the back session does the same work a stage later.
+
+## D2719. A vector is not loaded from what narrower stores have just written
+*2026-12-25 · `opt/…/slp.sysl` (`just_stored`, `came_in_registers`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2719)*
+
+**Question:** a sum of two structs of four `float`s passed by value fell from 20 instructions to 14 and took 7% more cycles. Why, and what is done?
+**Choice:** a core answers a load from a store still waiting only where that one store holds all of it. So loads are not made one where an
+earlier store of the block, narrower than they are together, wrote some of their bytes, nor where the address is a `byval` parameter of 32 bytes or less, which the
+convention may bring in registers and the entry then stores one by one.
+**Alternatives:** *A price for it* — it is a matter of cycles and the count is of instructions; and how long depends on what the program does between. *Leave
+it* — then a program gets slower, which is what this pass may not do.
+**Revisit when:** such a parameter is taken apart into its registers: then there is no load.
